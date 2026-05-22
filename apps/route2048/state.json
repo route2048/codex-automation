@@ -4,7 +4,7 @@
     "automation_id": "route2048-automation-control-plane-heartbeat",
     "development_thread_id": "019e49f1-d13d-72e0-93f7-2eda2e345376",
     "name": "route2048 automation control-plane",
-    "runtime_thread_id": "019e4eff-0c96-7380-b5d0-ce1cbac9d74a"
+    "runtime_thread_id": "019e4f01-251d-7763-9207-b1c2777ea797"
   },
   "created_at": "2026-05-22T06:24:30+09:00",
   "gmail_policy": "notification_only",
@@ -13,5 +13,5 @@
   "canonical_product_root": "apps/route2048",
   "product_root": "codex-automation/.worktrees/route2048",
   "status": "paused_reset",
-  "updated_at": "2026-05-22T18:23:39+09:00"
+  "updated_at": "2026-05-22T18:25:53+09:00"
 }
