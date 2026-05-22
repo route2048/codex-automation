@@ -46,6 +46,17 @@ Codex or ChatGPT automation runtime thread.
 6. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
 7. Send Gmail only as a concise status notification when there is something useful for the user.
 
+Manual heartbeat-equivalent run:
+
+```bash
+python3 apps/route2048/control_plane.py run-once --sandbox read-only --json
+```
+
+`run-once` picks at most one safe legacy finding candidate, writes one
+workorder, dispatches one read-only worker turn, updates `queue.jsonl`, and
+writes a dated control-plane report. It does not start or modify the scheduled
+heartbeat.
+
 ## Worker Dispatch
 
 Workers are launched through the interactive Codex CLI, not `codex exec`.
@@ -62,6 +73,9 @@ control-plane helper wraps the worker prompt with safety boundaries and a
 completion sentinel, starts `codex -C codex-automation ... <prompt>` in a PTY,
 waits for the sentinel, exits the TUI cleanly, and records the resulting
 `codex resume <session_id>` in `workers/registry.json`.
+
+Worker dispatch history stores the prompt digest and redacted command only; the
+full worker instruction lives in the Codex session transcript and the workorder.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state and reports under

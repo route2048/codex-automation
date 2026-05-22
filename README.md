@@ -17,3 +17,11 @@ This directory is the local automation project for Codex-driven maintenance.
 - Canonical product checkout: `apps/route2048`
 
 Do not edit `apps/route2048` from automation workers unless a workorder explicitly says the task is a human-approved promotion or merge.
+
+Manual control-plane smoke:
+
+```bash
+python3 apps/route2048/control_plane.py run-once --sandbox read-only --json
+```
+
+This runs one heartbeat-equivalent step without starting the scheduled heartbeat.

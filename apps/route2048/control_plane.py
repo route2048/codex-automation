@@ -26,6 +26,8 @@ CANONICAL_PRODUCT_ROOT = WORKSPACE_ROOT / "apps" / "route2048"
 STATE_PATH = CONTROL_ROOT / "state.json"
 QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
+WORKORDERS_ROOT = CONTROL_ROOT / "workorders"
+REPORTS_ROOT = CONTROL_ROOT / "reports"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
 WORKER_DONE_PREFIX = "CODEX_WORKER_TURN_COMPLETE:"
 WORKER_SESSION_RE = re.compile(r"codex resume ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
@@ -43,6 +45,7 @@ IMPORT_BUCKET_ORDER = (
     "worker_revalidate_other",
     "legacy_done_superseded",
 )
+DISPATCHABLE_BUCKETS = ("worker_revalidate_low", "worker_revalidate_medium")
 APPROVAL_OWNER_TERMS = {
     "auth",
     "security",
@@ -94,6 +97,7 @@ def read_json(path: Path) -> Any:
 def write_json(path: Path, payload: Any) -> None:
     """Write JSON atomically enough for this local control plane."""
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp_file:
         tmp_file.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         tmp_path = Path(tmp_file.name)
@@ -119,6 +123,36 @@ def read_queue() -> list[dict[str, Any]]:
     return items
 
 
+def write_queue(items: list[dict[str, Any]]) -> None:
+    """Write queue items as JSON Lines."""
+
+    QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=QUEUE_PATH.parent, prefix=f".{QUEUE_PATH.name}.", suffix=".tmp", delete=False) as tmp_file:
+        for item in items:
+            tmp_file.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+        tmp_path = Path(tmp_file.name)
+    tmp_path.replace(QUEUE_PATH)
+
+
+def workspace_relative(path: Path) -> str:
+    """Return a workspace-relative path when possible."""
+
+    try:
+        return str(path.relative_to(WORKSPACE_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp_file:
+        tmp_file.write(text)
+        tmp_path = Path(tmp_file.name)
+    tmp_path.replace(path)
+
+
 def now_iso() -> str:
     """Return the current local timestamp in ISO-8601 format."""
 
@@ -129,6 +163,19 @@ def compact_digest(value: str) -> str:
     """Return a short stable digest for registry audit fields."""
 
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def run_timestamp() -> str:
+    """Return a compact local timestamp for report filenames."""
+
+    return dt.datetime.now().astimezone().strftime("%H%M%S")
+
+
+def dated_child(root: Path, filename: str) -> Path:
+    """Return a dated path under a control-plane artifact root."""
+
+    today = dt.datetime.now().astimezone()
+    return root / today.strftime("%Y") / today.strftime("%m") / today.strftime("%d") / filename
 
 
 def load_workers() -> dict[str, Any]:
@@ -507,6 +554,15 @@ def proposal_status(bucket: str) -> str:
     return "pending"
 
 
+def normalized_owner_area(value: str) -> str:
+    """Choose the first owner-area token for worker routing."""
+
+    owner_areas = split_metadata_values(value)
+    if not owner_areas:
+        raise SystemExit("queue item owner_area must not be empty")
+    return owner_areas[0]
+
+
 def build_legacy_import_proposals(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build deterministic queue-entry proposals from legacy findings."""
 
@@ -564,11 +620,230 @@ def legacy_import_dry_run(compact: bool = False) -> dict[str, Any]:
     return payload
 
 
+def next_dispatchable_proposal(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Select the next safe legacy finding proposal that is not already queued."""
+
+    queued_ids = {str(item.get("id")) for item in queue}
+    proposals = build_legacy_import_proposals(read_legacy_findings())
+    dispatchable = [
+        proposal
+        for proposal in proposals
+        if proposal["bucket"] in DISPATCHABLE_BUCKETS and proposal["status"] == "pending" and proposal["id"] not in queued_ids
+    ]
+    dispatchable.sort(key=lambda proposal: (DISPATCHABLE_BUCKETS.index(proposal["bucket"]), proposal["id"]))
+    return dispatchable[0] if dispatchable else None
+
+
+def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Create a control-plane queue item from a legacy import proposal."""
+
+    timestamp = now_iso()
+    item = dict(proposal)
+    item.update(
+        {
+            "attempts": 0,
+            "created_at": timestamp,
+            "dispatch_owner_area": normalized_owner_area(proposal["owner_area"]),
+            "status": "pending",
+            "updated_at": timestamp,
+        }
+    )
+    return item
+
+
+def pending_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the oldest pending queue item."""
+
+    for item in queue:
+        if item.get("status") == "pending":
+            return item
+    return None
+
+
+def workorder_path_for(item: dict[str, Any]) -> Path:
+    """Return the deterministic workorder path for a queue item."""
+
+    return WORKORDERS_ROOT / f"{item['id']}.json"
+
+
+def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
+    """Build a workorder for a focused worker investigation."""
+
+    return {
+        "created_at": now_iso(),
+        "id": item["id"],
+        "kind": "legacy_finding_revalidation",
+        "owner_area": item["dispatch_owner_area"],
+        "queue_item": item,
+        "safety": {
+            "allow_product_edits": False,
+            "allowed_root": "codex-automation/.worktrees/route2048",
+            "forbidden": [
+                "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive/broad-refactor/spec changes",
+                "Docker, migrations, deploy, provider state, stage, commit, push",
+            ],
+        },
+    }
+
+
+def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> str:
+    """Build a read-only worker prompt for a queued workorder."""
+
+    return "\n".join(
+        [
+            "Run one route2048 control-plane workorder as a read-only investigation.",
+            "",
+            f"Workorder: {workspace_relative(workorder_path)}",
+            f"Finding: {item['source_path']}",
+            f"Title: {item['title']}",
+            f"Owner area: {item['dispatch_owner_area']}",
+            "",
+            "Instructions:",
+            "- Read the workorder JSON and the finding file.",
+            "- Read only the source or test files needed to decide whether the finding is still valid.",
+            "- Do not edit files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+            "- If the finding looks approval-gated or ambiguous, stop and say what approval or decision is needed.",
+            "- End with a concise Japanese status: still valid or stale, likely fix boundary, focused verification command, and recommended next status.",
+        ]
+    )
+
+
+def report_path(slug: str) -> Path:
+    """Return a dated control-plane report path."""
+
+    normalized_slug = slug.removesuffix(".md")
+    return dated_child(REPORTS_ROOT, f"{run_timestamp()}-{normalized_slug}.md")
+
+
+def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, notes: list[str]) -> Path:
+    """Write a concise control-plane run report."""
+
+    path = report_path("control-plane-run.md")
+    lines = [
+        "# Control Plane Run",
+        "",
+        f"Date: {now_iso()}",
+        f"Action: {action}",
+        "",
+        "## Item",
+        "",
+    ]
+    if item:
+        lines.extend(
+            [
+                f"- id: {item['id']}",
+                f"- title: {item.get('title', '')}",
+                f"- owner_area: {item.get('dispatch_owner_area', item.get('owner_area', ''))}",
+                f"- source_path: {item.get('source_path', '')}",
+                f"- status: {item.get('status', '')}",
+            ]
+        )
+    else:
+        lines.append("- none")
+    lines.extend(["", "## Dispatch", ""])
+    if dispatch_result:
+        lines.extend(
+            [
+                f"- session_id: {dispatch_result.get('session_id', '')}",
+                f"- reused_existing_worker: {dispatch_result.get('reused_existing_worker', False)}",
+                f"- workorder_id: {dispatch_result.get('dispatch', {}).get('workorder_id', '')}",
+            ]
+        )
+    else:
+        lines.append("- none")
+    lines.extend(["", "## Notes", ""])
+    lines.extend(f"- {note}" for note in notes)
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
+def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
+    """Run one manual heartbeat-equivalent control-plane step."""
+
+    queue = read_queue()
+    item = pending_queue_item(queue)
+    notes: list[str] = []
+    action = "dispatch_pending"
+    if not item:
+        proposal = next_dispatchable_proposal(queue)
+        if not proposal:
+            report = None
+            if not args.dry_run:
+                report = write_run_report("no_op", None, None, ["No dispatchable legacy finding proposals remain."])
+            return {
+                "ok": True,
+                "mutated": not args.dry_run,
+                "action": "no_op",
+                "report_path": workspace_relative(report) if report else None,
+            }
+        item = queue_item_from_proposal(proposal)
+        action = "queue_and_dispatch"
+        notes.append("Queued one dispatchable legacy finding proposal.")
+        if not args.dry_run:
+            queue.append(item)
+            write_queue(queue)
+
+    workorder_path = workorder_path_for(item)
+    workorder = build_workorder(item)
+    prompt = worker_prompt_for_workorder(item, workorder_path)
+    dispatch_result = None
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": action,
+            "selected_item": item,
+            "workorder_path": workspace_relative(workorder_path),
+            "worker_prompt_sha256_16": compact_digest(prompt),
+        }
+
+    write_json(workorder_path, workorder)
+    dispatch_args = argparse.Namespace(
+        approval_policy=args.approval_policy,
+        dry_run=False,
+        no_reuse=False,
+        owner_area=item["dispatch_owner_area"],
+        prompt=prompt,
+        sandbox=args.sandbox,
+        timeout_seconds=args.timeout_seconds,
+        workorder_id=item["id"],
+    )
+    try:
+        dispatch_result = worker_dispatch(dispatch_args)
+    except BaseException:
+        item["attempts"] = int(item.get("attempts", 0)) + 1
+        item["status"] = "failed"
+        item["updated_at"] = now_iso()
+        item["workorder_path"] = workspace_relative(workorder_path)
+        write_queue(queue)
+        raise
+
+    item["attempts"] = int(item.get("attempts", 0)) + 1
+    item["dispatched_at"] = now_iso()
+    item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
+    item["session_id"] = dispatch_result["session_id"]
+    item["status"] = "dispatched"
+    item["updated_at"] = now_iso()
+    item["workorder_path"] = workspace_relative(workorder_path)
+    write_queue(queue)
+    report = write_run_report(action, item, dispatch_result, notes or ["Dispatched one pending queue item."])
+    return {
+        "ok": True,
+        "mutated": True,
+        "action": action,
+        "report_path": workspace_relative(report),
+        "selected_item": item,
+        "session_id": dispatch_result["session_id"],
+        "reused_existing_worker": dispatch_result["reused_existing_worker"],
+        "workorder_path": workspace_relative(workorder_path),
+    }
+
+
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"legacy-import", "worker-dispatch"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with legacy-import or worker-dispatch")
+    if args.command not in {"legacy-import", "run-once", "worker-dispatch"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with legacy-import, run-once, or worker-dispatch")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -701,6 +976,7 @@ def validate() -> dict[str, Any]:
         "state": STATE_PATH,
         "queue": QUEUE_PATH,
         "workers": WORKERS_PATH,
+        "workorders": WORKORDERS_ROOT,
     }
     missing = [name for name, path in required.items() if not path.exists()]
     state = read_json(STATE_PATH) if STATE_PATH.exists() else {}
@@ -731,7 +1007,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "legacy-import", "worker-dispatch", "worker-list", "worker-retire"])
+    parser.add_argument("command", choices=["status", "validate", "legacy-import", "run-once", "worker-dispatch", "worker-list", "worker-retire"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -747,6 +1023,8 @@ def main() -> int:
     validate_flag_combination(args)
     if args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
+    elif args.command == "run-once":
+        payload = control_run_once(args)
     elif args.command == "worker-dispatch":
         payload = worker_dispatch(args)
     elif args.command == "worker-list":

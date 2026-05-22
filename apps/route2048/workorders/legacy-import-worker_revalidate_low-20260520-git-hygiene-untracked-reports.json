@@ -1,0 +1,32 @@
+{
+  "created_at": "2026-05-23T00:44:27+09:00",
+  "id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports",
+  "kind": "legacy_finding_revalidation",
+  "owner_area": "docs",
+  "queue_item": {
+    "attempts": 0,
+    "bucket": "worker_revalidate_low",
+    "created_at": "2026-05-23T00:44:27+09:00",
+    "dispatch_owner_area": "docs",
+    "effort": "low",
+    "id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports",
+    "kind": "legacy_finding_import",
+    "legacy_status": "open",
+    "owner_area": "docs",
+    "priority": "P3",
+    "severity": "low",
+    "source_path": "codex-automation/.worktrees/route2048/reports/autonomous-audit/findings/open/20260520-git-hygiene-untracked-reports.md",
+    "status": "pending",
+    "summary": "Import legacy finding `20260520-git-hygiene-untracked-reports.md` as `worker_revalidate_low`.",
+    "title": "historical report files are untracked",
+    "updated_at": "2026-05-23T00:44:27+09:00"
+  },
+  "safety": {
+    "allow_product_edits": false,
+    "allowed_root": "codex-automation/.worktrees/route2048",
+    "forbidden": [
+      "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive/broad-refactor/spec changes",
+      "Docker, migrations, deploy, provider state, stage, commit, push"
+    ]
+  }
+}
