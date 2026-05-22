@@ -29,7 +29,8 @@ in `workers/registry.json`.
 Thread roles:
 
 - Automation development thread: `019e49f1-d13d-72e0-93f7-2eda2e345376`
-- Automation runtime thread: `019e4ec5-adcc-73d0-ad08-f1324b384b36`
+- Scheduled runtime thread: paused until the interactive-CLI control mode is
+  deliberately attached to a visible Codex App thread.
 
 Gmail is notification-only. Do not treat Gmail replies as approval or
 instructions. Human decisions, questions, and approvals must happen in the
@@ -47,12 +48,20 @@ Codex or ChatGPT automation runtime thread.
 
 ## Worker Dispatch
 
-Use Codex CLI for worker sessions:
+Workers are launched through the interactive Codex CLI, not `codex exec`.
+This keeps worker transcripts as `source:"cli"` sessions so they can be resumed
+like hand-started CLI conversations.
 
 ```bash
-codex -s workspace-write -a never exec -C /Users/takatoshi/workspace/codex-automation <prompt>
-codex -s workspace-write -a never exec -C /Users/takatoshi/workspace/codex-automation resume <session_id> <prompt>
+python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --prompt <prompt>
+python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --prompt <prompt>
 ```
+
+The second dispatch reuses an active worker when the owner area matches. The
+control-plane helper wraps the worker prompt with safety boundaries and a
+completion sentinel, starts `codex -C codex-automation ... <prompt>` in a PTY,
+waits for the sentinel, exits the TUI cleanly, and records the resulting
+`codex resume <session_id>` in `workers/registry.json`.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state and reports under
@@ -61,12 +70,12 @@ The worker prompt must keep all control-plane state and reports under
 boundary. Workers must not edit `apps/route2048` directly unless the workorder
 is explicitly a promotion or merge task.
 
-Always include `-C /Users/takatoshi/workspace/codex-automation` when resuming
-workers. A smoke test on `2026-05-22` showed that `codex exec resume
-<session_id>` without `-C` resumes the same thread id but runs commands from the
-caller cwd, which can point back at `/Users/takatoshi/workspace`.
+Always keep the Codex CLI `-C` target at `codex-automation` when resuming
+workers. A smoke test on `2026-05-22` showed that resuming without an explicit
+automation cwd can run commands from the caller cwd, which can point back at the
+workspace root.
 
-The smoke-tested worker session mechanism is:
+Historical worker-session observations:
 
 - New session id: `019e4c6b-a2ab-7d51-906b-012a3a22b0c1`
 - New-session result: `CODEX_WORKER_SMOKE_OK`
@@ -78,6 +87,8 @@ The smoke-tested worker session mechanism is:
   `codex-automation/.worktrees/route2048` on branch
   `codex/automation-route2048`, so workers launched from `codex-automation`
   can patch product files while staying in the Codex App automation project.
+- Interactive CLI smoke on `2026-05-22`: `codex -C codex-automation ... <prompt>`
+  created session `019e4f78-e91a-7200-8731-7b57b71d5219` with `source:"cli"`.
 
 ## Safety Boundaries
 

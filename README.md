@@ -12,8 +12,8 @@ This directory is the local automation project for Codex-driven maintenance.
 
 - Heartbeat: `route2048-automation-control-plane-heartbeat`
 - Heartbeat status: paused
-- Runtime thread: `019e4f01-251d-7763-9207-b1c2777ea797`
+- Runtime thread: paused; recreate/attach after the interactive CLI worker mode is accepted
 - Product worktree branch: `codex/automation-route2048`
-- Canonical product checkout: `/Users/takatoshi/workspace/apps/route2048`
+- Canonical product checkout: `apps/route2048`
 
-Do not edit `/Users/takatoshi/workspace/apps/route2048` from automation workers unless a workorder explicitly says the task is a human-approved promotion or merge.
+Do not edit `apps/route2048` from automation workers unless a workorder explicitly says the task is a human-approved promotion or merge.

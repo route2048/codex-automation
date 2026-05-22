@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Small validators for the route2048 automation control plane."""
+"""Operate the route2048 automation control plane."""
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
 import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +27,14 @@ STATE_PATH = CONTROL_ROOT / "state.json"
 QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
+WORKER_DONE_PREFIX = "CODEX_WORKER_TURN_COMPLETE:"
+WORKER_SESSION_RE = re.compile(r"codex resume ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+ANSI_RE = re.compile(
+    r"\x1b\][^\x07]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[()][A-Za-z0-9]"
+    r"|\x1b[=>78]"
+)
 LEGACY_STATUS_ORDER = ("open", "done", "accepted", "rejected")
 IMPORT_BUCKET_ORDER = (
     "approval_needed",
@@ -74,6 +91,15 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically enough for this local control plane."""
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tmp_file:
+        tmp_file.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        tmp_path = Path(tmp_file.name)
+    tmp_path.replace(path)
+
+
 def read_queue() -> list[dict[str, Any]]:
     """Read queue items from JSON Lines."""
 
@@ -91,6 +117,244 @@ def read_queue() -> list[dict[str, Any]]:
             raise SystemExit(f"queue line {line_number} must be a JSON object")
         items.append(item)
     return items
+
+
+def now_iso() -> str:
+    """Return the current local timestamp in ISO-8601 format."""
+
+    return dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def compact_digest(value: str) -> str:
+    """Return a short stable digest for registry audit fields."""
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def load_workers() -> dict[str, Any]:
+    """Load and validate the worker registry."""
+
+    workers = read_json(WORKERS_PATH)
+    if not isinstance(workers, dict):
+        raise SystemExit("workers/registry.json must be a JSON object")
+    if "workers" not in workers:
+        workers["workers"] = []
+    if not isinstance(workers["workers"], list):
+        raise SystemExit("workers/registry.json field `workers` must be a list")
+    return workers
+
+
+def find_active_worker(workers: dict[str, Any], owner_area: str) -> dict[str, Any] | None:
+    """Find an active worker for an owner area."""
+
+    for worker in workers["workers"]:
+        if worker.get("status") == "active" and worker.get("owner_area") == owner_area:
+            return worker
+    return None
+
+
+def find_worker_by_session(workers: dict[str, Any], session_id: str) -> dict[str, Any] | None:
+    """Find a worker by session id."""
+
+    for worker in workers["workers"]:
+        if worker.get("session_id") == session_id:
+            return worker
+    return None
+
+
+def command_display(argv: list[str]) -> str:
+    """Format a command for logs without shell execution."""
+
+    return " ".join(shlex.quote(arg) for arg in argv)
+
+
+def redacted_command_display(argv: list[str], prompt_digest: str) -> str:
+    """Format a Codex worker command without storing the full prompt."""
+
+    return command_display([*argv[:-1], f"<prompt sha256_16={prompt_digest}>"])
+
+
+def strip_terminal_output(output: str) -> str:
+    """Remove terminal controls from captured TUI output."""
+
+    without_ansi = ANSI_RE.sub("", output)
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", without_ansi)
+
+
+def codex_cd_arg() -> str:
+    """Return the workspace-relative Codex automation root."""
+
+    return str(AUTOMATION_ROOT.relative_to(WORKSPACE_ROOT))
+
+
+def build_worker_prompt(user_prompt: str, done_token: str) -> str:
+    """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
+
+    return "\n".join(
+        [
+            "You are a route2048 automation worker controlled by the automation control plane.",
+            "",
+            "Boundaries:",
+            "- Keep control-plane state and reports under codex-automation/apps/route2048.",
+            "- Keep product investigation and edits under codex-automation/.worktrees/route2048.",
+            "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge task.",
+            "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications.",
+            "- Do not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push.",
+            "",
+            "Task:",
+            user_prompt.strip(),
+            "",
+            "When this turn is complete, end your final answer with this exact line:",
+            done_token,
+        ]
+    )
+
+
+def build_codex_argv(
+    prompt: str,
+    *,
+    resume_session_id: str | None,
+    sandbox: str,
+    approval_policy: str,
+) -> list[str]:
+    """Build an interactive Codex CLI command, not `codex exec`."""
+
+    base = [
+        "codex",
+        "-C",
+        codex_cd_arg(),
+        "-s",
+        sandbox,
+        "-a",
+        approval_policy,
+        "--no-alt-screen",
+    ]
+    if resume_session_id:
+        return [*base, "resume", resume_session_id, prompt]
+    return [*base, prompt]
+
+
+def run_interactive_codex(
+    argv: list[str],
+    *,
+    done_token: str,
+    resume_session_id: str | None,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    """Run interactive Codex through Expect and close it after the sentinel."""
+
+    expect_path = shutil.which("expect")
+    if not expect_path:
+        raise SystemExit("worker-dispatch requires the `expect` command")
+    started_at = time.monotonic()
+    script = r"""
+set timeout [lindex $argv 0]
+set done_token [lindex $argv 1]
+set cmd [lrange $argv 2 end]
+set transcript ""
+set idle_timeout 45
+set exit_sent 0
+set timeout $idle_timeout
+set stty_init "rows 24 columns 80"
+spawn {*}$cmd
+expect {
+    -exact "\033\[6n" {
+        send "\033\[1;1R"
+        exp_continue
+    }
+    -exact "\033\[c" {
+        send "\033\[?64;1;2;6;9;15;18;21;22c"
+        exp_continue
+    }
+    -exact "\033\[?u" {
+        send "\033\[?0u"
+        exp_continue
+    }
+    -exact "\033\]10;?\033\\" {
+        send "\033\]10;rgb:ffff/ffff/ffff\033\\"
+        exp_continue
+    }
+    -exact "\033\]11;?\033\\" {
+        send "\033\]11;rgb:0000/0000/0000\033\\"
+        exp_continue
+    }
+    eof {
+        catch wait result
+        exit [lindex $result 3]
+    }
+    timeout {
+        if {$exit_sent == 0} {
+            send -- "/exit\n"
+            after 200
+            send -- "\r"
+            set exit_sent 1
+            set timeout 30
+            exp_continue
+        }
+        puts stderr "timeout waiting for Codex TUI to exit"
+        exit 124
+    }
+    -re ".+" {
+        append transcript $expect_out(0,string)
+        if {[string length $transcript] > 20000} {
+            set transcript [string range $transcript end-20000 end]
+        }
+        if {$exit_sent == 0 && [string first $done_token $transcript] >= 0} {
+            send -- "/exit\n"
+            after 200
+            send -- "\r"
+            set exit_sent 1
+            set timeout 30
+        }
+        exp_continue
+    }
+}
+"""
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    env["COLUMNS"] = "80"
+    env["LINES"] = "24"
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".expect", delete=False) as script_file:
+            script_file.write(script)
+            script_path = script_file.name
+        try:
+            completed = subprocess.run(
+                [expect_path, script_path, str(timeout_seconds), done_token, *argv],
+                cwd=WORKSPACE_ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=timeout_seconds + 30,
+                check=False,
+            )
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+    except subprocess.TimeoutExpired as exc:
+        output = "".join(part for part in (exc.stdout or "", exc.stderr or ""))
+        raise SystemExit(f"interactive Codex worker subprocess timed out; tail={output[-1200:]}") from exc
+
+    output = completed.stdout + completed.stderr
+    session_id = resume_session_id
+    match = WORKER_SESSION_RE.search(output)
+    if match:
+        session_id = match.group(1)
+    clean_output = strip_terminal_output(output)
+    compact_output = re.sub(r"\s+", "", clean_output)
+    if done_token not in clean_output and done_token not in compact_output:
+        raise SystemExit(f"interactive Codex worker exited before emitting the completion sentinel; tail={output[-1200:]}")
+    if completed.returncode != 0:
+        raise SystemExit(f"interactive Codex worker exited with status {completed.returncode}; tail={output[-1200:]}")
+    if not session_id:
+        raise SystemExit("could not determine Codex worker session id")
+    return {
+        "exit_code": completed.returncode,
+        "session_id": session_id,
+        "duration_seconds": round(time.monotonic() - started_at, 3),
+        "done_token": done_token,
+        "output_bytes": len(output.encode("utf-8", errors="replace")),
+    }
 
 
 def clean_metadata_value(value: str) -> str:
@@ -303,14 +567,128 @@ def legacy_import_dry_run(compact: bool = False) -> dict[str, Any]:
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command != "legacy-import" and args.dry_run:
-        raise SystemExit("--dry-run is only valid with legacy-import")
+    if args.command not in {"legacy-import", "worker-dispatch"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with legacy-import or worker-dispatch")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
         raise SystemExit("legacy-import currently supports --dry-run only")
     if args.compact and not args.dry_run:
         raise SystemExit("--compact requires legacy-import --dry-run")
+    if args.command == "worker-dispatch":
+        if not args.owner_area:
+            raise SystemExit("worker-dispatch requires --owner-area")
+        if not args.prompt:
+            raise SystemExit("worker-dispatch requires --prompt")
+        if args.timeout_seconds < 30:
+            raise SystemExit("--timeout-seconds must be at least 30")
+    if args.command == "worker-retire" and not args.session_id:
+        raise SystemExit("worker-retire requires --session-id")
+
+
+def worker_list() -> dict[str, Any]:
+    """Return worker registry contents."""
+
+    workers = load_workers()
+    return {
+        "ok": True,
+        "workers": workers["workers"],
+        "worker_count": len(workers["workers"]),
+        "active_workers": len([worker for worker in workers["workers"] if worker.get("status") == "active"]),
+    }
+
+
+def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    """Dispatch a worker turn through the interactive Codex CLI."""
+
+    workers = load_workers()
+    owner_area = args.owner_area.strip()
+    existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area)
+    workorder_id = args.workorder_id or f"manual-{owner_area}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
+    done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
+    prompt = build_worker_prompt(args.prompt, done_token)
+    argv = build_codex_argv(
+        prompt,
+        resume_session_id=existing_worker.get("session_id") if existing_worker else None,
+        sandbox=args.sandbox,
+        approval_policy=args.approval_policy,
+    )
+    mode = "resume" if existing_worker else "new"
+    prompt_digest = compact_digest(prompt)
+    dispatch = {
+        "mode": mode,
+        "owner_area": owner_area,
+        "workorder_id": workorder_id,
+        "done_token": done_token,
+        "prompt_sha256_16": prompt_digest,
+        "command": redacted_command_display(argv, prompt_digest),
+        "cwd": str(WORKSPACE_ROOT.relative_to(WORKSPACE_ROOT) or "."),
+        "codex_cd": codex_cd_arg(),
+        "dry_run": args.dry_run,
+    }
+    if args.dry_run:
+        return {"ok": True, "mutated": False, "dispatch": dispatch}
+
+    result = run_interactive_codex(
+        argv,
+        done_token=done_token,
+        resume_session_id=existing_worker.get("session_id") if existing_worker else None,
+        timeout_seconds=args.timeout_seconds,
+    )
+    timestamp = now_iso()
+    dispatch.update(
+        {
+            "dry_run": False,
+            "session_id": result["session_id"],
+            "duration_seconds": result["duration_seconds"],
+            "output_bytes": result["output_bytes"],
+            "dispatched_at": timestamp,
+        }
+    )
+    if existing_worker:
+        existing_worker["last_dispatch_at"] = timestamp
+        existing_worker["last_workorder_id"] = workorder_id
+        existing_worker.setdefault("dispatches", []).append(dispatch)
+    else:
+        workers["workers"].append(
+            {
+                "created_at": timestamp,
+                "dispatches": [dispatch],
+                "last_dispatch_at": timestamp,
+                "last_workorder_id": workorder_id,
+                "owner_area": owner_area,
+                "session_id": result["session_id"],
+                "source": "cli",
+                "status": "active",
+                "worker_kind": "interactive_cli",
+            }
+        )
+    write_json(WORKERS_PATH, workers)
+    return {
+        "ok": True,
+        "mutated": True,
+        "dispatch": dispatch,
+        "session_id": result["session_id"],
+        "reused_existing_worker": existing_worker is not None,
+    }
+
+
+def worker_retire(args: argparse.Namespace) -> dict[str, Any]:
+    """Mark a worker inactive without deleting its history."""
+
+    workers = load_workers()
+    worker = find_worker_by_session(workers, args.session_id)
+    if not worker:
+        raise SystemExit(f"worker not found for session id {args.session_id}")
+    worker["status"] = "retired"
+    worker["retired_at"] = now_iso()
+    write_json(WORKERS_PATH, workers)
+    return {
+        "ok": True,
+        "mutated": True,
+        "session_id": args.session_id,
+        "status": "retired",
+    }
 
 
 def validate() -> dict[str, Any]:
@@ -353,14 +731,28 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "legacy-import"])
+    parser.add_argument("command", choices=["status", "validate", "legacy-import", "worker-dispatch", "worker-list", "worker-retire"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--owner-area")
+    parser.add_argument("--prompt")
+    parser.add_argument("--workorder-id")
+    parser.add_argument("--timeout-seconds", type=int, default=900)
+    parser.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"], default="workspace-write")
+    parser.add_argument("--approval-policy", choices=["untrusted", "on-request", "never"], default="never")
+    parser.add_argument("--no-reuse", action="store_true")
+    parser.add_argument("--session-id")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
+    elif args.command == "worker-dispatch":
+        payload = worker_dispatch(args)
+    elif args.command == "worker-list":
+        payload = worker_list()
+    elif args.command == "worker-retire":
+        payload = worker_retire(args)
     else:
         payload = validate()
     if args.json:
