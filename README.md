@@ -25,3 +25,4 @@ python3 apps/route2048/control_plane.py run-once --sandbox read-only --json
 ```
 
 This runs one heartbeat-equivalent step without starting the scheduled heartbeat.
+Add `--send-gmail` when the run should deliver the phone-friendly notification.

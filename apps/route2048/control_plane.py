@@ -6,12 +6,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import html
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -28,7 +31,9 @@ QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
 WORKORDERS_ROOT = CONTROL_ROOT / "workorders"
 REPORTS_ROOT = CONTROL_ROOT / "reports"
+NOTIFICATION_STATE_PATH = CONTROL_ROOT / "notification_state.json"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
+OPSCTL_PATH = PRODUCT_ROOT / "deploy" / "ops" / "tools" / "opsctl.py"
 WORKER_DONE_PREFIX = "CODEX_WORKER_TURN_COMPLETE:"
 WORKER_SESSION_RE = re.compile(r"codex resume ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 ANSI_RE = re.compile(
@@ -151,6 +156,12 @@ def write_text(path: Path, text: str) -> None:
         tmp_file.write(text)
         tmp_path = Path(tmp_file.name)
     tmp_path.replace(path)
+
+
+def read_text(path: Path) -> str:
+    """Read UTF-8 text."""
+
+    return path.read_text(encoding="utf-8")
 
 
 def now_iso() -> str:
@@ -757,6 +768,231 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     return path
 
 
+def load_opsctl() -> Any:
+    """Load the route2048 ops Gmail transport helpers."""
+
+    if not OPSCTL_PATH.is_file():
+        raise RuntimeError(f"opsctl.py is missing: {workspace_relative(OPSCTL_PATH)}")
+    spec = importlib.util.spec_from_file_location("route2048_opsctl_for_control_plane", OPSCTL_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot import opsctl from {workspace_relative(OPSCTL_PATH)}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def configure_gmail_transport_env() -> None:
+    """Point Gmail transport at the operator-local config when present."""
+
+    gmail_dirs = [
+        PRODUCT_ROOT / "deploy" / "ops" / ".runtime" / "gmail",
+        CANONICAL_PRODUCT_ROOT / "deploy" / "ops" / ".runtime" / "gmail",
+    ]
+    for gmail_dir in gmail_dirs:
+        token_path = gmail_dir / "token.json"
+        config_path = gmail_dir / "config.json"
+        if token_path.is_file() and not os.environ.get("ROUTE2048_OPS_GMAIL_TOKEN_FILE"):
+            os.environ["ROUTE2048_OPS_GMAIL_TOKEN_FILE"] = str(token_path)
+        if config_path.is_file() and not os.environ.get("ROUTE2048_OPS_GMAIL_CONFIG_FILE"):
+            os.environ["ROUTE2048_OPS_GMAIL_CONFIG_FILE"] = str(config_path)
+
+
+def notification_state() -> dict[str, Any]:
+    """Read control-plane notification state."""
+
+    if not NOTIFICATION_STATE_PATH.exists():
+        return {"sent": {}}
+    state = read_json(NOTIFICATION_STATE_PATH)
+    if not isinstance(state, dict):
+        return {"sent": {}}
+    sent = state.get("sent")
+    if not isinstance(sent, dict):
+        state["sent"] = {}
+    return state
+
+
+def update_notification_state(fingerprint: str, payload: dict[str, Any]) -> None:
+    """Record a delivered notification."""
+
+    state = notification_state()
+    state.setdefault("sent", {})[fingerprint] = payload
+    write_json(NOTIFICATION_STATE_PATH, state)
+
+
+def notification_fingerprint(action: str, item: dict[str, Any] | None, report: Path) -> str:
+    """Build a dedupe fingerprint for a meaningful control-plane notification."""
+
+    if item:
+        parts = [action, item.get("id", ""), item.get("status", ""), item.get("session_id", "")]
+    else:
+        parts = [action, str(approval_needed_count())]
+    return hashlib.sha256("\n".join(str(part) for part in parts).encode("utf-8")).hexdigest()
+
+
+def notification_sent(fingerprint: str) -> bool:
+    """Return whether a notification fingerprint was already delivered."""
+
+    entry = notification_state().get("sent", {}).get(fingerprint)
+    return isinstance(entry, dict) and bool(entry.get("sent_at"))
+
+
+def html_body_from_text(text: str, *, subject: str) -> str:
+    """Render a compact plain-text notification body as HTML."""
+
+    blocks: list[str] = []
+    for block in text.split("\n\n"):
+        stripped = block.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            items = []
+            for line in stripped.splitlines():
+                value = line.strip()
+                if value.startswith("- "):
+                    items.append(f"<li>{html.escape(value[2:].strip(), quote=True)}</li>")
+            blocks.append(f"<ul>{''.join(items)}</ul>")
+        else:
+            escaped = html.escape(stripped, quote=True).replace("\n", "<br>")
+            blocks.append(f"<p>{escaped}</p>")
+    return (
+        '<!doctype html><html><head><meta charset="UTF-8">'
+        f"<title>{html.escape(subject, quote=True)}</title></head>"
+        '<body style="margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;'
+        'font-size:15px;line-height:1.65;color:#101828;">'
+        f'<div style="display:none;max-height:0;overflow:hidden;">{html.escape(subject, quote=True)}</div>'
+        '<div style="word-break:break-word;">'
+        f"{''.join(blocks)}</div></body></html>"
+    )
+
+
+def approval_needed_count() -> int:
+    """Count current approval-gated legacy finding proposals."""
+
+    proposals = build_legacy_import_proposals(read_legacy_findings())
+    return len([proposal for proposal in proposals if proposal["bucket"] == "approval_needed"])
+
+
+def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
+    """Return a phone-friendly Gmail subject."""
+
+    if action == "approval_needed":
+        return f"[route2048自動化] 承認待ち: {approval_needed_count()}件 / 自動修正停止中"
+    if action == "failed":
+        return "[route2048自動化] 失敗: run-once / 要確認"
+    if item and dispatch_result:
+        owner_area = item.get("dispatch_owner_area") or item.get("owner_area") or "unknown"
+        if dispatch_result.get("reused_existing_worker"):
+            return f"[route2048自動化] worker継続: {owner_area} / 1件"
+        return f"[route2048自動化] worker起動: {owner_area} / 1件"
+    return "[route2048自動化] 待機中: 自動対象なし"
+
+
+def notification_body(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, report: Path) -> str:
+    """Return the Japanese notification body."""
+
+    if action == "approval_needed":
+        return "\n\n".join(
+            [
+                f"route2048 自動化は、承認待ち finding が {approval_needed_count()} 件あるため自動修正を停止しています。",
+                "Gmail返信での承認は処理されません。判断や承認は Codex App の codex-automation スレッドで行ってください。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+    if not item or not dispatch_result:
+        return "\n\n".join(
+            [
+                "route2048 自動化は今回、自動で進められる対象を見つけませんでした。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+
+    owner_area = item.get("dispatch_owner_area") or item.get("owner_area") or "unknown"
+    state_line = "既存 worker に継続投入しました。" if dispatch_result.get("reused_existing_worker") else "新しい worker を起動しました。"
+    return "\n\n".join(
+        [
+            f"route2048 自動化で {owner_area} 領域の worker に1件を渡しました。",
+            "\n".join(
+                [
+                    "内容:",
+                    str(item.get("title") or item.get("id") or "-"),
+                    "",
+                    "状態:",
+                    state_line,
+                ]
+            ),
+            "\n".join(
+                [
+                    "見る場所:",
+                    f"Codex App > codex-automation > {owner_area} worker",
+                    f"session: {dispatch_result.get('session_id')}",
+                ]
+            ),
+            f"Report: {workspace_relative(report)}",
+            "このメールへの返信は処理されません。判断や承認は Codex App の該当スレッドで行ってください。",
+        ]
+    )
+
+
+def notify_gmail(
+    *,
+    action: str,
+    item: dict[str, Any] | None,
+    dispatch_result: dict[str, Any] | None,
+    report: Path,
+    send: bool,
+    force: bool,
+    to_address: str,
+) -> dict[str, Any]:
+    """Preview or send a control-plane Gmail notification."""
+
+    if action == "no_op" and not force:
+        return {"ok": True, "delivery": {"ok": True, "status": "skipped", "reason": "no useful status change"}}
+    subject = notification_subject(action, item, dispatch_result)
+    body = notification_body(action, item, dispatch_result, report)
+    fingerprint = notification_fingerprint(action, item, report)
+    deduped = notification_sent(fingerprint) and not force
+    configure_gmail_transport_env()
+    opsctl = load_opsctl()
+    recipient = to_address or opsctl.gmail_recipient_header()
+    result: dict[str, Any] = {
+        "ok": True,
+        "body_preview": body[:2000],
+        "deduped": deduped,
+        "fingerprint": fingerprint,
+        "recipient_configured": bool(recipient),
+        "report": workspace_relative(report),
+        "send_requested": send,
+        "subject": subject,
+    }
+    if deduped:
+        result["delivery"] = {"ok": True, "status": "deduped", "reason": "same notification already sent"}
+        return result
+    if not send:
+        result["delivery"] = {"ok": True, "status": "dry_run", "reason": "pass --send-gmail to deliver via Gmail"}
+        return result
+    if not recipient:
+        raise RuntimeError("Gmail recipient is required. Set --to, ROUTE2048_OPS_GMAIL_TO, or deploy/ops Gmail config.")
+    delivery = opsctl.send_gmail_message(
+        to_address=recipient,
+        subject=subject,
+        body=body,
+        html_body=html_body_from_text(body, subject=subject),
+    )
+    result["delivery"] = delivery
+    update_notification_state(
+        fingerprint,
+        {
+            "message_id": delivery.get("message_id"),
+            "report": workspace_relative(report),
+            "sent_at": now_iso(),
+            "subject": subject,
+            "thread_id": delivery.get("thread_id"),
+        },
+    )
+    return result
+
+
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one manual heartbeat-equivalent control-plane step."""
 
@@ -767,13 +1003,30 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     if not item:
         proposal = next_dispatchable_proposal(queue)
         if not proposal:
+            action = "approval_needed" if approval_needed_count() else "no_op"
             report = None
+            notification = None
             if not args.dry_run:
-                report = write_run_report("no_op", None, None, ["No dispatchable legacy finding proposals remain."])
+                note = (
+                    f"No dispatchable legacy finding proposals remain; {approval_needed_count()} approval-needed findings remain."
+                    if action == "approval_needed"
+                    else "No dispatchable legacy finding proposals remain."
+                )
+                report = write_run_report(action, None, None, [note])
+                notification = notify_gmail(
+                    action=action,
+                    item=None,
+                    dispatch_result=None,
+                    report=report,
+                    send=args.send_gmail,
+                    force=args.force_notify,
+                    to_address=args.to,
+                )
             return {
                 "ok": True,
                 "mutated": not args.dry_run,
-                "action": "no_op",
+                "action": action,
+                "notification": notification,
                 "report_path": workspace_relative(report) if report else None,
             }
         item = queue_item_from_proposal(proposal)
@@ -827,10 +1080,20 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     item["workorder_path"] = workspace_relative(workorder_path)
     write_queue(queue)
     report = write_run_report(action, item, dispatch_result, notes or ["Dispatched one pending queue item."])
+    notification = notify_gmail(
+        action=action,
+        item=item,
+        dispatch_result=dispatch_result,
+        report=report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
     return {
         "ok": True,
         "mutated": True,
         "action": action,
+        "notification": notification,
         "report_path": workspace_relative(report),
         "selected_item": item,
         "session_id": dispatch_result["session_id"],
@@ -1019,6 +1282,9 @@ def main() -> int:
     parser.add_argument("--approval-policy", choices=["untrusted", "on-request", "never"], default="never")
     parser.add_argument("--no-reuse", action="store_true")
     parser.add_argument("--session-id")
+    parser.add_argument("--send-gmail", action="store_true")
+    parser.add_argument("--force-notify", action="store_true")
+    parser.add_argument("--to", default="")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "legacy-import":

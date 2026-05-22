@@ -1,0 +1,11 @@
+{
+  "sent": {
+    "d6b8e334768d38c761bf419985233e3400484ae370fedcdc986a64aed89da388": {
+      "message_id": "19e515b5bafc09ec",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/052321-control-plane-run.md",
+      "sent_at": "2026-05-23T05:23:22+09:00",
+      "subject": "[route2048自動化] 承認待ち: 9件 / 自動修正停止中",
+      "thread_id": "19e515b5bafc09ec"
+    }
+  }
+}

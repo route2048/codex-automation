@@ -15,6 +15,7 @@
   "product_root": "codex-automation/.worktrees/route2048",
   "status": "paused_interactive_cli_worker_mode",
   "last_manual_run_at": "2026-05-23T00:55:30+09:00",
-  "updated_at": "2026-05-23T00:55:30+09:00",
+  "last_gmail_notification_at": "2026-05-23T05:23:22+09:00",
+  "updated_at": "2026-05-23T05:23:22+09:00",
   "worker_dispatch_mode": "interactive_cli"
 }
