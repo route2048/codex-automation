@@ -27,6 +27,7 @@ WORKSPACE_ROOT = CONTROL_ROOT.parents[2]
 AUTOMATION_ROOT = CONTROL_ROOT.parents[1]
 PRODUCT_ROOT = AUTOMATION_ROOT / ".worktrees" / "route2048"
 CANONICAL_PRODUCT_ROOT = WORKSPACE_ROOT / "apps" / "route2048"
+PRODUCT_WORKTREE_BRANCH = "codex/automation-route2048"
 STATE_PATH = CONTROL_ROOT / "state.json"
 QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
@@ -347,6 +348,173 @@ def git_left_right(left_ref: str, right_ref: str, *, cwd: Path = CANONICAL_PRODU
     if len(parts) != 2:
         raise SystemExit(f"unexpected git rev-list output for {left_ref}...{right_ref}: {output}")
     return int(parts[0]), int(parts[1])
+
+
+def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
+    """Return whether the automation product worktree is current and syncable."""
+
+    status: dict[str, Any] = {
+        "ok": True,
+        "source_branch": source_branch,
+        "expected_product_branch": PRODUCT_WORKTREE_BRANCH,
+        "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
+        "product_root": workspace_relative(PRODUCT_ROOT),
+        "candidate": False,
+        "syncable": False,
+        "blocked": False,
+        "blockers": [],
+        "canonical_dirty_files": [],
+        "product_dirty_files": [],
+    }
+    if not CANONICAL_PRODUCT_ROOT.exists():
+        status["blocked"] = True
+        status["blockers"].append(f"canonical product root missing: {workspace_relative(CANONICAL_PRODUCT_ROOT)}")
+        return status
+    if not PRODUCT_ROOT.exists():
+        status["blocked"] = True
+        status["blockers"].append(f"automation product worktree missing: {workspace_relative(PRODUCT_ROOT)}")
+        return status
+
+    canonical_branch = git_branch(CANONICAL_PRODUCT_ROOT)
+    canonical_dirty = git_status_lines(CANONICAL_PRODUCT_ROOT)
+    canonical_head = git_rev("HEAD", cwd=CANONICAL_PRODUCT_ROOT)
+    canonical_source_head = git_rev(source_branch, cwd=CANONICAL_PRODUCT_ROOT)
+    product_branch = git_branch(PRODUCT_ROOT)
+    product_dirty = git_status_lines(PRODUCT_ROOT)
+    product_head = git_rev("HEAD", cwd=PRODUCT_ROOT)
+    product_source_head = git_rev(source_branch, cwd=PRODUCT_ROOT)
+    product_ahead, source_ahead = git_left_right("HEAD", source_branch, cwd=PRODUCT_ROOT)
+
+    status.update(
+        {
+            "canonical_branch": canonical_branch,
+            "canonical_dirty_files": canonical_dirty,
+            "canonical_head": canonical_head,
+            "canonical_source_head": canonical_source_head,
+            "product_branch": product_branch,
+            "product_dirty_files": product_dirty,
+            "product_head": product_head,
+            "product_source_head": product_source_head,
+            "product_ahead": product_ahead,
+            "source_ahead": source_ahead,
+        }
+    )
+    if canonical_branch != source_branch:
+        status["blockers"].append(f"canonical checkout must be on {source_branch}, got {canonical_branch or '(detached)'}")
+    if canonical_dirty:
+        status["blockers"].append("canonical checkout has uncommitted changes")
+    if canonical_head != canonical_source_head:
+        status["blockers"].append(f"canonical HEAD does not match {source_branch}")
+    if product_branch != PRODUCT_WORKTREE_BRANCH:
+        status["blockers"].append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
+    if product_dirty:
+        status["blockers"].append("automation product worktree has uncommitted changes")
+    if canonical_source_head != product_source_head:
+        status["blockers"].append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
+    if product_ahead:
+        status["blockers"].append(f"automation product worktree has {product_ahead} commit(s) not in {source_branch}")
+
+    status["candidate"] = bool(source_ahead > 0)
+    status["blocked"] = bool(status["blockers"])
+    status["syncable"] = bool(status["candidate"] and not status["blocked"])
+    status["up_to_date"] = bool(product_head == canonical_source_head and not status["blocked"])
+    status["needs_attention"] = bool(status["candidate"] or status["blocked"])
+    return status
+
+
+def product_sync_action(status: dict[str, Any]) -> str | None:
+    """Choose the control-plane action for a product worktree status."""
+
+    if status.get("syncable"):
+        return "product_worktree_sync"
+    if status.get("blocked") and status.get("needs_attention"):
+        return "product_worktree_sync_blocked"
+    return None
+
+
+def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
+    """Create a report/notification item for product worktree sync state."""
+
+    source_head = str(status.get("canonical_source_head") or status.get("product_source_head") or "unknown")
+    blocker_digest = compact_digest(json.dumps(status.get("blockers", []), ensure_ascii=False, sort_keys=True))
+    suffix = source_head[:12] if action == "product_worktree_sync" else blocker_digest
+    state = "pending" if action == "product_worktree_sync" else "blocked"
+    title = (
+        f"Sync automation product worktree to {status.get('source_branch', 'develop')} {source_head[:12]}"
+        if action == "product_worktree_sync"
+        else "Automation product worktree sync is blocked"
+    )
+    return {
+        "id": f"{action}-{suffix}",
+        "kind": "product_worktree_sync",
+        "status": state,
+        "display_name": display_name_for_owner("control-plane", title),
+        "owner_area": "control-plane",
+        "title": title,
+        "source_branch": status.get("source_branch", ""),
+        "source_head": source_head,
+        "product_head": status.get("product_head", ""),
+        "source_ahead": status.get("source_ahead", 0),
+        "product_ahead": status.get("product_ahead", 0),
+        "blockers": status.get("blockers", []),
+        "canonical_dirty_files": status.get("canonical_dirty_files", []),
+        "product_dirty_files": status.get("product_dirty_files", []),
+    }
+
+
+def record_product_worktree_sync(action: str, status: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
+    """Persist the latest product worktree sync status in control-plane state."""
+
+    state = read_json(STATE_PATH) if STATE_PATH.exists() else {}
+    if not isinstance(state, dict):
+        raise SystemExit("state.json must be a JSON object")
+    timestamp = now_iso()
+    payload = {
+        "action": action,
+        "at": timestamp,
+        "canonical_head": status.get("canonical_head"),
+        "product_head": status.get("product_head"),
+        "source_branch": status.get("source_branch"),
+        "source_head": status.get("canonical_source_head") or status.get("product_source_head"),
+        "source_ahead": status.get("source_ahead"),
+        "product_ahead": status.get("product_ahead"),
+        "blocked": status.get("blocked", False),
+        "blockers": status.get("blockers", []),
+    }
+    if extra:
+        payload.update(extra)
+    state["product_worktree_sync"] = payload
+    state["last_product_worktree_sync_at"] = timestamp
+    state["updated_at"] = timestamp
+    write_json(STATE_PATH, state)
+
+
+def execute_product_worktree_sync(status: dict[str, Any]) -> dict[str, Any]:
+    """Fast-forward the automation product worktree to the canonical source branch."""
+
+    if not status.get("syncable"):
+        raise SystemExit("product worktree is not syncable")
+    before_head = str(status["product_head"])
+    source_branch = str(status["source_branch"])
+    merge_output = git_text("merge", "--ff-only", source_branch, cwd=PRODUCT_ROOT)
+    after = product_worktree_status(source_branch)
+    if after.get("blocked") or not after.get("up_to_date"):
+        raise SystemExit("product worktree sync did not finish cleanly")
+    record_product_worktree_sync(
+        "product_worktree_sync",
+        after,
+        {
+            "before_product_head": before_head,
+            "after_product_head": after.get("product_head"),
+        },
+    )
+    return {
+        "before": status,
+        "after": after,
+        "before_product_head": before_head,
+        "after_product_head": after.get("product_head"),
+        "merge_output": merge_output,
+    }
 
 
 def redacted_command_display(argv: list[str], prompt_digest: str) -> str:
@@ -1841,6 +2009,10 @@ def approval_needed_count() -> int:
 def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a phone-friendly Gmail subject."""
 
+    if action == "product_worktree_sync" and item:
+        return f"[route2048自動化] worktree更新: {str(item.get('source_head', ''))[:12]}"
+    if action == "product_worktree_sync_blocked":
+        return "[route2048自動化] worktree更新保留: 要確認"
     if action == "worker_sync" and item:
         display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
         if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
@@ -1869,6 +2041,39 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
 def notification_body(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, report: Path) -> str:
     """Return the Japanese notification body."""
 
+    if action == "product_worktree_sync" and item:
+        return "\n\n".join(
+            [
+                "route2048 自動化の product worktree を canonical develop に同期しました。",
+                "\n".join(
+                    [
+                        f"before: {str(item.get('product_head', '-'))[:12]}",
+                        f"after: {str(item.get('source_head', '-'))[:12]}",
+                        f"source_ahead: {item.get('source_ahead', '-')}",
+                    ]
+                ),
+                "次回以降の heartbeat は、最新の finding と product source を見て worker/release 判定します。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+    if action == "product_worktree_sync_blocked" and item:
+        blockers = item.get("blockers") or []
+        blocker_lines = "\n".join(f"- {blocker}" for blocker in blockers) or "- blocker details missing"
+        dirty_files = list(item.get("canonical_dirty_files") or [])[:8]
+        dirty_lines = "\n".join(f"- {path}" for path in dirty_files)
+        sections = [
+            "route2048 自動化は product worktree を最新化しようとしましたが、安全 gate で停止しました。",
+            blocker_lines,
+        ]
+        if dirty_lines:
+            sections.append("canonical checkout の未コミット例:\n" + dirty_lines)
+        sections.extend(
+            [
+                "未コミット変更または worktree 側の先行 commit を整理すると、次回 heartbeat で同期できます。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+        return "\n\n".join(sections)
     if action == "worker_sync" and item:
         display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
         if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
@@ -2138,6 +2343,73 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             "workorder_path": workspace_relative(workorder_path),
         }
 
+    source_branch = release_config(args.deploy_env)["source_branch"]
+    sync_status = product_worktree_status(source_branch)
+    sync_action = product_sync_action(sync_status)
+    if sync_action:
+        sync_item = product_sync_item(sync_status, sync_action)
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": sync_action,
+                "product_worktree": sync_status,
+                "selected_item": sync_item,
+            }
+        if sync_action == "product_worktree_sync_blocked":
+            record_product_worktree_sync(sync_action, sync_status)
+            notes = sync_status.get("blockers", []) or ["Product worktree sync is blocked."]
+            report = write_run_report(sync_action, sync_item, None, notes)
+            notification = notify_gmail(
+                action=sync_action,
+                item=sync_item,
+                dispatch_result=None,
+                report=report,
+                send=args.send_gmail,
+                force=args.force_notify,
+                to_address=args.to,
+            )
+            return {
+                "ok": True,
+                "mutated": True,
+                "action": sync_action,
+                "notification": notification,
+                "product_worktree": sync_status,
+                "report_path": workspace_relative(report),
+                "selected_item": sync_item,
+            }
+
+        sync_payload = execute_product_worktree_sync(sync_status)
+        sync_item["status"] = "synced"
+        sync_item["synced_product_head"] = sync_payload["after_product_head"]
+        notes = [
+            f"Fast-forwarded {workspace_relative(PRODUCT_ROOT)} from {sync_payload['before_product_head']} to {sync_payload['after_product_head']}.",
+            "Stopped after worktree sync; the next heartbeat can evaluate release or investigation work on the current source snapshot.",
+        ]
+        report = write_run_report(sync_action, sync_item, None, notes)
+        notification = notify_gmail(
+            action=sync_action,
+            item=sync_item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": sync_action,
+            "notification": notification,
+            "product_worktree": sync_payload["after"],
+            "report_path": workspace_relative(report),
+            "selected_item": sync_item,
+            "sync": {
+                "before_product_head": sync_payload["before_product_head"],
+                "after_product_head": sync_payload["after_product_head"],
+            },
+        }
+
     release_pending = pending_release_queue_item(queue)
     if release_pending:
         return dispatch_queue_item(
@@ -2323,11 +2595,106 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
+    """Run only the product worktree sync gate."""
+
+    source_branch = release_config(args.deploy_env)["source_branch"]
+    status = product_worktree_status(source_branch)
+    action = product_sync_action(status) or "product_worktree_current"
+    item = product_sync_item(status, action if action != "product_worktree_current" else "product_worktree_sync")
+    item["status"] = "current" if action == "product_worktree_current" else item["status"]
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": action,
+            "product_worktree": status,
+            "selected_item": item,
+        }
+
+    if action == "product_worktree_current":
+        record_product_worktree_sync(action, status)
+        report = write_run_report(action, item, None, ["Automation product worktree is already current."])
+        notification = notify_gmail(
+            action=action,
+            item=item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": action,
+            "notification": notification,
+            "product_worktree": status,
+            "report_path": workspace_relative(report),
+            "selected_item": item,
+        }
+
+    if action == "product_worktree_sync_blocked":
+        record_product_worktree_sync(action, status)
+        notes = status.get("blockers", []) or ["Product worktree sync is blocked."]
+        report = write_run_report(action, item, None, notes)
+        notification = notify_gmail(
+            action=action,
+            item=item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": action,
+            "notification": notification,
+            "product_worktree": status,
+            "report_path": workspace_relative(report),
+            "selected_item": item,
+        }
+
+    sync_payload = execute_product_worktree_sync(status)
+    item["status"] = "synced"
+    item["synced_product_head"] = sync_payload["after_product_head"]
+    report = write_run_report(
+        action,
+        item,
+        None,
+        [f"Fast-forwarded {workspace_relative(PRODUCT_ROOT)} from {sync_payload['before_product_head']} to {sync_payload['after_product_head']}."],
+    )
+    notification = notify_gmail(
+        action=action,
+        item=item,
+        dispatch_result=None,
+        report=report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
+    return {
+        "ok": True,
+        "mutated": True,
+        "action": action,
+        "notification": notification,
+        "product_worktree": sync_payload["after"],
+        "report_path": workspace_relative(report),
+        "selected_item": item,
+        "sync": {
+            "before_product_head": sync_payload["before_product_head"],
+            "after_product_head": sync_payload["after_product_head"],
+        },
+    }
+
+
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"legacy-import", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with legacy-import, release-status, run-once, worker-dispatch, or worker-sync")
+    if args.command not in {"legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with legacy-import, product-sync, release-status, run-once, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -2484,6 +2851,7 @@ def validate() -> dict[str, Any]:
     pending = [item for item in queue if item.get("status") == "pending"]
     active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
     release_payload = release_status("staging") if CANONICAL_PRODUCT_ROOT.exists() else {}
+    product_sync_payload = product_worktree_status("develop") if CANONICAL_PRODUCT_ROOT.exists() and PRODUCT_ROOT.exists() else {}
     return {
         "ok": not missing,
         "control_root": str(CONTROL_ROOT),
@@ -2496,6 +2864,7 @@ def validate() -> dict[str, Any]:
         "pending_items": len(pending),
         "workers": len(workers.get("workers", [])),
         "active_workers": len(active_workers),
+        "product_worktree": product_sync_payload,
         "release": release_payload,
     }
 
@@ -2504,7 +2873,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "legacy-import", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -2528,6 +2897,8 @@ def main() -> int:
     validate_flag_combination(args)
     if args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
+    elif args.command == "product-sync":
+        payload = product_sync_command(args)
     elif args.command == "release-status":
         payload = release_status(args.deploy_env)
         payload["mutated"] = False

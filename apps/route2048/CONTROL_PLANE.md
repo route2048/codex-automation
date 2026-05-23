@@ -50,13 +50,15 @@ to Codex App for decisions.
 2. Inspect legacy findings and reports only as input data.
 3. Sync at most one unsynced worker result.
 4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
-5. If no worker result is pending, evaluate the staging release lane.
-6. If a committed `develop` change is ready, dispatch at most one staging release worker.
-7. If no release action is pending, choose at most one investigation or maintenance action.
-8. Reuse an existing worker session when the owner area matches.
-9. Create a new worker session only when there is no matching active worker.
-10. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-11. Send Gmail only as a concise status notification when there is something useful for the user.
+5. Before selecting new work, sync `codex-automation/.worktrees/route2048` to clean canonical `apps/route2048` `develop`.
+6. If product worktree sync is blocked by dirty files, branch drift, or worktree-local commits, stop that run with a report instead of reading stale findings.
+7. If no product sync action is pending, evaluate the staging release lane.
+8. If a committed `develop` change is ready, dispatch at most one staging release worker.
+9. If no release action is pending, choose at most one investigation or maintenance action.
+10. Reuse an existing worker session when the owner area matches.
+11. Create a new worker session only when there is no matching active worker.
+12. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+13. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -67,16 +69,32 @@ python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --all
 `run-once` first syncs at most one unsynced worker result. If no result file is
 waiting but a dispatched worker has not written its result, it resumes that
 worker and asks for the missing result JSON. If no worker result is pending, it
-checks the release lane before new investigation work. A staging release worker
-is created only when `apps/route2048` is on clean `develop`, `develop` is ahead
-of `staging`, and `staging` is not ahead of `develop`. The release worker
-fast-forwards the `staging` ref from `develop`, deploys `--ref staging`, runs
-smoke checks, and writes a structured result JSON under
+checks whether the automation product worktree is behind canonical clean
+`develop`. A syncable worktree is fast-forwarded and the run stops there so the
+next heartbeat evaluates current source. A blocked sync writes a report and
+does not continue into stale findings. If the product worktree is current, the
+control plane checks the release lane before new investigation work. A staging
+release worker is created only when `apps/route2048` is on clean `develop`,
+`develop` is ahead of `staging`, and `staging` is not ahead of `develop`. The
+release worker fast-forwards the `staging` ref from `develop`, deploys `--ref
+staging`, runs smoke checks, and writes a structured result JSON under
 `codex-automation/apps/route2048/workorders/`. If no release is pending, the
 control plane picks at most one safe legacy finding candidate, writes one
 workorder, dispatches one product-read-only worker turn, updates `queue.jsonl`,
 and writes a dated control-plane report. It does not start or modify the
 scheduled heartbeat.
+
+Manual product worktree sync/status run:
+
+```bash
+python3 apps/route2048/control_plane.py product-sync --dry-run --json
+python3 apps/route2048/control_plane.py product-sync --json
+```
+
+`product-sync` only fast-forwards `codex-automation/.worktrees/route2048` when
+the canonical checkout is clean `develop`, the automation worktree is clean on
+`codex/automation-route2048`, and the automation branch has no commits ahead of
+`develop`. It does not auto-commit canonical dirty files.
 
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
