@@ -4,8 +4,8 @@
     "automation_id": "route2048-automation-control-plane-heartbeat",
     "development_thread_id": "019e49f1-d13d-72e0-93f7-2eda2e345376",
     "name": "route2048 automation control-plane",
-    "runtime_thread_id": null,
-    "runtime_thread_status": "paused_until_interactive_cli_mode_is_attached"
+    "runtime_thread_id": "019e4f01-251d-7763-9207-b1c2777ea797",
+    "runtime_thread_status": "ACTIVE"
   },
   "created_at": "2026-05-22T06:24:30+09:00",
   "gmail_policy": "notification_only",
@@ -13,11 +13,12 @@
   "last_reset_archive": "codex-automation/.archive/20260522-180432",
   "canonical_product_root": "apps/route2048",
   "product_root": "codex-automation/.worktrees/route2048",
-  "status": "paused_interactive_cli_worker_mode",
-  "last_manual_run_at": "2026-05-23T00:55:30+09:00",
-  "last_gmail_notification_at": "2026-05-23T05:23:22+09:00",
+  "status": "active_control_plane_heartbeat",
+  "last_manual_run_at": "2026-05-23T17:04:49+09:00",
+  "last_gmail_notification_at": "2026-05-23T17:04:49+09:00",
+  "last_operational_e2e_at": "2026-05-23T17:04:49+09:00",
   "last_thread_naming_update_at": "2026-05-23T09:02:00+09:00",
   "last_worker_result_contract_update_at": "2026-05-23T16:50:16+09:00",
-  "updated_at": "2026-05-23T16:50:16+09:00",
+  "updated_at": "2026-05-23T17:05:26+09:00",
   "worker_dispatch_mode": "interactive_cli"
 }
