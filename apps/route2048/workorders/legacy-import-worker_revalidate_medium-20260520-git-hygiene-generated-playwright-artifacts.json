@@ -1,5 +1,6 @@
 {
   "created_at": "2026-05-23T00:47:14+09:00",
+  "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
   "id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
   "kind": "legacy_finding_revalidation",
   "owner_area": "git",
@@ -8,6 +9,7 @@
     "bucket": "worker_revalidate_medium",
     "created_at": "2026-05-23T00:47:14+09:00",
     "dispatch_owner_area": "git",
+    "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
     "effort": "medium",
     "id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
     "kind": "legacy_finding_import",

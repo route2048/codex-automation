@@ -86,6 +86,17 @@ completion sentinel, starts `codex -C codex-automation ... <prompt>` in a PTY,
 waits for the sentinel, exits the TUI cleanly, and records the resulting
 `codex resume <session_id>` in `workers/registry.json`.
 
+Worker prompts start with a human-readable title line such as:
+
+```text
+Thread title: route2048 / worker: client / Tauri generated project files are...
+```
+
+Codex CLI does not currently expose a direct `--name` option for new interactive
+sessions, so this title line is the control plane's naming hint for Codex App.
+The same value is stored as `display_name` in queue items, workorders, worker
+registry entries, run reports, and Gmail notifications.
+
 Worker dispatch history stores the prompt digest and redacted command only; the
 full worker instruction lives in the Codex session transcript and the workorder.
 

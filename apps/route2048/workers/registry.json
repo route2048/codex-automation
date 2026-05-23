@@ -8,6 +8,7 @@
           "command": "codex -C codex-automation -s read-only -a never --no-alt-screen '<prompt sha256_16=34b4af0658035fa8>'",
           "cwd": ".",
           "dispatched_at": "2026-05-23T00:47:06+09:00",
+          "display_name": "route2048 / worker: docs / historical report files are untracked",
           "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports",
           "dry_run": false,
           "duration_seconds": 158.38,
@@ -19,6 +20,7 @@
           "workorder_id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports"
         }
       ],
+      "display_name": "route2048 / worker: docs / historical report files are untracked",
       "last_dispatch_at": "2026-05-23T00:47:06+09:00",
       "last_workorder_id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports",
       "owner_area": "docs",
@@ -35,6 +37,7 @@
           "command": "codex -C codex-automation -s read-only -a never --no-alt-screen '<prompt sha256_16=e0d96ea55ea428c8>'",
           "cwd": ".",
           "dispatched_at": "2026-05-23T00:50:05+09:00",
+          "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
           "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
           "dry_run": false,
           "duration_seconds": 170.106,
@@ -46,6 +49,7 @@
           "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts"
         }
       ],
+      "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
       "last_dispatch_at": "2026-05-23T00:50:05+09:00",
       "last_workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
       "owner_area": "git",
@@ -62,6 +66,7 @@
           "command": "codex -C codex-automation -s read-only -a never --no-alt-screen '<prompt sha256_16=55c23f7e281dd865>'",
           "cwd": ".",
           "dispatched_at": "2026-05-23T00:52:59+09:00",
+          "display_name": "route2048 / worker: client / Tauri generated project files are tracked des...",
           "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260520-git-hygiene-tauri-gen-tracked",
           "dry_run": false,
           "duration_seconds": 169.671,
@@ -77,6 +82,7 @@
           "command": "codex -C codex-automation -s read-only -a never --no-alt-screen resume 019e5061-3a8c-7ec3-a5c9-ba760680d91a '<prompt sha256_16=1558e4eaad706cb1>'",
           "cwd": ".",
           "dispatched_at": "2026-05-23T00:55:30+09:00",
+          "display_name": "route2048 / worker: client / generated native app icons drift from the sou...",
           "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
           "dry_run": false,
           "duration_seconds": 142.677,
@@ -88,6 +94,7 @@
           "workorder_id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift"
         }
       ],
+      "display_name": "route2048 / worker: client / generated native app icons drift from the sou...",
       "last_dispatch_at": "2026-05-23T00:55:30+09:00",
       "last_workorder_id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
       "owner_area": "client",

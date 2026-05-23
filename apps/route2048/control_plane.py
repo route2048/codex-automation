@@ -176,6 +176,35 @@ def compact_digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+def compact_display_fragment(value: str, *, limit: int = 48) -> str:
+    """Return a short readable fragment for worker display names."""
+
+    text = re.sub(r"\s+", " ", value.replace("`", "")).strip()
+    if not text:
+        return "manual task"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + "..."
+
+
+def display_name_for_owner(owner_area: str, title: str = "") -> str:
+    """Return a stable human-readable worker display name."""
+
+    owner = compact_display_fragment(owner_area, limit=24)
+    fragment = compact_display_fragment(title, limit=48)
+    if title:
+        return f"route2048 / worker: {owner} / {fragment}"
+    return f"route2048 / worker: {owner}"
+
+
+def display_name_for_item(item: dict[str, Any]) -> str:
+    """Return the display name for a queue item or workorder."""
+
+    owner_area = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+    title = str(item.get("title") or item.get("id") or "")
+    return display_name_for_owner(owner_area, title)
+
+
 def run_timestamp() -> str:
     """Return a compact local timestamp for report filenames."""
 
@@ -245,11 +274,13 @@ def codex_cd_arg() -> str:
     return str(AUTOMATION_ROOT.relative_to(WORKSPACE_ROOT))
 
 
-def build_worker_prompt(user_prompt: str, done_token: str) -> str:
+def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str) -> str:
     """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
 
     return "\n".join(
         [
+            f"Thread title: {display_name}",
+            "",
             "You are a route2048 automation worker controlled by the automation control plane.",
             "",
             "Boundaries:",
@@ -655,6 +686,7 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
             "attempts": 0,
             "created_at": timestamp,
             "dispatch_owner_area": normalized_owner_area(proposal["owner_area"]),
+            "display_name": display_name_for_item(proposal),
             "status": "pending",
             "updated_at": timestamp,
         }
@@ -684,6 +716,7 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
         "created_at": now_iso(),
         "id": item["id"],
         "kind": "legacy_finding_revalidation",
+        "display_name": item.get("display_name") or display_name_for_item(item),
         "owner_area": item["dispatch_owner_area"],
         "queue_item": item,
         "safety": {
@@ -702,6 +735,8 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
 
     return "\n".join(
         [
+            f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+            "",
             "Run one route2048 control-plane workorder as a read-only investigation.",
             "",
             f"Workorder: {workspace_relative(workorder_path)}",
@@ -743,6 +778,7 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
         lines.extend(
             [
                 f"- id: {item['id']}",
+                f"- display_name: {item.get('display_name') or display_name_for_item(item)}",
                 f"- title: {item.get('title', '')}",
                 f"- owner_area: {item.get('dispatch_owner_area', item.get('owner_area', ''))}",
                 f"- source_path: {item.get('source_path', '')}",
@@ -756,6 +792,7 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
         lines.extend(
             [
                 f"- session_id: {dispatch_result.get('session_id', '')}",
+                f"- display_name: {dispatch_result.get('display_name', '')}",
                 f"- reused_existing_worker: {dispatch_result.get('reused_existing_worker', False)}",
                 f"- workorder_id: {dispatch_result.get('dispatch', {}).get('workorder_id', '')}",
             ]
@@ -824,7 +861,7 @@ def notification_fingerprint(action: str, item: dict[str, Any] | None, report: P
     """Build a dedupe fingerprint for a meaningful control-plane notification."""
 
     if item:
-        parts = [action, item.get("id", ""), item.get("status", ""), item.get("session_id", "")]
+        parts = [action, item.get("id", ""), item.get("status", ""), item.get("session_id", ""), item.get("display_name", "")]
     else:
         parts = [action, str(approval_needed_count())]
     return hashlib.sha256("\n".join(str(part) for part in parts).encode("utf-8")).hexdigest()
@@ -881,10 +918,10 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
     if action == "failed":
         return "[route2048自動化] 失敗: run-once / 要確認"
     if item and dispatch_result:
-        owner_area = item.get("dispatch_owner_area") or item.get("owner_area") or "unknown"
+        display_name = item.get("display_name") or display_name_for_item(item)
         if dispatch_result.get("reused_existing_worker"):
-            return f"[route2048自動化] worker継続: {owner_area} / 1件"
-        return f"[route2048自動化] worker起動: {owner_area} / 1件"
+            return f"[route2048自動化] worker継続: {display_name}"
+        return f"[route2048自動化] worker起動: {display_name}"
     return "[route2048自動化] 待機中: 自動対象なし"
 
 
@@ -908,6 +945,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         )
 
     owner_area = item.get("dispatch_owner_area") or item.get("owner_area") or "unknown"
+    display_name = item.get("display_name") or display_name_for_item(item)
     state_line = "既存 worker に継続投入しました。" if dispatch_result.get("reused_existing_worker") else "新しい worker を起動しました。"
     return "\n\n".join(
         [
@@ -924,7 +962,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
             "\n".join(
                 [
                     "見る場所:",
-                    f"Codex App > codex-automation > {owner_area} worker",
+                    f"Codex App > codex-automation > {display_name}",
                     f"session: {dispatch_result.get('session_id')}",
                 ]
             ),
@@ -1053,6 +1091,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     write_json(workorder_path, workorder)
     dispatch_args = argparse.Namespace(
         approval_policy=args.approval_policy,
+        display_name=item.get("display_name") or display_name_for_item(item),
         dry_run=False,
         no_reuse=False,
         owner_area=item["dispatch_owner_area"],
@@ -1073,6 +1112,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     item["attempts"] = int(item.get("attempts", 0)) + 1
     item["dispatched_at"] = now_iso()
+    item["display_name"] = dispatch_result["display_name"]
     item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
     item["session_id"] = dispatch_result["session_id"]
     item["status"] = "dispatched"
@@ -1144,7 +1184,9 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area)
     workorder_id = args.workorder_id or f"manual-{owner_area}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
-    prompt = build_worker_prompt(args.prompt, done_token)
+    requested_display_name = str(args.display_name or "").strip()
+    display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(owner_area)
+    prompt = build_worker_prompt(args.prompt, done_token, display_name=display_name)
     argv = build_codex_argv(
         prompt,
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
@@ -1156,6 +1198,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     dispatch = {
         "mode": mode,
         "owner_area": owner_area,
+        "display_name": display_name,
         "workorder_id": workorder_id,
         "done_token": done_token,
         "prompt_sha256_16": prompt_digest,
@@ -1184,6 +1227,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
     if existing_worker:
+        existing_worker["display_name"] = display_name
         existing_worker["last_dispatch_at"] = timestamp
         existing_worker["last_workorder_id"] = workorder_id
         existing_worker.setdefault("dispatches", []).append(dispatch)
@@ -1192,6 +1236,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "created_at": timestamp,
                 "dispatches": [dispatch],
+                "display_name": display_name,
                 "last_dispatch_at": timestamp,
                 "last_workorder_id": workorder_id,
                 "owner_area": owner_area,
@@ -1206,6 +1251,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "ok": True,
         "mutated": True,
         "dispatch": dispatch,
+        "display_name": display_name,
         "session_id": result["session_id"],
         "reused_existing_worker": existing_worker is not None,
     }
@@ -1282,6 +1328,7 @@ def main() -> int:
     parser.add_argument("--approval-policy", choices=["untrusted", "on-request", "never"], default="never")
     parser.add_argument("--no-reuse", action="store_true")
     parser.add_argument("--session-id")
+    parser.add_argument("--display-name")
     parser.add_argument("--send-gmail", action="store_true")
     parser.add_argument("--force-notify", action="store_true")
     parser.add_argument("--to", default="")

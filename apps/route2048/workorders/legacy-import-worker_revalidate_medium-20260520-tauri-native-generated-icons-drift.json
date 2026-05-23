@@ -1,5 +1,6 @@
 {
   "created_at": "2026-05-23T00:53:08+09:00",
+  "display_name": "route2048 / worker: client / generated native app icons drift from the sou...",
   "id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
   "kind": "legacy_finding_revalidation",
   "owner_area": "client",
@@ -8,6 +9,7 @@
     "bucket": "worker_revalidate_medium",
     "created_at": "2026-05-23T00:53:08+09:00",
     "dispatch_owner_area": "client",
+    "display_name": "route2048 / worker: client / generated native app icons drift from the sou...",
     "effort": "medium",
     "id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
     "kind": "legacy_finding_import",
