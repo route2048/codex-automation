@@ -10,9 +10,9 @@ This directory is the local automation project for Codex-driven maintenance.
 
 ## Current State
 
-- Heartbeat: `route2048-automation-control-plane-heartbeat`
-- Heartbeat status: paused
-- Runtime thread: paused; recreate/attach after the interactive CLI worker mode is accepted
+- Heartbeat: `route2048-control-plane-heartbeat`
+- Heartbeat status: active
+- Runtime thread: `route2048 / control-plane` (`019e53e5-688b-7003-8da3-5eee69a056bc`)
 - Product worktree branch: `codex/automation-route2048`
 - Canonical product checkout: `apps/route2048`
 
