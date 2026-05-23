@@ -1,11 +1,39 @@
 {
   "sent": {
+    "0830a0c3a42e760546ace29b05d853c81b48b2d57ac24528a1b0f82530286ccc": {
+      "message_id": "19e5458cfc233104",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/191926-worker-sync.md",
+      "sent_at": "2026-05-23T19:19:27+09:00",
+      "subject": "[route2048自動化] 判断待ち: route2048 / worker: client / generated native app icons drift from the sou...",
+      "thread_id": "19e5458cfc233104"
+    },
+    "13aecc6a3c230f7b3b129a6ff4eff33c6d3e51727fdfe9fb88d0a9a9452a0e24": {
+      "message_id": "19e54588c6f18cf4",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/191909-control-plane-run.md",
+      "sent_at": "2026-05-23T19:19:10+09:00",
+      "subject": "[route2048自動化] worker起動: route2048 / worker: client / generated native app icons drift from the sou...",
+      "thread_id": "19e54588c6f18cf4"
+    },
+    "1f808690f5d06a1b2bc111e1cefaa87d51b2f18b84c99068277d7c56464084e2": {
+      "message_id": "19e54542e015e9cd",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/191423-worker-sync.md",
+      "sent_at": "2026-05-23T19:14:24+09:00",
+      "subject": "[route2048自動化] 判断待ち: route2048 / worker: client / Tauri generated project files are tracked des...",
+      "thread_id": "19e54542e015e9cd"
+    },
     "239671e1e42249f5f09e6d8439c31322dc589e621e4bd4a35f94b16552b8e93c": {
       "message_id": "19e53f2afaffbc03",
       "report": "codex-automation/apps/route2048/reports/2026/05/23/172753-worker-sync.md",
       "sent_at": "2026-05-23T17:27:54+09:00",
       "subject": "[route2048自動化] 判断待ち: route2048 / worker: git / generated Playwright artifacts are tracked",
       "thread_id": "19e53f2afaffbc03"
+    },
+    "8038b0a529e38cebf533776a2b9488f889a1949b3414f508c569352cd3941eda": {
+      "message_id": "19e54380f463c290",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/184339-control-plane-run.md",
+      "sent_at": "2026-05-23T18:43:40+09:00",
+      "subject": "[route2048自動化] worker継続: route2048 / worker: client / Tauri generated project files are tracked des...",
+      "thread_id": "19e54380f463c290"
     },
     "845477d10d4a660a0744d14c713db6e5d71758c000b5efa13dfd206ce2e31d73": {
       "message_id": "19e53dd8e81529bb",

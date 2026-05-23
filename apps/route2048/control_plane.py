@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,9 @@ WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
 WORKORDERS_ROOT = CONTROL_ROOT / "workorders"
 REPORTS_ROOT = CONTROL_ROOT / "reports"
 NOTIFICATION_STATE_PATH = CONTROL_ROOT / "notification_state.json"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+CODEX_STATE_DB_PATH = CODEX_HOME / "state_5.sqlite"
+CODEX_SESSION_INDEX_PATH = CODEX_HOME / "session_index.jsonl"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
 OPSCTL_PATH = PRODUCT_ROOT / "deploy" / "ops" / "tools" / "opsctl.py"
 WORKER_DONE_PREFIX = "CODEX_WORKER_TURN_COMPLETE:"
@@ -277,7 +281,7 @@ def command_display(argv: list[str]) -> str:
 def redacted_command_display(argv: list[str], prompt_digest: str) -> str:
     """Format a Codex worker command without storing the full prompt."""
 
-    return command_display([*argv[:-1], f"<prompt sha256_16={prompt_digest}>"])
+    return f"{command_display(argv)} <tui-paste sha256_16={prompt_digest}>"
 
 
 def strip_terminal_output(output: str) -> str:
@@ -285,6 +289,61 @@ def strip_terminal_output(output: str) -> str:
 
     without_ansi = ANSI_RE.sub("", output)
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", without_ansi)
+
+
+def register_codex_thread_title(session_id: str, display_name: str) -> dict[str, Any]:
+    """Make a worker session readable in Codex App thread lists."""
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "session_id": session_id,
+        "display_name": display_name,
+        "state_db_updated": False,
+        "session_index_appended": False,
+    }
+    now_ms = int(time.time() * 1000)
+    now_seconds = int(now_ms / 1000)
+    if CODEX_STATE_DB_PATH.exists():
+        try:
+            with sqlite3.connect(CODEX_STATE_DB_PATH, timeout=5) as connection:
+                cursor = connection.execute(
+                    """
+                    update threads
+                    set title = ?,
+                        preview = case when preview = '' then ? else preview end,
+                        updated_at = ?,
+                        updated_at_ms = ?
+                    where id = ?
+                    """,
+                    (display_name, display_name, now_seconds, now_ms, session_id),
+                )
+                result["state_db_updated"] = cursor.rowcount > 0
+        except sqlite3.Error as exc:
+            result["ok"] = False
+            result["state_db_error"] = str(exc)
+    else:
+        result["state_db_missing"] = str(CODEX_STATE_DB_PATH)
+
+    try:
+        CODEX_SESSION_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with CODEX_SESSION_INDEX_PATH.open("a", encoding="utf-8") as index_file:
+            index_file.write(
+                json.dumps(
+                    {
+                        "id": session_id,
+                        "thread_name": display_name,
+                        "updated_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        result["session_index_appended"] = True
+    except OSError as exc:
+        result["ok"] = False
+        result["session_index_error"] = str(exc)
+    return result
 
 
 def codex_cd_arg() -> str:
@@ -296,6 +355,9 @@ def codex_cd_arg() -> str:
 def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str) -> str:
     """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
 
+    if not done_token.startswith(WORKER_DONE_PREFIX):
+        raise SystemExit("worker done token must use the configured prefix")
+    done_suffix = done_token.removeprefix(WORKER_DONE_PREFIX)
     return "\n".join(
         [
             f"Thread title: {display_name}",
@@ -312,14 +374,14 @@ def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str)
             "Task:",
             user_prompt.strip(),
             "",
-            "When this turn is complete, end your final answer with this exact line:",
-            done_token,
+            "When this turn is complete, end your final answer with one completion line.",
+            f"The line must be the literal prefix `{WORKER_DONE_PREFIX}` followed immediately by the suffix `{done_suffix}`.",
+            "Do not add quotes, spaces, or other text on that completion line.",
         ]
     )
 
 
 def build_codex_argv(
-    prompt: str,
     *,
     resume_session_id: str | None,
     sandbox: str,
@@ -338,32 +400,53 @@ def build_codex_argv(
         "--no-alt-screen",
     ]
     if resume_session_id:
-        return [*base, "resume", resume_session_id, prompt]
-    return [*base, prompt]
+        return [*base, "resume", resume_session_id]
+    return base
 
 
 def run_interactive_codex(
     argv: list[str],
     *,
+    prompt: str,
     done_token: str,
     resume_session_id: str | None,
     timeout_seconds: int,
 ) -> dict[str, Any]:
-    """Run interactive Codex through Expect and close it after the sentinel."""
+    """Open interactive Codex, paste a prompt like a manual TUI user, then close after the sentinel."""
 
     expect_path = shutil.which("expect")
     if not expect_path:
         raise SystemExit("worker-dispatch requires the `expect` command")
     started_at = time.monotonic()
     script = r"""
-set timeout [lindex $argv 0]
+set run_timeout [lindex $argv 0]
 set done_token [lindex $argv 1]
-set cmd [lrange $argv 2 end]
+set prompt_path [lindex $argv 2]
+set cmd [lrange $argv 3 end]
+set prompt_file [open $prompt_path r]
+set prompt [read $prompt_file]
+close $prompt_file
 set transcript ""
-set idle_timeout 45
+set startup_timeout 20
+set idle_timeout 120
+set prompt_sent 0
 set exit_sent 0
-set timeout $idle_timeout
+set timeout $startup_timeout
 set stty_init "rows 24 columns 80"
+
+proc submit_prompt_once {} {
+    global prompt prompt_sent idle_timeout timeout
+    if {$prompt_sent == 0} {
+        send -- "\033\[200~"
+        send -- $prompt
+        send -- "\033\[201~"
+        after 100
+        send -- "\r"
+        set prompt_sent 1
+        set timeout $idle_timeout
+    }
+}
+
 spawn {*}$cmd
 expect {
     -exact "\033\[6n" {
@@ -391,6 +474,10 @@ expect {
         exit [lindex $result 3]
     }
     timeout {
+        if {$prompt_sent == 0} {
+            submit_prompt_once
+            exp_continue
+        }
         if {$exit_sent == 0} {
             send -- "/exit\n"
             after 200
@@ -406,6 +493,10 @@ expect {
         append transcript $expect_out(0,string)
         if {[string length $transcript] > 20000} {
             set transcript [string range $transcript end-20000 end]
+        }
+        if {$prompt_sent == 0} {
+            after 1000
+            submit_prompt_once
         }
         if {$exit_sent == 0 && [string first $done_token $transcript] >= 0} {
             send -- "/exit\n"
@@ -427,9 +518,12 @@ expect {
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".expect", delete=False) as script_file:
             script_file.write(script)
             script_path = script_file.name
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".prompt", delete=False) as prompt_file:
+            prompt_file.write(prompt)
+            prompt_path = prompt_file.name
         try:
             completed = subprocess.run(
-                [expect_path, script_path, str(timeout_seconds), done_token, *argv],
+                [expect_path, script_path, str(timeout_seconds), done_token, prompt_path, *argv],
                 cwd=WORKSPACE_ROOT,
                 env=env,
                 text=True,
@@ -439,6 +533,7 @@ expect {
             )
         finally:
             Path(script_path).unlink(missing_ok=True)
+            Path(prompt_path).unlink(missing_ok=True)
     except subprocess.TimeoutExpired as exc:
         output = "".join(part for part in (exc.stdout or "", exc.stderr or ""))
         raise SystemExit(f"interactive Codex worker subprocess timed out; tail={output[-1200:]}") from exc
@@ -1725,7 +1820,6 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(owner_area)
     prompt = build_worker_prompt(args.prompt, done_token, display_name=display_name)
     argv = build_codex_argv(
-        prompt,
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
         sandbox=args.sandbox,
         approval_policy=args.approval_policy,
@@ -1749,11 +1843,13 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
 
     result = run_interactive_codex(
         argv,
+        prompt=prompt,
         done_token=done_token,
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
         timeout_seconds=args.timeout_seconds,
     )
     timestamp = now_iso()
+    thread_registration = register_codex_thread_title(result["session_id"], display_name)
     dispatch.update(
         {
             "dry_run": False,
@@ -1761,6 +1857,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "duration_seconds": result["duration_seconds"],
             "output_bytes": result["output_bytes"],
             "dispatched_at": timestamp,
+            "thread_registration": thread_registration,
         }
     )
     if existing_worker:
@@ -1791,6 +1888,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "display_name": display_name,
         "session_id": result["session_id"],
         "reused_existing_worker": existing_worker is not None,
+        "thread_registration": thread_registration,
     }
 
 

@@ -19,8 +19,8 @@
   "last_operational_e2e_at": "2026-05-23T17:04:49+09:00",
   "last_approval_gate_policy_update_at": "2026-05-23T17:22:56+09:00",
   "last_runtime_thread_retarget_at": "2026-05-23T17:13:55+09:00",
-  "last_thread_naming_update_at": "2026-05-23T09:02:00+09:00",
+  "last_thread_naming_update_at": "2026-05-23T19:13:05+09:00",
   "last_worker_result_contract_update_at": "2026-05-23T16:50:16+09:00",
-  "updated_at": "2026-05-23T17:28:08+09:00",
-  "worker_dispatch_mode": "interactive_cli"
+  "updated_at": "2026-05-23T19:13:05+09:00",
+  "worker_dispatch_mode": "manual_tui_paste_with_title_registration"
 }

@@ -23,6 +23,56 @@
     "title": "Tauri generated project files are tracked despite ignore policy",
     "updated_at": "2026-05-23T00:50:09+09:00"
   },
+  "result": {
+    "changed_files": [],
+    "needs_user": true,
+    "next_action": "ask_user",
+    "recommendation": "approval_required",
+    "risk": "medium",
+    "session_id": "",
+    "status": "still_valid",
+    "summary": "Finding is still valid. client/src-tauri/gen remains tracked while client/.gitignore ignores src-tauri/gen/, and capabilities/default.json still references a generated schema under ../gen/schemas/desktop-schema.json. The fix requires a policy decision before product edits: treat src-tauri/gen as reproducible generated output and de-index/move source-owned references, or intentionally track native project files and narrow the ignore rule.",
+    "verification": {
+      "already_run": [
+        {
+          "command": "sed -n '1,220p' apps/route2048/workorders/legacy-import-worker_revalidate_medium-20260520-git-hygiene-tauri-gen-tracked.json",
+          "cwd": "codex-automation",
+          "result": "Read workorder and confirmed result schema plus read-only/product-edit restrictions."
+        },
+        {
+          "command": "sed -n '1,260p' .worktrees/route2048/reports/autonomous-audit/findings/open/20260520-git-hygiene-tauri-gen-tracked.md",
+          "cwd": "codex-automation",
+          "result": "Read finding. It reports tracked files under client/src-tauri/gen despite client/.gitignore ignoring src-tauri/gen/."
+        },
+        {
+          "command": "git ls-files -ci --exclude-standard client/src-tauri/gen | wc -l",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "79 tracked ignored files remain under client/src-tauri/gen."
+        },
+        {
+          "command": "git check-ignore -v --no-index client/src-tauri/gen/android/build.gradle.kts client/src-tauri/gen/apple/project.yml client/src-tauri/gen/schemas/mobile-schema.json",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "All representative generated files match client/.gitignore:11 src-tauri/gen/."
+        },
+        {
+          "command": "nl -ba client/src-tauri/capabilities/default.json | sed -n '1,40p'",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "Line 2 still uses $schema ../gen/schemas/desktop-schema.json."
+        }
+      ],
+      "suggested_commands": [
+        {
+          "command": "git ls-files -ci --exclude-standard client/src-tauri/gen | wc -l",
+          "cwd": "codex-automation/.worktrees/route2048"
+        },
+        {
+          "command": "git check-ignore -v --no-index client/src-tauri/gen/android/build.gradle.kts client/src-tauri/gen/apple/project.yml client/src-tauri/gen/schemas/mobile-schema.json",
+          "cwd": "codex-automation/.worktrees/route2048"
+        }
+      ]
+    },
+    "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-tauri-gen-tracked"
+  },
   "result_path": "codex-automation/apps/route2048/workorders/legacy-import-worker_revalidate_medium-20260520-git-hygiene-tauri-gen-tracked.result.json",
   "result_schema": {
     "changed_files": "array of workspace-relative paths; empty for read-only investigation",
@@ -39,6 +89,7 @@
     },
     "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-tauri-gen-tracked"
   },
+  "result_synced_at": "2026-05-23T19:14:23+09:00",
   "safety": {
     "allow_control_plane_result_write": true,
     "allow_product_edits": false,

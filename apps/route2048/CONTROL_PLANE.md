@@ -92,9 +92,15 @@ python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --pr
 
 The second dispatch reuses an active worker when the owner area matches. The
 control-plane helper wraps the worker prompt with safety boundaries and a
-completion sentinel, starts `codex -C codex-automation ... <prompt>` in a PTY,
-waits for the sentinel, exits the TUI cleanly, and records the resulting
-`codex resume <session_id>` in `workers/registry.json`.
+completion sentinel, starts `codex -C codex-automation ...` in a PTY with no
+prompt argument, pastes the wrapped prompt into the TUI input like a manual
+operator, waits for the sentinel, exits the TUI cleanly, and records the
+resulting `codex resume <session_id>` in `workers/registry.json`.
+
+After every successful dispatch, the helper also registers the worker's
+`display_name` in Codex local thread metadata (`state_5.sqlite` and
+`session_index.jsonl`) so Codex App can show a readable worker thread title
+instead of the full first prompt body.
 
 Worker prompts start with a human-readable title line such as:
 
@@ -103,9 +109,10 @@ Thread title: route2048 / worker: client / Tauri generated project files are...
 ```
 
 Codex CLI does not currently expose a direct `--name` option for new interactive
-sessions, so this title line is the control plane's naming hint for Codex App.
-The same value is stored as `display_name` in queue items, workorders, worker
-registry entries, run reports, and Gmail notifications.
+sessions. The title line gives the model context, while the post-dispatch local
+metadata update gives Codex App the readable title. The same value is stored as
+`display_name` in queue items, workorders, worker registry entries, run reports,
+and Gmail notifications.
 
 Worker dispatch history stores the prompt digest and redacted command only; the
 full worker instruction lives in the Codex session transcript and the workorder.

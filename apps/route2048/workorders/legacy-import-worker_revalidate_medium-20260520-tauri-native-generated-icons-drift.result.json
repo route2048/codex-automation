@@ -1,0 +1,74 @@
+{
+  "workorder_id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
+  "session_id": "",
+  "status": "still_valid",
+  "recommendation": "approval_required",
+  "summary": "Finding is still valid. Android and iOS native generated icon resources still differ from the source icon set under client/src-tauri/icons, generated-only native resource files remain present, and client/src-tauri/gen is still tracked while client/.gitignore ignores src-tauri/gen/. The fix requires a source-of-truth policy decision before product edits: regenerate and treat client/src-tauri/icons as canonical with a drift check, or intentionally source-own the generated native resources and update the ignore policy.",
+  "changed_files": [],
+  "verification": {
+    "already_run": [
+      {
+        "cwd": "codex-automation",
+        "command": "sed -n '1,220p' apps/route2048/workorders/legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift.json",
+        "result": "Read workorder and confirmed read-only/product-edit restrictions plus result schema."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "sed -n '1,220p' .worktrees/route2048/reports/autonomous-audit/findings/open/20260520-tauri-native-generated-icons-drift.md",
+        "result": "Read finding. It reports drift between client/src-tauri/icons and generated Android/iOS native app icon resources."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "diff -qr .worktrees/route2048/client/src-tauri/icons/android .worktrees/route2048/client/src-tauri/gen/android/app/src/main/res",
+        "result": "Still reports generated-only Android resource directories/files and differences for all matching launcher PNGs under mipmap-hdpi, mipmap-mdpi, mipmap-xhdpi, mipmap-xxhdpi, and mipmap-xxxhdpi."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "diff -qr .worktrees/route2048/client/src-tauri/icons/ios .worktrees/route2048/client/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset",
+        "result": "Still reports differences for all matching iOS AppIcon PNG files and generated-only Contents.json."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "shasum -a 256 .worktrees/route2048/client/src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png .worktrees/route2048/client/src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png .worktrees/route2048/client/src-tauri/icons/ios/AppIcon-512@2x.png .worktrees/route2048/client/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png",
+        "result": "Representative source/generated Android and iOS PNG pairs have different SHA-256 hashes."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "git -C .worktrees/route2048 ls-files -ci --exclude-standard client/src-tauri/gen",
+        "result": "Tracked ignored generated files remain under client/src-tauri/gen, including generated Android/iOS icon resources."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "sed -n '1,180p' .worktrees/route2048/client/.gitignore",
+        "result": "client/.gitignore still ignores src-tauri/gen/."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "sed -n '1,120p' .worktrees/route2048/client/src-tauri/gen/android/app/src/main/res/values/strings.xml && rg -n 'productName|identifier|appName|route2048' .worktrees/route2048/client/src-tauri/tauri.conf.json",
+        "result": "Generated Android strings still use route2048-mobile while tauri.conf.json productName remains route2048."
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "git -C .worktrees/route2048 status --short",
+        "result": "No product worktree changes were present after read-only verification."
+      }
+    ],
+    "suggested_commands": [
+      {
+        "cwd": "codex-automation",
+        "command": "diff -qr .worktrees/route2048/client/src-tauri/icons/android .worktrees/route2048/client/src-tauri/gen/android/app/src/main/res"
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "diff -qr .worktrees/route2048/client/src-tauri/icons/ios .worktrees/route2048/client/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset"
+      },
+      {
+        "cwd": "codex-automation",
+        "command": "git -C .worktrees/route2048 ls-files -ci --exclude-standard client/src-tauri/gen"
+      }
+    ]
+  },
+  "needs_user": true,
+  "risk": "medium",
+  "next_action": "ask_user"
+}
