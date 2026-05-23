@@ -11,6 +11,13 @@
   "gmail_policy": "notification_only",
   "legacy_policy": "retired_heartbeats_deleted_gmail_approval_retired",
   "last_reset_archive": "codex-automation/.archive/20260522-180432",
+  "release_lane": {
+    "canonical_branch": "develop",
+    "enabled": true,
+    "prod_policy": "approval_required",
+    "staging_auto_deploy": true,
+    "staging_release_ref": "staging"
+  },
   "canonical_product_root": "apps/route2048",
   "product_root": "codex-automation/.worktrees/route2048",
   "status": "active_control_plane_heartbeat",
@@ -21,6 +28,7 @@
   "last_runtime_thread_retarget_at": "2026-05-23T17:13:55+09:00",
   "last_thread_naming_update_at": "2026-05-23T19:13:05+09:00",
   "last_worker_result_contract_update_at": "2026-05-23T16:50:16+09:00",
-  "updated_at": "2026-05-23T19:13:05+09:00",
+  "last_release_lane_update_at": "2026-05-24T01:08:11+09:00",
+  "updated_at": "2026-05-24T01:08:11+09:00",
   "worker_dispatch_mode": "manual_tui_paste_with_title_registration"
 }

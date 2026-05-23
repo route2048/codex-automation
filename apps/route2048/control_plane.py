@@ -38,6 +38,28 @@ CODEX_STATE_DB_PATH = CODEX_HOME / "state_5.sqlite"
 CODEX_SESSION_INDEX_PATH = CODEX_HOME / "session_index.jsonl"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
 OPSCTL_PATH = PRODUCT_ROOT / "deploy" / "ops" / "tools" / "opsctl.py"
+DEPLOYCTL_PATH = WORKSPACE_ROOT / "deploy" / "scripts" / "deployctl.py"
+RELEASE_OWNER_AREA = "release"
+RELEASE_ENV_CONFIG = {
+    "staging": {
+        "source_branch": "develop",
+        "target_branch": "staging",
+        "release_ref": "staging",
+        "base_url": "https://staging.20020911.com",
+        "api_url": "https://api.staging.20020911.com",
+        "payments_api_url": "https://api.payments.staging.20020911.com",
+        "orchestrator_url": "https://orchestrator.staging.20020911.com",
+    },
+    "prod": {
+        "source_branch": "staging",
+        "target_branch": "master",
+        "release_ref": "master",
+        "base_url": "https://route2048.com",
+        "api_url": "https://api.route2048.com",
+        "payments_api_url": "https://api.payments.route2048.com",
+        "orchestrator_url": "https://orchestrator.route2048.com",
+    },
+}
 WORKER_DONE_PREFIX = "CODEX_WORKER_TURN_COMPLETE:"
 WORKER_SESSION_RE = re.compile(r"codex resume ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 ANSI_RE = re.compile(
@@ -60,6 +82,8 @@ RESULT_STATUS_TO_QUEUE_STATUS = {
     "failed": "failed",
     "needs_more_investigation": "needs_more_investigation",
     "safe_fix_candidate": "reviewed",
+    "staging_deploy_blocked": "needs_user",
+    "staging_deployed": "deployed",
     "stale_or_invalid": "close_candidate",
     "still_valid": "reviewed",
 }
@@ -67,12 +91,14 @@ RESULT_RECOMMENDATIONS = {
     "approval_required",
     "ask_user",
     "close_candidate",
+    "deployed",
     "fix_with_worker",
     "more_investigation",
     "no_action",
+    "retry_deploy",
     "safe_fix_candidate",
 }
-RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "no_action", "requeue_investigation"}
+RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "monitor", "no_action", "requeue_investigation", "retry_deploy"}
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 APPROVAL_OWNER_TERMS = {
     "auth",
@@ -276,6 +302,51 @@ def command_display(argv: list[str]) -> str:
     """Format a command for logs without shell execution."""
 
     return " ".join(shlex.quote(arg) for arg in argv)
+
+
+def run_process_text(argv: list[str], *, cwd: Path) -> str:
+    """Run a local read-only process and return stdout."""
+
+    completed = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        message = completed.stderr.strip() or completed.stdout.strip() or f"exit status {completed.returncode}"
+        raise SystemExit(f"{command_display(argv)} failed in {workspace_relative(cwd)}: {message}")
+    return completed.stdout.strip()
+
+
+def git_text(*args: str, cwd: Path = CANONICAL_PRODUCT_ROOT) -> str:
+    """Run git and return stdout."""
+
+    return run_process_text(["git", *args], cwd=cwd)
+
+
+def git_status_lines(cwd: Path) -> list[str]:
+    """Return porcelain status lines for a git worktree."""
+
+    output = git_text("status", "--porcelain=v1", "--untracked-files=all", cwd=cwd)
+    return [line for line in output.splitlines() if line.strip()]
+
+
+def git_branch(cwd: Path) -> str:
+    """Return the current branch name for a git worktree."""
+
+    return git_text("branch", "--show-current", cwd=cwd)
+
+
+def git_rev(ref: str, *, cwd: Path = CANONICAL_PRODUCT_ROOT) -> str:
+    """Resolve a git ref to a commit SHA."""
+
+    return git_text("rev-parse", ref, cwd=cwd)
+
+
+def git_left_right(left_ref: str, right_ref: str, *, cwd: Path = CANONICAL_PRODUCT_ROOT) -> tuple[int, int]:
+    """Return left-only and right-only commit counts for two refs."""
+
+    output = git_text("rev-list", "--left-right", "--count", f"{left_ref}...{right_ref}", cwd=cwd)
+    parts = output.split()
+    if len(parts) != 2:
+        raise SystemExit(f"unexpected git rev-list output for {left_ref}...{right_ref}: {output}")
+    return int(parts[0]), int(parts[1])
 
 
 def redacted_command_display(argv: list[str], prompt_digest: str) -> str:
@@ -809,12 +880,27 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
 
 
 def pending_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return the oldest pending queue item."""
+    """Return the oldest pending legacy finding queue item."""
 
     for item in queue:
-        if item.get("status") == "pending":
+        if item.get("kind") == "legacy_finding_import" and item.get("status") == "pending":
             return item
     return None
+
+
+def pending_release_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the oldest pending release queue item."""
+
+    for item in queue:
+        if item.get("kind") == "staging_release" and item.get("status") == "pending":
+            return item
+    return None
+
+
+def release_queue_item_exists(queue: list[dict[str, Any]], release_id: str) -> bool:
+    """Return whether a release queue item already exists for a release id."""
+
+    return any(item.get("id") == release_id for item in queue)
 
 
 def queue_item_has_result_file(item: dict[str, Any]) -> bool:
@@ -840,6 +926,128 @@ def dispatched_without_result_item(queue: list[dict[str, Any]]) -> dict[str, Any
     return None
 
 
+def release_config(env: str) -> dict[str, str]:
+    """Return release-lane configuration for an environment."""
+
+    if env not in RELEASE_ENV_CONFIG:
+        allowed = ", ".join(sorted(RELEASE_ENV_CONFIG))
+        raise SystemExit(f"unsupported deploy environment `{env}`; expected one of: {allowed}")
+    return RELEASE_ENV_CONFIG[env]
+
+
+def release_status(env: str = "staging") -> dict[str, Any]:
+    """Evaluate whether a deploy release lane can run."""
+
+    config = release_config(env)
+    source_branch = config["source_branch"]
+    target_branch = config["target_branch"]
+    status: dict[str, Any] = {
+        "ok": True,
+        "env": env,
+        "source_branch": source_branch,
+        "target_branch": target_branch,
+        "release_ref": config["release_ref"],
+        "candidate": False,
+        "blocked": False,
+        "blockers": [],
+        "dirty_files": [],
+    }
+    if not DEPLOYCTL_PATH.exists():
+        status["blocked"] = True
+        status["blockers"].append(f"deployctl missing: {workspace_relative(DEPLOYCTL_PATH)}")
+    if not CANONICAL_PRODUCT_ROOT.exists():
+        status["blocked"] = True
+        status["blockers"].append(f"canonical product root missing: {workspace_relative(CANONICAL_PRODUCT_ROOT)}")
+        return status
+
+    current_branch = git_branch(CANONICAL_PRODUCT_ROOT)
+    dirty_files = git_status_lines(CANONICAL_PRODUCT_ROOT)
+    source_head = git_rev(source_branch)
+    target_head = git_rev(target_branch)
+    source_ahead, target_ahead = git_left_right(source_branch, target_branch)
+    status.update(
+        {
+            "current_branch": current_branch,
+            "dirty_files": dirty_files,
+            "source_ahead": source_ahead,
+            "source_head": source_head,
+            "target_ahead": target_ahead,
+            "target_head": target_head,
+        }
+    )
+    if env == "prod":
+        status["blocked"] = True
+        status["blockers"].append("prod release apply requires explicit human approval")
+    if current_branch != source_branch:
+        status["blocked"] = True
+        status["blockers"].append(f"canonical checkout must stay on {source_branch}, got {current_branch or '(detached)'}")
+    if dirty_files:
+        status["blocked"] = True
+        status["blockers"].append("canonical checkout has uncommitted changes")
+    if target_ahead:
+        status["blocked"] = True
+        status["blockers"].append(f"{target_branch} has {target_ahead} commit(s) not in {source_branch}")
+    status["candidate"] = bool(source_ahead > 0)
+    status["deployable"] = bool(status["candidate"] and not status["blocked"])
+    return status
+
+
+def release_id_for_status(status: dict[str, Any]) -> str:
+    """Return a stable release workorder id for a release status."""
+
+    env = str(status["env"])
+    source_head = str(status.get("source_head") or "unknown")
+    return f"release-{env}-{source_head[:12]}"
+
+
+def queue_item_from_release_status(status: dict[str, Any]) -> dict[str, Any]:
+    """Create a release queue item from release status."""
+
+    timestamp = now_iso()
+    env = str(status["env"])
+    source_branch = str(status["source_branch"])
+    target_branch = str(status["target_branch"])
+    source_head = str(status["source_head"])
+    item_id = release_id_for_status(status)
+    title = f"Deploy {env} from {source_branch} {source_head[:12]}"
+    return {
+        "attempts": 0,
+        "created_at": timestamp,
+        "current_branch": status.get("current_branch", ""),
+        "dirty_files": status.get("dirty_files", []),
+        "dispatch_owner_area": RELEASE_OWNER_AREA,
+        "display_name": display_name_for_owner(RELEASE_OWNER_AREA, title),
+        "env": env,
+        "id": item_id,
+        "kind": "staging_release",
+        "owner_area": RELEASE_OWNER_AREA,
+        "release_ref": status["release_ref"],
+        "source_ahead": status["source_ahead"],
+        "source_branch": source_branch,
+        "source_head": source_head,
+        "status": "pending",
+        "target_ahead": status["target_ahead"],
+        "target_branch": target_branch,
+        "target_head": status["target_head"],
+        "title": title,
+        "updated_at": timestamp,
+    }
+
+
+def next_release_candidate(queue: list[dict[str, Any]], *, env: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return release status and a queue item when a new release is needed."""
+
+    status = release_status(env)
+    if not status.get("candidate"):
+        return status, None
+    release_id = release_id_for_status(status)
+    if release_queue_item_exists(queue, release_id):
+        return status, None
+    if status.get("blocked"):
+        return status, None
+    return status, queue_item_from_release_status(status)
+
+
 def workorder_path_for(item: dict[str, Any]) -> Path:
     """Return the deterministic workorder path for a queue item."""
 
@@ -852,8 +1060,67 @@ def result_path_for_workorder_id(workorder_id: str) -> Path:
     return WORKORDERS_ROOT / f"{workorder_id}.result.json"
 
 
+def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
+    """Build a workorder for a staging release worker."""
+
+    env = str(item["env"])
+    config = release_config(env)
+    result_path = result_path_for_workorder_id(item["id"])
+    return {
+        "created_at": now_iso(),
+        "id": item["id"],
+        "kind": "staging_release",
+        "display_name": item.get("display_name") or display_name_for_item(item),
+        "env": env,
+        "owner_area": RELEASE_OWNER_AREA,
+        "queue_item": item,
+        "release": {
+            "api_url": config["api_url"],
+            "base_url": config["base_url"],
+            "orchestrator_url": config["orchestrator_url"],
+            "payments_api_url": config["payments_api_url"],
+            "release_ref": config["release_ref"],
+            "source_branch": config["source_branch"],
+            "source_head": item["source_head"],
+            "target_branch": config["target_branch"],
+            "target_head_before": item["target_head"],
+        },
+        "result_path": workspace_relative(result_path),
+        "result_schema": {
+            "changed_files": "array of workspace-relative paths; use [] unless reports were written",
+            "needs_user": "boolean",
+            "next_action": "monitor | ask_user | retry_deploy | no_action",
+            "recommendation": "deployed | retry_deploy | ask_user | approval_required | no_action",
+            "risk": "low | medium | high | unknown",
+            "session_id": "Codex worker session id if known; empty string allowed",
+            "status": "staging_deployed | staging_deploy_blocked | failed",
+            "summary": "short deploy result summary",
+            "verification": {
+                "already_run": "array of strings or compact JSON command evidence objects",
+                "suggested_commands": "array of strings or compact JSON command objects",
+            },
+            "workorder_id": item["id"],
+        },
+        "safety": {
+            "allow_branch_promotion": True,
+            "allow_staging_release_apply": env == "staging",
+            "allow_prod_release_apply": False,
+            "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
+            "forbidden": [
+                "production release apply without explicit human approval",
+                "Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, push",
+            ],
+            "release_source": "deploy staging only from refs/heads/staging after fast-forwarding staging from develop",
+            "result_write_path": workspace_relative(result_path),
+        },
+    }
+
+
 def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
     """Build a workorder for a focused worker investigation."""
+
+    if item.get("kind") == "staging_release":
+        return build_release_workorder(item)
 
     result_path = result_path_for_workorder_id(item["id"])
     return {
@@ -892,8 +1159,53 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> str:
+    """Build a staging deploy worker prompt."""
+
+    env = str(item["env"])
+    config = release_config(env)
+    result_path = result_path_for_workorder_id(item["id"])
+    return "\n".join(
+        [
+            f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+            "",
+            "Run one route2048 control-plane release workorder.",
+            "",
+            f"Workorder: {workspace_relative(workorder_path)}",
+            f"Result file: {workspace_relative(result_path)}",
+            f"Environment: {env}",
+            f"Source branch: {config['source_branch']}",
+            f"Target branch / release ref: {config['target_branch']}",
+            f"Expected source head: {item['source_head']}",
+            "",
+            "Hard gates:",
+            "- This workorder permits staging release only. Do not run production release apply.",
+            "- Do not run Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, stage, push, or modify files outside the release/report result boundary.",
+            "- Before mutating anything, verify canonical checkout `apps/route2048` is on `develop`, clean, and `develop...staging` has develop ahead and staging not ahead.",
+            "- If any gate fails, do not deploy. Write a result JSON with status `staging_deploy_blocked`, needs_user true, and next_action `ask_user`.",
+            "",
+            "Staging release procedure:",
+            "1. Run `git -C apps/route2048 branch -f staging develop` from `/Users/takatoshi/workspace` to fast-forward the staging ref without switching the editor checkout away from develop.",
+            "2. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging validate`.",
+            "3. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging state doctor`.",
+            "4. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release plan --ref staging`.",
+            "5. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release apply --ref staging --yes`.",
+            f"6. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test smoke --base-url {config['base_url']}`.",
+            f"7. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test live-smoke --base-url {config['base_url']} --api-url {config['api_url']} --payments-api-url {config['payments_api_url']} --orchestrator-url {config['orchestrator_url']}`.",
+            "8. Write exactly one result JSON at the Result file path. Include command evidence, changed_files, risk, and residual risk.",
+            "",
+            "The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
+            "Use status `staging_deployed`, recommendation `deployed`, needs_user false, next_action `monitor` only after the release and smoke checks pass.",
+            "End with a concise Japanese status and the result file path.",
+        ]
+    )
+
+
 def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> str:
     """Build a product-read-only worker prompt for a queued workorder."""
+
+    if item.get("kind") == "staging_release":
+        return release_worker_prompt_for_workorder(item, workorder_path)
 
     return "\n".join(
         [
@@ -919,8 +1231,37 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
     )
 
 
+def release_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> str:
+    """Build a prompt asking a release worker to write a missing result."""
+
+    return "\n".join(
+        [
+            f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+            "",
+            "Continue this route2048 release workorder only far enough to write the missing result JSON.",
+            "",
+            f"Workorder: {workspace_relative(workorder_path)}",
+            f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+            f"Environment: {item.get('env', 'staging')}",
+            f"Source branch: {item.get('source_branch', 'develop')}",
+            f"Target branch / release ref: {item.get('target_branch', 'staging')}",
+            "",
+            "Instructions:",
+            "- Reuse prior context from this same release worker thread.",
+            "- Do not retry deploy work unless the missing result requires only reading command evidence already produced.",
+            "- Do not run production release apply, Docker service startup, migrations, destroy, Auth0 changes, secret changes, WAF blocking, push, or provider destructive actions.",
+            "- Write exactly one result JSON at the Result file path.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
+            "- End with a concise Japanese status and the result file path.",
+        ]
+    )
+
+
 def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> str:
     """Build a prompt asking an existing worker to write its missing result."""
+
+    if item.get("kind") == "staging_release":
+        return release_result_request_prompt(item, workorder_path)
 
     return "\n".join(
         [
@@ -995,6 +1336,84 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     lines.extend(f"- {note}" for note in notes)
     write_text(path, "\n".join(lines) + "\n")
     return path
+
+
+def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, action: str, notes: list[str]) -> dict[str, Any]:
+    """Write a workorder, dispatch it to a worker, update queue state, and notify."""
+
+    queue = read_queue()
+    item_index = find_queue_item_index(queue, str(item["id"]))
+    workorder_path = workorder_path_for(item)
+    workorder = build_workorder(item)
+    prompt = worker_prompt_for_workorder(item, workorder_path)
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": action,
+            "selected_item": item,
+            "workorder_path": workspace_relative(workorder_path),
+            "worker_prompt_sha256_16": compact_digest(prompt),
+        }
+    if item_index is None:
+        raise SystemExit(f"queue item not found for dispatch: {item['id']}")
+
+    write_json(workorder_path, workorder)
+    timeout_seconds = args.timeout_seconds
+    if item.get("kind") == "staging_release":
+        timeout_seconds = max(timeout_seconds, 7200)
+    dispatch_args = argparse.Namespace(
+        approval_policy=args.approval_policy,
+        display_name=item.get("display_name") or display_name_for_item(item),
+        dry_run=False,
+        no_reuse=False,
+        owner_area=item["dispatch_owner_area"],
+        prompt=prompt,
+        sandbox=args.sandbox,
+        timeout_seconds=timeout_seconds,
+        workorder_id=item["id"],
+    )
+    try:
+        dispatch_result = worker_dispatch(dispatch_args)
+    except BaseException:
+        queue[item_index]["attempts"] = int(queue[item_index].get("attempts", 0)) + 1
+        queue[item_index]["status"] = "failed"
+        queue[item_index]["updated_at"] = now_iso()
+        queue[item_index]["workorder_path"] = workspace_relative(workorder_path)
+        write_queue(queue)
+        raise
+
+    updated_item = queue[item_index]
+    updated_item["attempts"] = int(updated_item.get("attempts", 0)) + 1
+    updated_item["dispatched_at"] = now_iso()
+    updated_item["display_name"] = dispatch_result["display_name"]
+    updated_item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
+    updated_item["session_id"] = dispatch_result["session_id"]
+    updated_item["status"] = "dispatched"
+    updated_item["updated_at"] = now_iso()
+    updated_item["workorder_path"] = workspace_relative(workorder_path)
+    write_queue(queue)
+    report = write_run_report(action, updated_item, dispatch_result, notes)
+    notification = notify_gmail(
+        action=action,
+        item=updated_item,
+        dispatch_result=dispatch_result,
+        report=report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
+    return {
+        "ok": True,
+        "mutated": True,
+        "action": action,
+        "notification": notification,
+        "report_path": workspace_relative(report),
+        "selected_item": updated_item,
+        "session_id": dispatch_result["session_id"],
+        "reused_existing_worker": dispatch_result["reused_existing_worker"],
+        "workorder_path": workspace_relative(workorder_path),
+    }
 
 
 def result_digest(result: dict[str, Any]) -> str:
@@ -1424,9 +1843,17 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
 
     if action == "worker_sync" and item:
         display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
+        if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
+            if item.get("queue_status") == "deployed":
+                return f"[route2048自動化] staging deploy完了: {display_name}"
+            return f"[route2048自動化] staging deploy結果: {display_name}"
         if item.get("queue_status") == "needs_user":
             return f"[route2048自動化] 判断待ち: {display_name}"
         return f"[route2048自動化] worker結果: {display_name}"
+    if action == "release_candidate" and item:
+        return f"[route2048自動化] staging deploy候補: {item.get('source_head', '')[:12]}"
+    if action == "release_blocked" and item:
+        return f"[route2048自動化] staging deploy保留: {item.get('source_head', '')[:12] or '要確認'}"
     if action == "approval_needed":
         return f"[route2048自動化] 判断待ち: {approval_needed_count()}件 / 安全作業は分離中"
     if action == "failed":
@@ -1444,6 +1871,23 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
 
     if action == "worker_sync" and item:
         display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
+        if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
+            return "\n\n".join(
+                [
+                    f"route2048 自動化が staging deploy worker の結果を同期しました: {display_name}",
+                    "\n".join(
+                        [
+                            f"status: {item.get('result_status', '-')}",
+                            f"queue: {item.get('queue_status', '-')}",
+                            f"next: {item.get('next_action', '-')}",
+                            f"risk: {item.get('risk', '-')}",
+                        ]
+                    ),
+                    str(item.get("result_summary") or "summary: -"),
+                    f"Report: {workspace_relative(report)}",
+                    "このメールへの返信は処理されません。判断や承認は Codex App の control-plane スレッドで行ってください。",
+                ]
+            )
         return "\n\n".join(
             [
                 f"route2048 自動化が worker 結果を同期しました: {display_name}",
@@ -1458,6 +1902,32 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 str(item.get("result_summary") or "summary: -"),
                 f"Report: {workspace_relative(report)}",
                 "このメールへの返信は処理されません。判断や承認は Codex App の該当スレッドで行ってください。",
+            ]
+        )
+    if action == "release_candidate" and item:
+        return "\n\n".join(
+            [
+                "route2048 自動化が staging deploy 候補を検出しました。",
+                "\n".join(
+                    [
+                        f"develop: {item.get('source_head', '-')}",
+                        f"staging: {item.get('target_head', '-')}",
+                        f"ahead: {item.get('source_ahead', '-')}",
+                    ]
+                ),
+                "この heartbeat は staging deploy lane を有効化すると、自動で release worker に渡します。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+    if action == "release_blocked" and item:
+        blockers = item.get("blockers") or []
+        blocker_lines = "\n".join(f"- {blocker}" for blocker in blockers) or "- blocker details missing"
+        return "\n\n".join(
+            [
+                "route2048 自動化は staging deploy 候補を検出しましたが、release gate で停止しました。",
+                blocker_lines,
+                "canonical checkout を clean な develop に戻すか、staging の先行 commit を整理してください。",
+                f"Report: {workspace_relative(report)}",
             ]
         )
     if action == "approval_needed":
@@ -1667,6 +2137,85 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             "reused_existing_worker": dispatch_result["reused_existing_worker"],
             "workorder_path": workspace_relative(workorder_path),
         }
+
+    release_pending = pending_release_queue_item(queue)
+    if release_pending:
+        return dispatch_queue_item(
+            release_pending,
+            args,
+            action="dispatch_release",
+            notes=["Dispatched one pending staging release queue item."],
+        )
+
+    release_status_payload, release_item = next_release_candidate(queue, env=args.deploy_env)
+    if release_status_payload.get("candidate"):
+        if release_status_payload.get("blocked"):
+            blocked_item = queue_item_from_release_status(release_status_payload)
+            blocked_item["blockers"] = release_status_payload.get("blockers", [])
+            if not args.dry_run:
+                report = write_run_report("release_blocked", blocked_item, None, blocked_item["blockers"])
+                notification = notify_gmail(
+                    action="release_blocked",
+                    item=blocked_item,
+                    dispatch_result=None,
+                    report=report,
+                    send=args.send_gmail,
+                    force=args.force_notify,
+                    to_address=args.to,
+                )
+            else:
+                report = None
+                notification = None
+            return {
+                "ok": True,
+                "mutated": not args.dry_run,
+                "action": "release_blocked",
+                "notification": notification,
+                "release_status": release_status_payload,
+                "report_path": workspace_relative(report) if report else None,
+                "selected_item": blocked_item,
+            }
+        if not release_item:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "release_already_queued",
+                "release_status": release_status_payload,
+            }
+        if not args.allow_staging_deploy:
+            if not args.dry_run:
+                report = write_run_report("release_candidate", release_item, None, ["Staging release candidate detected; --allow-staging-deploy was not set."])
+                notification = notify_gmail(
+                    action="release_candidate",
+                    item=release_item,
+                    dispatch_result=None,
+                    report=report,
+                    send=args.send_gmail,
+                    force=args.force_notify,
+                    to_address=args.to,
+                )
+            else:
+                report = None
+                notification = None
+            return {
+                "ok": True,
+                "mutated": not args.dry_run,
+                "action": "release_candidate",
+                "notification": notification,
+                "release_status": release_status_payload,
+                "report_path": workspace_relative(report) if report else None,
+                "selected_item": release_item,
+            }
+        if not args.dry_run:
+            queue.append(release_item)
+            write_queue(queue)
+        return dispatch_queue_item(
+            release_item,
+            args,
+            action="dispatch_release",
+            notes=["Queued and dispatched a staging release candidate."],
+        )
+
     item = pending_queue_item(queue)
     notes: list[str] = []
     action = "dispatch_pending"
@@ -1777,8 +2326,8 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"legacy-import", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with legacy-import, run-once, worker-dispatch, or worker-sync")
+    if args.command not in {"legacy-import", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with legacy-import, release-status, run-once, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -1794,6 +2343,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
             raise SystemExit("--timeout-seconds must be at least 30")
     if args.command == "worker-retire" and not args.session_id:
         raise SystemExit("worker-retire requires --session-id")
+    if args.allow_staging_deploy and args.deploy_env != "staging":
+        raise SystemExit("--allow-staging-deploy is only valid with --deploy-env staging")
 
 
 def worker_list() -> dict[str, Any]:
@@ -1932,6 +2483,7 @@ def validate() -> dict[str, Any]:
         raise SystemExit("workers/registry.json must be a JSON object")
     pending = [item for item in queue if item.get("status") == "pending"]
     active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
+    release_payload = release_status("staging") if CANONICAL_PRODUCT_ROOT.exists() else {}
     return {
         "ok": not missing,
         "control_root": str(CONTROL_ROOT),
@@ -1944,6 +2496,7 @@ def validate() -> dict[str, Any]:
         "pending_items": len(pending),
         "workers": len(workers.get("workers", [])),
         "active_workers": len(active_workers),
+        "release": release_payload,
     }
 
 
@@ -1951,7 +2504,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "legacy-import", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "legacy-import", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -1969,10 +2522,15 @@ def main() -> int:
     parser.add_argument("--send-gmail", action="store_true")
     parser.add_argument("--force-notify", action="store_true")
     parser.add_argument("--to", default="")
+    parser.add_argument("--deploy-env", choices=sorted(RELEASE_ENV_CONFIG), default="staging")
+    parser.add_argument("--allow-staging-deploy", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
+    elif args.command == "release-status":
+        payload = release_status(args.deploy_env)
+        payload["mutated"] = False
     elif args.command == "run-once":
         payload = control_run_once(args)
     elif args.command == "worker-dispatch":

@@ -50,30 +50,68 @@ to Codex App for decisions.
 2. Inspect legacy findings and reports only as input data.
 3. Sync at most one unsynced worker result.
 4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
-5. If no worker result is pending, choose at most one dispatch or maintenance action.
-6. Reuse an existing worker session when the owner area matches.
-7. Create a new worker session only when there is no matching active worker.
-8. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-9. Send Gmail only as a concise status notification when there is something useful for the user.
+5. If no worker result is pending, evaluate the staging release lane.
+6. If a committed `develop` change is ready, dispatch at most one staging release worker.
+7. If no release action is pending, choose at most one investigation or maintenance action.
+8. Reuse an existing worker session when the owner area matches.
+9. Create a new worker session only when there is no matching active worker.
+10. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+11. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
 ```bash
-python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --json
+python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --json
 ```
 
 `run-once` first syncs at most one unsynced worker result. If no result file is
 waiting but a dispatched worker has not written its result, it resumes that
 worker and asks for the missing result JSON. If no worker result is pending, it
-picks at most one safe legacy finding candidate, writes one workorder,
-dispatches one product-read-only worker turn, lets the worker write one
-structured result JSON under `codex-automation/apps/route2048/workorders/`,
-updates `queue.jsonl`, and writes a dated control-plane report. It does not
-start or modify the scheduled heartbeat.
+checks the release lane before new investigation work. A staging release worker
+is created only when `apps/route2048` is on clean `develop`, `develop` is ahead
+of `staging`, and `staging` is not ahead of `develop`. The release worker
+fast-forwards the `staging` ref from `develop`, deploys `--ref staging`, runs
+smoke checks, and writes a structured result JSON under
+`codex-automation/apps/route2048/workorders/`. If no release is pending, the
+control plane picks at most one safe legacy finding candidate, writes one
+workorder, dispatches one product-read-only worker turn, updates `queue.jsonl`,
+and writes a dated control-plane report. It does not start or modify the
+scheduled heartbeat.
 
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
 fix candidates continue.
+
+## Release Lane
+
+The release lane is separate from audit/fix workers. Product workers do not
+deploy. They produce committed changes on `develop`; the control plane decides
+whether those commits are deploy candidates.
+
+Staging can be automated when all gates pass:
+
+- canonical checkout `apps/route2048` is on `develop`;
+- canonical checkout has no uncommitted files;
+- `develop` is ahead of `staging`;
+- `staging` is not ahead of `develop`;
+- the release target is `staging`, never `prod`.
+
+The staging release worker may update the `staging` branch ref from `develop`
+without switching the editor checkout away from `develop`. It then runs the
+route2048 deploy contract:
+
+```bash
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging validate
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging state doctor
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release plan --ref staging
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release apply --ref staging --yes
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test smoke --base-url https://staging.20020911.com
+python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test live-smoke --base-url https://staging.20020911.com --api-url https://api.staging.20020911.com --payments-api-url https://api.payments.staging.20020911.com --orchestrator-url https://orchestrator.staging.20020911.com
+```
+
+Production release automation is approval-only. The control plane may report a
+prod release candidate, but it must not fast-forward `master` or run prod
+`release apply` without explicit human approval in this thread.
 
 Gmail notification preview is included in the `run-once` JSON output. To send a
 real notification, pass `--send-gmail`; use `--force-notify` only when a
@@ -191,6 +229,12 @@ Workers must stop and report back to the control plane before touching:
 - ambiguous product or UX specifications.
 
 Workers must not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push.
+
+Release workers are the only exception for staging deploys. They may run the
+staging release procedure above after all release gates pass. They still must
+not run production release apply, migrations, Docker service startup, destroy,
+Auth0 changes, secret changes, WAF blocking, provider destructive actions, or
+push.
 
 ## Legacy Policy
 
