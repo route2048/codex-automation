@@ -116,15 +116,18 @@ Staging can be automated when all gates pass:
 
 The staging release worker may update the `staging` branch ref from `develop`
 without switching the editor checkout away from `develop`. It then runs the
-route2048 deploy contract:
+route2048 deploy contract through the workspace-deploy runner. The worker
+thread belongs to the Codex App `codex-automation` project, but every deploy
+command must explicitly target `/Users/takatoshi/workspace`.
 
 ```bash
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging validate
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging state doctor
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release plan --ref staging
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release apply --ref staging --yes
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test smoke --base-url https://staging.20020911.com
-python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test live-smoke --base-url https://staging.20020911.com --api-url https://api.staging.20020911.com --payments-api-url https://api.payments.staging.20020911.com --orchestrator-url https://orchestrator.staging.20020911.com
+git -C /Users/takatoshi/workspace/apps/route2048 branch -f staging develop
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging validate
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging state doctor
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release plan --ref staging
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release apply --ref staging --isolated --yes
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging test smoke --base-url https://staging.20020911.com
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging test live-smoke --base-url https://staging.20020911.com --api-url https://api.staging.20020911.com --payments-api-url https://api.payments.staging.20020911.com --orchestrator-url https://orchestrator.staging.20020911.com
 ```
 
 Production release automation is approval-only. The control plane may report a
@@ -249,10 +252,11 @@ Workers must stop and report back to the control plane before touching:
 Workers must not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push.
 
 Release workers are the only exception for staging deploys. They may run the
-staging release procedure above after all release gates pass. They still must
+staging release procedure above after all release gates pass, and only via
+`deployctl_runner.py --workspace /Users/takatoshi/workspace`. They still must
 not run production release apply, migrations, Docker service startup, destroy,
-Auth0 changes, secret changes, WAF blocking, provider destructive actions, or
-push.
+Auth0 changes, secret changes, WAF blocking, provider destructive actions,
+manual git stage, or push.
 
 ## Legacy Policy
 

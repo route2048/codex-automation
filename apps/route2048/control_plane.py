@@ -40,6 +40,15 @@ CODEX_SESSION_INDEX_PATH = CODEX_HOME / "session_index.jsonl"
 LEGACY_FINDINGS_ROOT = PRODUCT_ROOT / "reports" / "autonomous-audit" / "findings"
 OPSCTL_PATH = PRODUCT_ROOT / "deploy" / "ops" / "tools" / "opsctl.py"
 DEPLOYCTL_PATH = WORKSPACE_ROOT / "deploy" / "scripts" / "deployctl.py"
+WORKSPACE_DEPLOYCTL_RUNNER = (
+    CODEX_HOME
+    / "local-marketplaces"
+    / "workspace-tools"
+    / "plugins"
+    / "workspace-deploy"
+    / "scripts"
+    / "deployctl_runner.py"
+)
 RELEASE_OWNER_AREA = "release"
 RELEASE_ENV_CONFIG = {
     "staging": {
@@ -350,6 +359,24 @@ def git_left_right(left_ref: str, right_ref: str, *, cwd: Path = CANONICAL_PRODU
     return int(parts[0]), int(parts[1])
 
 
+def deploy_runner_command(env: str, *deploy_args: str) -> str:
+    """Return the explicit workspace-deploy runner command for release workers."""
+
+    return command_display(
+        [
+            "python3",
+            str(WORKSPACE_DEPLOYCTL_RUNNER),
+            "--workspace",
+            str(WORKSPACE_ROOT),
+            "--app",
+            "route2048",
+            "--env",
+            env,
+            *deploy_args,
+        ]
+    )
+
+
 def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     """Return whether the automation product worktree is current and syncable."""
 
@@ -591,12 +618,27 @@ def codex_cd_arg() -> str:
     return str(AUTOMATION_ROOT.relative_to(WORKSPACE_ROOT))
 
 
-def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str) -> str:
+def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str, allow_staging_release: bool = False) -> str:
     """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
 
     if not done_token.startswith(WORKER_DONE_PREFIX):
         raise SystemExit("worker done token must use the configured prefix")
     done_suffix = done_token.removeprefix(WORKER_DONE_PREFIX)
+    if allow_staging_release:
+        escalation_boundary = (
+            "- Stop and ask before touching auth, security, payments, billing, provider state, DB schema, migrations, secrets, "
+            "dependency updates, destructive cleanup, broad refactors, cross-service behavior, ambiguous product/UX specifications, "
+            "production deploy, or any deploy outside the staging release workorder."
+        )
+        operation_boundary = (
+            "- Release worker exception: staging deploy is allowed only when the release workorder gates pass, "
+            "and only through the explicit workspace-deploy runner command in the task. Do not run production release apply, "
+            "Docker, migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual stage, push, "
+            "or arbitrary deploy commands."
+        )
+    else:
+        escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
+        operation_boundary = "- Do not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push."
     return "\n".join(
         [
             f"Thread title: {display_name}",
@@ -607,8 +649,8 @@ def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str)
             "- Keep control-plane state and reports under codex-automation/apps/route2048.",
             "- Keep product investigation and edits under codex-automation/.worktrees/route2048.",
             "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge task.",
-            "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications.",
-            "- Do not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push.",
+            escalation_boundary,
+            operation_boundary,
             "",
             "Task:",
             user_prompt.strip(),
@@ -1123,6 +1165,9 @@ def release_status(env: str = "staging") -> dict[str, Any]:
     if not DEPLOYCTL_PATH.exists():
         status["blocked"] = True
         status["blockers"].append(f"deployctl missing: {workspace_relative(DEPLOYCTL_PATH)}")
+    if not WORKSPACE_DEPLOYCTL_RUNNER.exists():
+        status["blocked"] = True
+        status["blockers"].append(f"workspace deployctl runner missing: {WORKSPACE_DEPLOYCTL_RUNNER}")
     if not CANONICAL_PRODUCT_ROOT.exists():
         status["blocked"] = True
         status["blockers"].append(f"canonical product root missing: {workspace_relative(CANONICAL_PRODUCT_ROOT)}")
@@ -1253,6 +1298,14 @@ def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "target_branch": config["target_branch"],
             "target_head_before": item["target_head"],
         },
+        "runtime": {
+            "worker_project_root": workspace_relative(AUTOMATION_ROOT),
+            "deploy_workspace_root": str(WORKSPACE_ROOT),
+            "deploy_runner": str(WORKSPACE_DEPLOYCTL_RUNNER),
+            "deploy_app": "route2048",
+            "deploy_env": env,
+            "isolated_release_apply": True,
+        },
         "result_path": workspace_relative(result_path),
         "result_schema": {
             "changed_files": "array of workspace-relative paths; use [] unless reports were written",
@@ -1276,9 +1329,10 @@ def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
             "forbidden": [
                 "production release apply without explicit human approval",
-                "Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, push",
+                "Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual stage, push",
             ],
             "release_source": "deploy staging only from refs/heads/staging after fast-forwarding staging from develop",
+            "release_runner": f"workspace-deploy deployctl_runner.py with --workspace {WORKSPACE_ROOT}",
             "result_write_path": workspace_relative(result_path),
         },
     }
@@ -1333,12 +1387,18 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
     env = str(item["env"])
     config = release_config(env)
     result_path = result_path_for_workorder_id(item["id"])
+    branch_promote_command = command_display(
+        ["git", "-C", str(CANONICAL_PRODUCT_ROOT), "branch", "-f", config["target_branch"], config["source_branch"]]
+    )
     return "\n".join(
         [
             f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
             "",
             "Run one route2048 control-plane release workorder.",
             "",
+            f"Worker project root: {workspace_relative(AUTOMATION_ROOT)}",
+            f"Deploy workspace root: {WORKSPACE_ROOT}",
+            f"Deploy runner: {WORKSPACE_DEPLOYCTL_RUNNER}",
             f"Workorder: {workspace_relative(workorder_path)}",
             f"Result file: {workspace_relative(result_path)}",
             f"Environment: {env}",
@@ -1348,18 +1408,20 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
             "",
             "Hard gates:",
             "- This workorder permits staging release only. Do not run production release apply.",
-            "- Do not run Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, stage, push, or modify files outside the release/report result boundary.",
-            "- Before mutating anything, verify canonical checkout `apps/route2048` is on `develop`, clean, and `develop...staging` has develop ahead and staging not ahead.",
+            "- This thread must stay in the Codex App codex-automation project, but every deploy command must explicitly target `/Users/takatoshi/workspace` through deployctl_runner.py.",
+            "- Do not run Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual git stage, push, or modify files outside the release/report result boundary.",
+            "- Do not use repo-relative deployctl commands from codex-automation.",
+            "- Before mutating anything, verify canonical checkout `/Users/takatoshi/workspace/apps/route2048` is on `develop`, clean, and `develop...staging` has develop ahead and staging not ahead.",
             "- If any gate fails, do not deploy. Write a result JSON with status `staging_deploy_blocked`, needs_user true, and next_action `ask_user`.",
             "",
             "Staging release procedure:",
-            "1. Run `git -C apps/route2048 branch -f staging develop` from `/Users/takatoshi/workspace` to fast-forward the staging ref without switching the editor checkout away from develop.",
-            "2. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging validate`.",
-            "3. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging state doctor`.",
-            "4. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release plan --ref staging`.",
-            "5. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging release apply --ref staging --yes`.",
-            f"6. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test smoke --base-url {config['base_url']}`.",
-            f"7. Run `python3 deploy/scripts/deployctl.py --app-dir apps/route2048 --env staging test live-smoke --base-url {config['base_url']} --api-url {config['api_url']} --payments-api-url {config['payments_api_url']} --orchestrator-url {config['orchestrator_url']}`.",
+            f"1. Run `{branch_promote_command}` to fast-forward the staging ref without switching the editor checkout away from develop.",
+            f"2. Run `{deploy_runner_command(env, 'validate')}`.",
+            f"3. Run `{deploy_runner_command(env, 'state', 'doctor')}`.",
+            f"4. Run `{deploy_runner_command(env, 'release', 'plan', '--ref', config['release_ref'])}`.",
+            f"5. Run `{deploy_runner_command(env, 'release', 'apply', '--ref', config['release_ref'], '--isolated', '--yes')}`.",
+            f"6. Run `{deploy_runner_command(env, 'test', 'smoke', '--base-url', config['base_url'])}`.",
+            f"7. Run `{deploy_runner_command(env, 'test', 'live-smoke', '--base-url', config['base_url'], '--api-url', config['api_url'], '--payments-api-url', config['payments_api_url'], '--orchestrator-url', config['orchestrator_url'])}`.",
             "8. Write exactly one result JSON at the Result file path. Include command evidence, changed_files, risk, and residual risk.",
             "",
             "The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
@@ -1531,6 +1593,7 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     if item.get("kind") == "staging_release":
         timeout_seconds = max(timeout_seconds, 7200)
     dispatch_args = argparse.Namespace(
+        allow_staging_release=item.get("kind") == "staging_release",
         approval_policy=args.approval_policy,
         display_name=item.get("display_name") or display_name_for_item(item),
         dry_run=False,
@@ -2300,6 +2363,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
                 "worker_prompt_sha256_16": compact_digest(prompt),
             }
         dispatch_args = argparse.Namespace(
+            allow_staging_release=item.get("kind") == "staging_release",
             approval_policy=args.approval_policy,
             display_name=item.get("display_name") or display_name_for_item(item),
             dry_run=False,
@@ -2543,6 +2607,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     write_json(workorder_path, workorder)
     dispatch_args = argparse.Namespace(
+        allow_staging_release=item.get("kind") == "staging_release",
         approval_policy=args.approval_policy,
         display_name=item.get("display_name") or display_name_for_item(item),
         dry_run=False,
@@ -2736,7 +2801,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
     requested_display_name = str(args.display_name or "").strip()
     display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(owner_area)
-    prompt = build_worker_prompt(args.prompt, done_token, display_name=display_name)
+    allow_staging_release = bool(getattr(args, "allow_staging_release", False))
+    prompt = build_worker_prompt(args.prompt, done_token, display_name=display_name, allow_staging_release=allow_staging_release)
     argv = build_codex_argv(
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
         sandbox=args.sandbox,
@@ -2755,6 +2821,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "cwd": str(WORKSPACE_ROOT.relative_to(WORKSPACE_ROOT) or "."),
         "codex_cd": codex_cd_arg(),
         "dry_run": args.dry_run,
+        "allow_staging_release": allow_staging_release,
     }
     if args.dry_run:
         return {"ok": True, "mutated": False, "dispatch": dispatch}
