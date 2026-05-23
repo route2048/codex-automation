@@ -63,10 +63,26 @@
           "prompt_sha256_16": "e0d96ea55ea428c8",
           "session_id": "019e505e-90d2-7701-9491-4ab1411175a7",
           "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts"
+        },
+        {
+          "codex_cd": "codex-automation",
+          "command": "codex -C codex-automation -s workspace-write -a never --no-alt-screen resume 019e505e-90d2-7701-9491-4ab1411175a7 '<prompt sha256_16=738d8e968be8f902>'",
+          "cwd": ".",
+          "dispatched_at": "2026-05-23T17:26:00+09:00",
+          "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
+          "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
+          "dry_run": false,
+          "duration_seconds": 158.145,
+          "mode": "resume",
+          "output_bytes": 806282,
+          "owner_area": "git",
+          "prompt_sha256_16": "738d8e968be8f902",
+          "session_id": "019e505e-90d2-7701-9491-4ab1411175a7",
+          "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts"
         }
       ],
       "display_name": "route2048 / worker: git / generated Playwright artifacts are tracked",
-      "last_dispatch_at": "2026-05-23T00:50:05+09:00",
+      "last_dispatch_at": "2026-05-23T17:26:00+09:00",
       "last_workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts",
       "owner_area": "git",
       "session_id": "019e505e-90d2-7701-9491-4ab1411175a7",

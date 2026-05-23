@@ -58,8 +58,8 @@
     "status": "still_valid | stale_or_invalid | safe_fix_candidate | approval_required | needs_more_investigation | failed",
     "summary": "short Japanese or English summary",
     "verification": {
-      "already_run": [],
-      "suggested_commands": []
+      "already_run": "array of strings or compact JSON evidence objects",
+      "suggested_commands": "array of strings or compact JSON command objects"
     },
     "workorder_id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports"
   },

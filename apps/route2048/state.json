@@ -14,12 +14,13 @@
   "canonical_product_root": "apps/route2048",
   "product_root": "codex-automation/.worktrees/route2048",
   "status": "active_control_plane_heartbeat",
-  "last_manual_run_at": "2026-05-23T17:04:49+09:00",
-  "last_gmail_notification_at": "2026-05-23T17:04:49+09:00",
+  "last_manual_run_at": "2026-05-23T17:27:53+09:00",
+  "last_gmail_notification_at": "2026-05-23T17:27:53+09:00",
   "last_operational_e2e_at": "2026-05-23T17:04:49+09:00",
+  "last_approval_gate_policy_update_at": "2026-05-23T17:22:56+09:00",
   "last_runtime_thread_retarget_at": "2026-05-23T17:13:55+09:00",
   "last_thread_naming_update_at": "2026-05-23T09:02:00+09:00",
   "last_worker_result_contract_update_at": "2026-05-23T16:50:16+09:00",
-  "updated_at": "2026-05-23T17:13:55+09:00",
+  "updated_at": "2026-05-23T17:28:08+09:00",
   "worker_dispatch_mode": "interactive_cli"
 }

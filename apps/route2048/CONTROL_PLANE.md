@@ -48,11 +48,13 @@ to Codex App for decisions.
 
 1. Read this file, `state.json`, `queue.jsonl`, and `workers/registry.json`.
 2. Inspect legacy findings and reports only as input data.
-3. Choose at most one dispatch or maintenance action per heartbeat.
-4. Reuse an existing worker session when the owner area matches.
-5. Create a new worker session only when there is no matching active worker.
-6. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-7. Send Gmail only as a concise status notification when there is something useful for the user.
+3. Sync at most one unsynced worker result.
+4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
+5. If no worker result is pending, choose at most one dispatch or maintenance action.
+6. Reuse an existing worker session when the owner area matches.
+7. Create a new worker session only when there is no matching active worker.
+8. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+9. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -60,12 +62,18 @@ Manual heartbeat-equivalent run:
 python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --json
 ```
 
-`run-once` first syncs at most one unsynced worker result. If no result is
-waiting, it picks at most one safe legacy finding candidate, writes one
-workorder, dispatches one product-read-only worker turn, lets the worker write
-one structured result JSON under `codex-automation/apps/route2048/workorders/`,
+`run-once` first syncs at most one unsynced worker result. If no result file is
+waiting but a dispatched worker has not written its result, it resumes that
+worker and asks for the missing result JSON. If no worker result is pending, it
+picks at most one safe legacy finding candidate, writes one workorder,
+dispatches one product-read-only worker turn, lets the worker write one
+structured result JSON under `codex-automation/apps/route2048/workorders/`,
 updates `queue.jsonl`, and writes a dated control-plane report. It does not
 start or modify the scheduled heartbeat.
+
+Approval-needed findings are item-level blocks, not a global stop condition.
+They remain untouched while other safe result collection, investigation, and
+fix candidates continue.
 
 Gmail notification preview is included in the `run-once` JSON output. To send a
 real notification, pass `--send-gmail`; use `--force-notify` only when a
@@ -118,8 +126,8 @@ Workers must write exactly one JSON object there. The required fields are:
 - `recommendation`: `fix_with_worker`, `safe_fix_candidate`, `ask_user`, `close_candidate`, `more_investigation`, `approval_required`, or `no_action`
 - `summary`
 - `changed_files`
-- `verification.already_run`
-- `verification.suggested_commands`
+- `verification.already_run`: strings or compact JSON evidence objects
+- `verification.suggested_commands`: strings or compact JSON command objects
 - `needs_user`
 - `risk`: `low`, `medium`, `high`, or `unknown`
 - `next_action`: `fix_with_worker`, `ask_user`, `close_candidate`, `requeue_investigation`, or `no_action`

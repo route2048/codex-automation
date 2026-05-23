@@ -25,8 +25,9 @@ python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --jso
 ```
 
 This runs one heartbeat-equivalent step without starting the scheduled heartbeat.
-It syncs one waiting worker result before dispatching new work. Add
-`--send-gmail` when the run should deliver the phone-friendly notification.
+It syncs one waiting worker result, requests a missing result from an already
+dispatched worker, or dispatches new safe work. Add `--send-gmail` when the run
+should deliver the phone-friendly notification.
 Worker threads use `display_name` values such as
 `route2048 / worker: client / Tauri generated project files are...` as their
 first prompt line and registry label.

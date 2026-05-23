@@ -1,11 +1,25 @@
 {
   "sent": {
+    "239671e1e42249f5f09e6d8439c31322dc589e621e4bd4a35f94b16552b8e93c": {
+      "message_id": "19e53f2afaffbc03",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/172753-worker-sync.md",
+      "sent_at": "2026-05-23T17:27:54+09:00",
+      "subject": "[route2048自動化] 判断待ち: route2048 / worker: git / generated Playwright artifacts are tracked",
+      "thread_id": "19e53f2afaffbc03"
+    },
     "845477d10d4a660a0744d14c713db6e5d71758c000b5efa13dfd206ce2e31d73": {
       "message_id": "19e53dd8e81529bb",
       "report": "codex-automation/apps/route2048/reports/2026/05/23/170449-worker-sync.md",
       "sent_at": "2026-05-23T17:04:49+09:00",
       "subject": "[route2048自動化] worker結果: route2048 / worker: docs / historical report files are untracked",
       "thread_id": "19e53dd8e81529bb"
+    },
+    "aa41ab83dc98f12487d766c908b5d03099130eb12fa68d5a96f43497ed21df6f": {
+      "message_id": "19e53f0f711cee96",
+      "report": "codex-automation/apps/route2048/reports/2026/05/23/172600-control-plane-run.md",
+      "sent_at": "2026-05-23T17:26:01+09:00",
+      "subject": "[route2048自動化] worker継続: route2048 / worker: git / generated Playwright artifacts are tracked",
+      "thread_id": "19e53f0f711cee96"
     },
     "d6b8e334768d38c761bf419985233e3400484ae370fedcdc986a64aed89da388": {
       "message_id": "19e515b5bafc09ec",

@@ -722,6 +722,29 @@ def pending_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+def queue_item_has_result_file(item: dict[str, Any]) -> bool:
+    """Return whether a queue item already has a worker result file."""
+
+    workorder_id = str(item.get("id") or "")
+    if not workorder_id:
+        return False
+    return result_path_for_workorder_id(workorder_id).exists()
+
+
+def dispatched_without_result_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the oldest dispatched queue item that still needs a result JSON."""
+
+    for item in queue:
+        if item.get("status") not in {"dispatched", "result_requested"}:
+            continue
+        if item.get("result_digest") or item.get("result_status"):
+            continue
+        if queue_item_has_result_file(item):
+            continue
+        return item
+    return None
+
+
 def workorder_path_for(item: dict[str, Any]) -> Path:
     """Return the deterministic workorder path for a queue item."""
 
@@ -755,7 +778,10 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "session_id": "Codex worker session id if known; empty string allowed",
             "status": "still_valid | stale_or_invalid | safe_fix_candidate | approval_required | needs_more_investigation | failed",
             "summary": "short Japanese or English summary",
-            "verification": {"already_run": [], "suggested_commands": []},
+            "verification": {
+                "already_run": "array of strings or compact JSON evidence objects",
+                "suggested_commands": "array of strings or compact JSON command objects",
+            },
             "workorder_id": item["id"],
         },
         "safety": {
@@ -794,6 +820,33 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
             "- If the finding looks approval-gated or ambiguous, stop and say what approval or decision is needed.",
             "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
             "- End with a concise Japanese status: still valid or stale, likely fix boundary, focused verification command, recommended next status, and the result file path.",
+        ]
+    )
+
+
+def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> str:
+    """Build a prompt asking an existing worker to write its missing result."""
+
+    return "\n".join(
+        [
+            f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+            "",
+            "Continue this route2048 control-plane workorder only far enough to write the missing result JSON.",
+            "",
+            f"Workorder: {workspace_relative(workorder_path)}",
+            f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+            f"Finding: {item['source_path']}",
+            f"Title: {item['title']}",
+            f"Owner area: {item['dispatch_owner_area']}",
+            "",
+            "Instructions:",
+            "- Read the workorder JSON and the finding file.",
+            "- Reuse any prior investigation context in this same worker thread when available.",
+            "- Read only the source or test files needed to decide whether the finding is still valid.",
+            "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+            "- Your only allowed write is exactly one result JSON file at the Result file path.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
+            "- End with a concise Japanese status and the result file path.",
         ]
     )
 
@@ -855,6 +908,14 @@ def result_digest(result: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(result, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def queue_status_for_result(result: dict[str, Any]) -> str:
+    """Map a normalized worker result to the next queue status."""
+
+    if result["needs_user"] or result["recommendation"] in {"approval_required", "ask_user"}:
+        return "needs_user"
+    return RESULT_STATUS_TO_QUEUE_STATUS[result["status"]]
+
+
 def resolve_control_path(value: str) -> Path:
     """Resolve a path passed to the control-plane CLI."""
 
@@ -899,6 +960,37 @@ def string_list(value: Any, *, field: str) -> list[str]:
     return result
 
 
+def verify_jsonable_value(value: Any, *, field: str) -> Any:
+    """Validate a worker result evidence value without flattening it."""
+
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, str):
+        if value.startswith("/") or value.startswith("file://"):
+            raise SystemExit(f"worker result field `{field}` must not contain absolute paths or file:// URIs")
+        return value
+    if isinstance(value, list):
+        return [verify_jsonable_value(item, field=field) for item in value]
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise SystemExit(f"worker result field `{field}` object keys must be strings")
+            normalized[key] = verify_jsonable_value(item, field=f"{field}.{key}")
+        return normalized
+    raise SystemExit(f"worker result field `{field}` must contain JSON values only")
+
+
+def evidence_list(value: Any, *, field: str) -> list[Any]:
+    """Validate a list of worker verification evidence entries."""
+
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise SystemExit(f"worker result field `{field}` must be a list")
+    return [verify_jsonable_value(item, field=field) for item in value]
+
+
 def normalize_worker_result(payload: dict[str, Any], *, expected_workorder_id: str | None = None) -> dict[str, Any]:
     """Validate and normalize a worker result JSON payload."""
 
@@ -940,8 +1032,8 @@ def normalize_worker_result(payload: dict[str, Any], *, expected_workorder_id: s
         "status": status,
         "summary": str(payload.get("summary") or "").strip(),
         "verification": {
-            "already_run": string_list(verification.get("already_run"), field="verification.already_run"),
-            "suggested_commands": string_list(verification.get("suggested_commands"), field="verification.suggested_commands"),
+            "already_run": evidence_list(verification.get("already_run"), field="verification.already_run"),
+            "suggested_commands": evidence_list(verification.get("suggested_commands"), field="verification.suggested_commands"),
         },
         "workorder_id": workorder_id,
     }
@@ -1073,7 +1165,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         if item.get("result_digest") == digest and not args.force_sync:
             skipped.append({"workorder_id": result["workorder_id"], "reason": "same result already synced"})
             continue
-        queue_status = RESULT_STATUS_TO_QUEUE_STATUS[result["status"]]
+        queue_status = queue_status_for_result(result)
         synced_at = now_iso()
         updated_item = dict(item)
         updated_item.update(
@@ -1241,7 +1333,7 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
             return f"[route2048自動化] 判断待ち: {display_name}"
         return f"[route2048自動化] worker結果: {display_name}"
     if action == "approval_needed":
-        return f"[route2048自動化] 承認待ち: {approval_needed_count()}件 / 自動修正停止中"
+        return f"[route2048自動化] 判断待ち: {approval_needed_count()}件 / 安全作業は分離中"
     if action == "failed":
         return "[route2048自動化] 失敗: run-once / 要確認"
     if item and dispatch_result:
@@ -1276,8 +1368,9 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if action == "approval_needed":
         return "\n\n".join(
             [
-                f"route2048 自動化は、承認待ち finding が {approval_needed_count()} 件あるため自動修正を停止しています。",
-                "Gmail返信での承認は処理されません。判断や承認は Codex App の codex-automation スレッドで行ってください。",
+                f"route2048 自動化には、判断待ち finding が {approval_needed_count()} 件あります。",
+                "判断待ちの finding は個別に保留し、他に安全な worker result 回収や low/medium finding があれば継続します。",
+                "Gmail返信での承認は処理されません。判断や承認は Codex App の control-plane スレッドで行ってください。",
                 f"Report: {workspace_relative(report)}",
             ]
         )
@@ -1420,6 +1513,64 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             "notification": notification,
             "report_path": workspace_relative(report),
             "sync": sync_payload,
+        }
+    item = dispatched_without_result_item(queue)
+    if item:
+        workorder_path = workorder_path_for(item)
+        if not workorder_path.exists() and not args.dry_run:
+            write_json(workorder_path, build_workorder(item))
+        prompt = worker_result_request_prompt(item, workorder_path)
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "request_worker_result",
+                "selected_item": item,
+                "workorder_path": workspace_relative(workorder_path),
+                "worker_prompt_sha256_16": compact_digest(prompt),
+            }
+        dispatch_args = argparse.Namespace(
+            approval_policy=args.approval_policy,
+            display_name=item.get("display_name") or display_name_for_item(item),
+            dry_run=False,
+            no_reuse=False,
+            owner_area=item["dispatch_owner_area"],
+            prompt=prompt,
+            sandbox=args.sandbox,
+            timeout_seconds=args.timeout_seconds,
+            workorder_id=item["id"],
+        )
+        dispatch_result = worker_dispatch(dispatch_args)
+        item["attempts"] = int(item.get("attempts", 0)) + 1
+        item["display_name"] = dispatch_result["display_name"]
+        item["result_request_attempts"] = int(item.get("result_request_attempts", 0)) + 1
+        item["result_requested_at"] = now_iso()
+        item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
+        item["session_id"] = dispatch_result["session_id"]
+        item["status"] = "result_requested"
+        item["updated_at"] = now_iso()
+        item["workorder_path"] = workspace_relative(workorder_path)
+        write_queue(queue)
+        report = write_run_report("request_worker_result", item, dispatch_result, ["Requested a missing worker result without touching approval-gated findings."])
+        notification = notify_gmail(
+            action="request_worker_result",
+            item=item,
+            dispatch_result=dispatch_result,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": "request_worker_result",
+            "notification": notification,
+            "report_path": workspace_relative(report),
+            "selected_item": item,
+            "session_id": dispatch_result["session_id"],
+            "reused_existing_worker": dispatch_result["reused_existing_worker"],
+            "workorder_path": workspace_relative(workorder_path),
         }
     item = pending_queue_item(queue)
     notes: list[str] = []

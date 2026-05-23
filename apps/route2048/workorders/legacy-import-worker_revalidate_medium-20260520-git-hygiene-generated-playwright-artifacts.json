@@ -23,6 +23,55 @@
     "title": "generated Playwright artifacts are tracked",
     "updated_at": "2026-05-23T00:47:14+09:00"
   },
+  "result": {
+    "changed_files": [],
+    "needs_user": true,
+    "next_action": "ask_user",
+    "recommendation": "approval_required",
+    "risk": "medium",
+    "session_id": "",
+    "status": "still_valid",
+    "summary": "Finding is still valid: the route2048 worktree still tracks generated Playwright/browser artifacts under .playwright-cli/, client/.playwright-cli/, output/playwright/, and client/output/playwright/. Root ignore rules still do not cover root .playwright-cli/ or output/playwright/, while client/.gitignore already ignores client generated output. Cleanup should wait for an artifact policy decision because some screenshots are referenced by reports as QA evidence.",
+    "verification": {
+      "already_run": [
+        {
+          "command": "git ls-files | rg '(^|/)\\\\.playwright-cli/|(^|/)output/playwright/' | wc -l",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "43 tracked paths still match the generated Playwright artifact pattern."
+        },
+        {
+          "command": "git ls-files | rg '(^|/)\\\\.playwright-cli/' | wc -l",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "19 tracked .playwright-cli paths."
+        },
+        {
+          "command": "git ls-files | rg '(^|/)output/playwright/' | wc -l",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "24 tracked output/playwright paths."
+        },
+        {
+          "command": "git check-ignore --no-index -v .playwright-cli/sample.yml output/playwright/sample.png",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "No root ignore match for root .playwright-cli/ or output/playwright/ samples."
+        },
+        {
+          "command": "git check-ignore --no-index -v client/.playwright-cli/sample.yml client/output/playwright/sample.png",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "client/.gitignore ignores client .playwright-cli/ and client output/."
+        },
+        {
+          "command": "rg -l \"output/playwright|\\\\.playwright-cli\" --glob '!reports/**' --glob '!node_modules/**' --glob '!*.png'",
+          "cwd": "codex-automation/.worktrees/route2048",
+          "result": "No non-report source/test references found."
+        }
+      ],
+      "suggested_commands": [
+        "git ls-files | rg '(^|/)\\\\.playwright-cli/|(^|/)output/playwright/'",
+        "git check-ignore --no-index -v .playwright-cli/sample.yml output/playwright/sample.png client/.playwright-cli/sample.yml client/output/playwright/sample.png"
+      ]
+    },
+    "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts"
+  },
   "result_path": "codex-automation/apps/route2048/workorders/legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts.result.json",
   "result_schema": {
     "changed_files": "array of workspace-relative paths; empty for read-only investigation",
@@ -34,11 +83,12 @@
     "status": "still_valid | stale_or_invalid | safe_fix_candidate | approval_required | needs_more_investigation | failed",
     "summary": "short Japanese or English summary",
     "verification": {
-      "already_run": [],
-      "suggested_commands": []
+      "already_run": "array of strings or compact JSON evidence objects",
+      "suggested_commands": "array of strings or compact JSON command objects"
     },
     "workorder_id": "legacy-import-worker_revalidate_medium-20260520-git-hygiene-generated-playwright-artifacts"
   },
+  "result_synced_at": "2026-05-23T17:27:53+09:00",
   "safety": {
     "allow_control_plane_result_write": true,
     "allow_product_edits": false,
