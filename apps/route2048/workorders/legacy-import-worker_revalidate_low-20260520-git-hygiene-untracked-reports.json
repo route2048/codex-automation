@@ -23,12 +23,30 @@
     "title": "historical report files are untracked",
     "updated_at": "2026-05-23T00:44:27+09:00"
   },
+  "result_path": "codex-automation/apps/route2048/workorders/legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports.result.json",
+  "result_schema": {
+    "changed_files": "array of workspace-relative paths; empty for read-only investigation",
+    "needs_user": "boolean",
+    "next_action": "fix_with_worker | ask_user | close_candidate | requeue_investigation | no_action",
+    "recommendation": "fix_with_worker | safe_fix_candidate | ask_user | close_candidate | more_investigation | approval_required | no_action",
+    "risk": "low | medium | high | unknown",
+    "session_id": "Codex worker session id if known; empty string allowed",
+    "status": "still_valid | stale_or_invalid | safe_fix_candidate | approval_required | needs_more_investigation | failed",
+    "summary": "short Japanese or English summary",
+    "verification": {
+      "already_run": [],
+      "suggested_commands": []
+    },
+    "workorder_id": "legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports"
+  },
   "safety": {
+    "allow_control_plane_result_write": true,
     "allow_product_edits": false,
     "allowed_root": "codex-automation/.worktrees/route2048",
     "forbidden": [
       "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive/broad-refactor/spec changes",
       "Docker, migrations, deploy, provider state, stage, commit, push"
-    ]
+    ],
+    "result_write_path": "codex-automation/apps/route2048/workorders/legacy-import-worker_revalidate_low-20260520-git-hygiene-untracked-reports.result.json"
   }
 }

@@ -57,13 +57,15 @@ to Codex App for decisions.
 Manual heartbeat-equivalent run:
 
 ```bash
-python3 apps/route2048/control_plane.py run-once --sandbox read-only --json
+python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --json
 ```
 
-`run-once` picks at most one safe legacy finding candidate, writes one
-workorder, dispatches one read-only worker turn, updates `queue.jsonl`, and
-writes a dated control-plane report. It does not start or modify the scheduled
-heartbeat.
+`run-once` first syncs at most one unsynced worker result. If no result is
+waiting, it picks at most one safe legacy finding candidate, writes one
+workorder, dispatches one product-read-only worker turn, lets the worker write
+one structured result JSON under `codex-automation/apps/route2048/workorders/`,
+updates `queue.jsonl`, and writes a dated control-plane report. It does not
+start or modify the scheduled heartbeat.
 
 Gmail notification preview is included in the `run-once` JSON output. To send a
 real notification, pass `--send-gmail`; use `--force-notify` only when a
@@ -99,6 +101,42 @@ registry entries, run reports, and Gmail notifications.
 
 Worker dispatch history stores the prompt digest and redacted command only; the
 full worker instruction lives in the Codex session transcript and the workorder.
+
+## Worker Results
+
+Workorders include a deterministic result path:
+
+```text
+codex-automation/apps/route2048/workorders/<workorder-id>.result.json
+```
+
+Workers must write exactly one JSON object there. The required fields are:
+
+- `workorder_id`
+- `session_id` if known; an empty string is allowed
+- `status`: `still_valid`, `stale_or_invalid`, `safe_fix_candidate`, `approval_required`, `needs_more_investigation`, or `failed`
+- `recommendation`: `fix_with_worker`, `safe_fix_candidate`, `ask_user`, `close_candidate`, `more_investigation`, `approval_required`, or `no_action`
+- `summary`
+- `changed_files`
+- `verification.already_run`
+- `verification.suggested_commands`
+- `needs_user`
+- `risk`: `low`, `medium`, `high`, or `unknown`
+- `next_action`: `fix_with_worker`, `ask_user`, `close_candidate`, `requeue_investigation`, or `no_action`
+
+The control plane ingests result files with:
+
+```bash
+python3 apps/route2048/control_plane.py worker-sync --json
+python3 apps/route2048/control_plane.py worker-sync --workorder-id <workorder-id> --json
+```
+
+`worker-sync` validates the schema, attaches result metadata to the workorder,
+and moves the matching queue item into `reviewed`, `close_candidate`,
+`needs_user`, `needs_more_investigation`, or `failed`. It does not move legacy
+finding files to done, accepted, or rejected; lifecycle closure remains
+human-approved. Non-dry-run syncs only accept the deterministic result path for
+the workorder; ad hoc `--result-file` paths are for dry-run validation.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state and reports under
