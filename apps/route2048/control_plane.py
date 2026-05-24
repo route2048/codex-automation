@@ -125,6 +125,41 @@ MAX_FINDINGS_PER_FIX_WORKORDER = 3
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
 RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
+MAX_WORKER_ARCHIVES_PER_RUN = 8
+PROTECTED_THREAD_IDS = {
+    "019e49f1-d13d-72e0-93f7-2eda2e345376",
+    "019e53e5-688b-7003-8da3-5eee69a056bc",
+}
+THREAD_CLOSURE_PHRASES = (
+    "もう終わ",
+    "もう終了",
+    "終了した",
+    "終了で",
+    "終わってる",
+    "終わりました",
+    "完了した",
+    "完了しました",
+    "実装済み",
+    "修正済み",
+    "対応済み",
+    "閉じて",
+    "アーカイブして",
+    "archive this",
+    "done",
+    "finished",
+    "completed",
+)
+THREAD_KEEP_PHRASES = (
+    "まだ",
+    "続けて",
+    "再開",
+    "質問",
+    "承認",
+    "待って",
+    "保留",
+    "don't archive",
+    "do not archive",
+)
 RISK_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
 EFFORT_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
 DEFAULT_WORKER_LANE_BY_OWNER = {
@@ -1029,6 +1064,457 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
             item["worker_run_id"] = dispatch["runner_run_id"]
             changed = True
     return changed
+
+
+def worker_session_id(worker: dict[str, Any]) -> str:
+    """Return the best known Codex session id for a worker."""
+
+    if worker.get("session_id"):
+        return str(worker["session_id"])
+    for dispatch in reversed(worker.get("dispatches", [])):
+        if dispatch.get("session_id"):
+            return str(dispatch["session_id"])
+    return ""
+
+
+def read_codex_thread_record(session_id: str) -> dict[str, Any] | None:
+    """Read a Codex App thread record from the local state DB."""
+
+    if not session_id or not CODEX_STATE_DB_PATH.exists():
+        return None
+    try:
+        with sqlite3.connect(CODEX_STATE_DB_PATH, timeout=5) as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                """
+                select id, rollout_path, title, cwd, archived, archived_at,
+                       created_at, updated_at, created_at_ms, updated_at_ms, preview
+                from threads
+                where id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row else None
+
+
+def recent_codex_thread_records(*, limit: int = 40) -> list[dict[str, Any]]:
+    """Return recent unarchived Codex thread records for closure-signal lookup."""
+
+    if not CODEX_STATE_DB_PATH.exists():
+        return []
+    try:
+        with sqlite3.connect(CODEX_STATE_DB_PATH, timeout=5) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                select id, rollout_path, title, cwd, archived, archived_at,
+                       created_at, updated_at, created_at_ms, updated_at_ms, preview
+                from threads
+                where archived = 0
+                order by coalesce(updated_at_ms, updated_at * 1000) desc
+                limit ?
+                """,
+                (limit,),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(row) for row in rows]
+
+
+def archive_codex_thread(session_id: str) -> dict[str, Any]:
+    """Archive a Codex App thread in the local state DB."""
+
+    if not session_id:
+        return {"ok": False, "session_id": session_id, "archived": False, "reason": "missing session id"}
+    if not CODEX_STATE_DB_PATH.exists():
+        return {"ok": False, "session_id": session_id, "archived": False, "reason": "state DB missing"}
+    now_seconds = int(time.time())
+    now_ms = now_seconds * 1000
+    try:
+        with sqlite3.connect(CODEX_STATE_DB_PATH, timeout=5) as connection:
+            cursor = connection.execute(
+                """
+                update threads
+                set archived = 1,
+                    archived_at = ?,
+                    updated_at = ?,
+                    updated_at_ms = ?
+                where id = ? and archived = 0
+                """,
+                (now_seconds, now_seconds, now_ms, session_id),
+            )
+    except sqlite3.Error as exc:
+        return {"ok": False, "session_id": session_id, "archived": False, "reason": str(exc)}
+    return {"ok": True, "session_id": session_id, "archived": cursor.rowcount > 0}
+
+
+def message_text(content: Any) -> str:
+    """Extract display text from a Codex JSONL message content payload."""
+
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            value = item.get("text") or item.get("message") or ""
+            if value:
+                parts.append(str(value))
+    return "\n".join(parts).strip()
+
+
+def rollout_messages(record: dict[str, Any] | None, *, max_messages: int = 50) -> list[dict[str, str]]:
+    """Read recent plaintext user/assistant messages from a Codex rollout JSONL."""
+
+    if not record or not record.get("rollout_path"):
+        return []
+    path = Path(str(record["rollout_path"]))
+    if not path.exists() or not path.is_file():
+        return []
+    messages: list[dict[str, str]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if (
+                    '"type":"message"' not in line
+                    and '"type":"user_message"' not in line
+                    and '"type":"agent_message"' not in line
+                    and '"type":"task_complete"' not in line
+                ):
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                event_type = event.get("type")
+                payload = event.get("payload") or {}
+                role = ""
+                text = ""
+                if event_type == "response_item" and payload.get("type") == "message":
+                    role = str(payload.get("role") or "")
+                    text = message_text(payload.get("content"))
+                elif event_type == "event_msg" and payload.get("type") == "user_message":
+                    role = "user"
+                    text = str(payload.get("message") or "")
+                elif event_type == "event_msg" and payload.get("type") == "agent_message":
+                    role = "assistant"
+                    text = str(payload.get("message") or "")
+                elif event_type == "event_msg" and payload.get("type") == "task_complete":
+                    role = "assistant"
+                    text = str(payload.get("last_agent_message") or "")
+                if role and text:
+                    messages.append({"role": role, "text": text[-6000:]})
+    except OSError:
+        return []
+    return messages[-max_messages:]
+
+
+def phrase_match(text: str, phrases: tuple[str, ...]) -> str:
+    """Return the first phrase found in text, case-insensitively."""
+
+    lowered = text.lower()
+    for phrase in phrases:
+        if phrase.lower() in lowered:
+            return phrase
+    return ""
+
+
+def closure_signal_from_messages(messages: list[dict[str, str]], *, identifiers: list[str]) -> dict[str, str] | None:
+    """Detect an explicit human closure signal in messages."""
+
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        text = message.get("text", "")
+        closure = phrase_match(text, THREAD_CLOSURE_PHRASES)
+        if not closure:
+            continue
+        if phrase_match(text, THREAD_KEEP_PHRASES):
+            continue
+        if identifiers and not any(identifier and identifier in text for identifier in identifiers):
+            continue
+        return {"kind": "user_closure", "phrase": closure, "text": text[-500:]}
+    return None
+
+
+def own_thread_closure_signal(record: dict[str, Any] | None) -> dict[str, str] | None:
+    """Detect closure when the user says the current worker thread is done inside that same thread."""
+
+    return closure_signal_from_messages(rollout_messages(record, max_messages=100), identifiers=[])
+
+
+def external_closure_signal(
+    recent_records: list[dict[str, Any]],
+    *,
+    identifiers: list[str],
+    own_thread_id: str,
+) -> dict[str, str] | None:
+    """Detect closure when another control/development thread names the worker or workorder."""
+
+    for record in recent_records:
+        if str(record.get("id") or "") == own_thread_id:
+            continue
+        signal = closure_signal_from_messages(rollout_messages(record, max_messages=100), identifiers=identifiers)
+        if signal:
+            signal["source_thread_id"] = str(record.get("id") or "")
+            return signal
+    return None
+
+
+def protected_thread_record(record: dict[str, Any] | None) -> bool:
+    """Return whether a Codex thread must never be auto-archived."""
+
+    if not record:
+        return False
+    thread_id = str(record.get("id") or "")
+    title = str(record.get("title") or record.get("preview") or "")
+    if thread_id in PROTECTED_THREAD_IDS:
+        return True
+    return "route2048 / control-plane" in title or "automation-self-review" in title
+
+
+def queue_item_by_id(queue: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Return queue items by id."""
+
+    return {str(item.get("id")): item for item in queue if item.get("id")}
+
+
+def classify_worker_lifecycle(
+    worker: dict[str, Any],
+    *,
+    queue_by_id: dict[str, dict[str, Any]],
+    recent_thread_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify whether a worker thread should be kept, reused, retired, or archived."""
+
+    session_id = worker_session_id(worker)
+    workorder_id = str(worker.get("waiting_workorder_id") or worker.get("last_workorder_id") or "")
+    item = queue_by_id.get(workorder_id, {})
+    record = read_codex_thread_record(session_id)
+    thread_archived = bool(record and record.get("archived"))
+    identifiers = [value for value in [session_id, workorder_id, str(item.get("title") or "")] if value]
+    closure = own_thread_closure_signal(record) or external_closure_signal(
+        recent_thread_records,
+        identifiers=identifiers,
+        own_thread_id=session_id,
+    )
+    queue_status = str(item.get("status") or "")
+    worker_status = str(worker.get("status") or "")
+    thread_title = re.sub(r"\s+", " ", str((record or {}).get("title") or "")).strip()
+    base = {
+        "action": "keep",
+        "archive_candidate": False,
+        "closure_signal": closure,
+        "confidence": "low",
+        "conflict_key": worker_routing_key(worker),
+        "display_name": worker.get("display_name") or "",
+        "owner_area": worker.get("owner_area") or "",
+        "queue_status": queue_status,
+        "reason": "",
+        "session_id": session_id,
+        "thread_archived": thread_archived,
+        "thread_title": thread_title[:180],
+        "worker_lane": worker.get("worker_lane") or "",
+        "worker_status": worker_status,
+        "workorder_id": workorder_id,
+    }
+    if not session_id:
+        return {**base, "action": "keep", "reason": "no session id is known yet"}
+    if protected_thread_record(record):
+        return {**base, "action": "keep", "reason": "protected control-plane thread"}
+    if thread_archived and worker_is_retired(worker):
+        return {**base, "action": "keep", "reason": "thread is already archived and worker is retired"}
+    if worker_status in {"running", "needs_attention"}:
+        return {**base, "action": "keep", "reason": f"worker status is {worker_status}"}
+    if closure:
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "human closure signal found in Codex conversation",
+            "retire_status": "retired_by_user",
+            "queue_close_status": "closed_by_user",
+        }
+    if thread_archived:
+        return {**base, "action": "keep", "reason": "thread is already archived"}
+    if worker_is_retired(worker):
+        return {
+            **base,
+            "action": "archive_thread",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "worker is already retired",
+            "retire_status": str(worker.get("status") or "retired"),
+        }
+    if queue_status == "close_candidate":
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "queue item is a close candidate and no user decision is needed",
+            "retire_status": "retired_after_close_candidate",
+            "queue_close_status": "closed_by_cleanup",
+        }
+    if worker_status == WORKER_WAITING_STATUS:
+        return {**base, "action": "keep", "reason": "waiting for a user decision"}
+    if worker_status == "active":
+        return {**base, "action": "reusable", "reason": "active worker can be reused for the same lane"}
+    return {**base, "action": "keep", "reason": f"no cleanup rule matched for status {worker_status or '-'}"}
+
+
+def worker_lifecycle_evaluations(queue: list[dict[str, Any]], workers: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return lifecycle evaluations for all known workers."""
+
+    queue_by_id = queue_item_by_id(queue)
+    recent_records = recent_codex_thread_records()
+    return [
+        classify_worker_lifecycle(worker, queue_by_id=queue_by_id, recent_thread_records=recent_records)
+        for worker in workers.get("workers", [])
+    ]
+
+
+def apply_worker_lifecycle_cleanup(
+    queue: list[dict[str, Any]],
+    workers: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    *,
+    max_archives: int,
+) -> dict[str, Any]:
+    """Apply high-confidence worker retirement and Codex App thread archival."""
+
+    queue_by_id = queue_item_by_id(queue)
+    applied: list[dict[str, Any]] = []
+    now = now_iso()
+    worker_by_session = {worker_session_id(worker): worker for worker in workers.get("workers", []) if worker_session_id(worker)}
+    for evaluation in [item for item in evaluations if item.get("archive_candidate")][:max_archives]:
+        session_id = str(evaluation.get("session_id") or "")
+        worker = worker_by_session.get(session_id)
+        if not worker:
+            continue
+        workorder_id = str(evaluation.get("workorder_id") or "")
+        queue_item = queue_by_id.get(workorder_id)
+        queue_close_status = str(evaluation.get("queue_close_status") or "")
+        if queue_item and queue_close_status:
+            queue_item["status"] = queue_close_status
+            queue_item["needs_user"] = False
+            queue_item["next_action"] = "no_action"
+            queue_item["recommendation"] = "no_action"
+            queue_item["closed_at"] = now
+            queue_item["closed_reason"] = str(evaluation.get("reason") or "")
+            queue_item["closed_by"] = "worker_lifecycle_cleanup"
+            queue_item["updated_at"] = now
+        if evaluation.get("action") == "retire_and_archive":
+            clear_worker_waiting_state(worker)
+            worker.pop("current_run_id", None)
+            worker.pop("current_workorder_id", None)
+            worker.pop("runner_pid", None)
+            worker["status"] = str(evaluation.get("retire_status") or "retired")
+            worker["retired_at"] = now
+            worker["retired_reason"] = str(evaluation.get("reason") or "")
+            worker["retired_by"] = "worker_lifecycle_cleanup"
+        archive_result = archive_codex_thread(session_id)
+        if archive_result.get("ok"):
+            worker["thread_archived_at"] = now
+            worker["thread_archive_reason"] = str(evaluation.get("reason") or "")
+        applied.append({**evaluation, "archive_result": archive_result})
+    return {
+        "applied": applied,
+        "applied_count": len(applied),
+        "mutated": bool(applied),
+    }
+
+
+def write_worker_cleanup_report(evaluations: list[dict[str, Any]], applied: list[dict[str, Any]], *, dry_run: bool) -> Path:
+    """Write a worker lifecycle cleanup report."""
+
+    path = report_path("worker-lifecycle-cleanup.md")
+    candidates = [item for item in evaluations if item.get("archive_candidate")]
+    lines = [
+        "# Worker Lifecycle Cleanup",
+        "",
+        f"Date: {now_iso()}",
+        f"Dry run: {dry_run}",
+        "",
+        "## Summary",
+        "",
+        f"- evaluated: {len(evaluations)}",
+        f"- archive_candidates: {len(candidates)}",
+        f"- archived_or_retired: {len(applied)}",
+        "",
+        "## Archive Candidates",
+        "",
+    ]
+    if candidates:
+        for item in candidates:
+            lines.append(
+                f"- {item.get('display_name') or item.get('session_id')}: "
+                f"{item.get('action')} / {item.get('reason')} / session {item.get('session_id')}"
+            )
+    else:
+        lines.append("- none")
+    lines.extend(["", "## Applied", ""])
+    if applied:
+        for item in applied:
+            archive_result = item.get("archive_result") or {}
+            lines.append(
+                f"- {item.get('session_id')}: {item.get('action')} / "
+                f"archived={archive_result.get('archived')} / reason={item.get('reason')}"
+            )
+    else:
+        lines.append("- none")
+    lines.extend(["", "## Kept Or Reusable", ""])
+    for item in evaluations:
+        if item.get("archive_candidate"):
+            continue
+        lines.append(
+            f"- {item.get('display_name') or item.get('session_id') or '-'}: "
+            f"{item.get('action')} / {item.get('reason')}"
+        )
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
+def worker_cleanup_payload(args: argparse.Namespace, *, write_report: bool) -> dict[str, Any]:
+    """Evaluate and optionally apply worker lifecycle cleanup."""
+
+    queue = read_queue()
+    workers = load_workers()
+    evaluations = worker_lifecycle_evaluations(queue, workers)
+    candidates = [item for item in evaluations if item.get("archive_candidate")]
+    apply_cleanup = bool(getattr(args, "apply_worker_cleanup", False)) and not args.dry_run
+    cleanup_result = (
+        apply_worker_lifecycle_cleanup(
+            queue,
+            workers,
+            evaluations,
+            max_archives=int(getattr(args, "max_worker_archives", MAX_WORKER_ARCHIVES_PER_RUN)),
+        )
+        if apply_cleanup and candidates
+        else {"applied": [], "applied_count": 0, "mutated": False}
+    )
+    if cleanup_result["mutated"]:
+        write_queue(queue)
+        write_json(WORKERS_PATH, workers)
+    report = write_worker_cleanup_report(evaluations, cleanup_result["applied"], dry_run=not apply_cleanup) if write_report else None
+    return {
+        "ok": True,
+        "mutated": bool(cleanup_result["mutated"]),
+        "action": "worker_cleanup",
+        "applied": cleanup_result["applied"],
+        "applied_count": cleanup_result["applied_count"],
+        "archive_candidates": candidates,
+        "candidate_count": len(candidates),
+        "dry_run": not apply_cleanup,
+        "evaluations": evaluations,
+        "report_path": workspace_relative(report) if report else None,
+    }
 
 
 def unavailable_worker_routing_keys(workers: dict[str, Any], *, statuses: set[str] | None = None) -> set[str]:
@@ -3408,6 +3894,8 @@ def action_result_summary(result: dict[str, Any]) -> str:
     if action == "worker_sync":
         sync = result.get("sync") or {}
         return f"worker result を {len(sync.get('synced') or [])} 件取り込みました。"
+    if action == "worker_cleanup":
+        return f"worker thread を {result.get('applied_count', 0)} 件整理し、archive候補 {result.get('candidate_count', 0)} 件を確認しました。"
     if action == "request_worker_result":
         item = result.get("selected_item") or {}
         return f"worker に result JSON の書き出しを依頼しました: {item.get('title') or item.get('id') or '-'}"
@@ -4247,6 +4735,8 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
         if item.get("queue_status") == "needs_user":
             return f"[route2048自動化] 判断待ち: {display_name}"
         return f"[route2048自動化] worker結果: {display_name}"
+    if action == "worker_cleanup" and item:
+        return f"[route2048自動化] worker整理: archive {item.get('applied_count', 0)}件"
     if action == "release_candidate" and item:
         return f"[route2048自動化] staging deploy候補: {item.get('source_head', '')[:12]}"
     if action == "release_blocked" and item:
@@ -4599,6 +5089,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         commit_count = 0
         result_count = 0
         result_request_count = 0
+        cleanup_count = 0
         for result in actions:
             result_action = result.get("action")
             if result_action == "dispatch_batch":
@@ -4611,6 +5102,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 result_count += len((result.get("sync") or {}).get("synced") or [])
             elif result_action == "request_worker_result":
                 result_request_count += 1
+            elif result_action == "worker_cleanup":
+                cleanup_count += int(result.get("applied_count") or 0)
             elif result_action in {"canonical_auto_commit", "product_worktree_auto_commit"}:
                 commit_count += len((result.get("auto_commit") or {}).get("commits") or [])
             elif result_action in {"product_worktree_sync", "product_worktree_integrate"}:
@@ -4620,6 +5113,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             parts.append(f"worker result {result_count} 件の取り込み")
         if result_request_count:
             parts.append(f"不足している result JSON を {result_request_count} 件依頼")
+        if cleanup_count:
+            parts.append(f"終了済み worker thread を {cleanup_count} 件整理")
         if commit_count:
             parts.append(f"安全な変更を {commit_count} 件 commit")
         if sync_count:
@@ -4660,6 +5155,14 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         return (
             "automation product worktree を canonical develop の最新状態に合わせました。"
             "これで worker は古いソースではなく、いまの develop を前提に調査や修正を進められます。"
+        )
+    if action == "worker_cleanup" and item:
+        archived = int(item.get("applied_count") or 0)
+        candidates = int(item.get("candidate_count") or 0)
+        return (
+            f"終了済みまたは閉じられる worker thread を確認し、{archived} 件を整理しました。"
+            f"今回見つかった archive 候補は {candidates} 件です。"
+            "判断待ちや実行中の thread は残しています。"
         )
     if action == "product_worktree_sync_blocked" and item:
         blockers = item.get("blockers") or []
@@ -5006,6 +5509,55 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "report_path": workspace_relative(report),
             "sync": sync_payload,
         }
+
+    if not getattr(args, "disable_worker_cleanup", False):
+        cleanup_args = argparse.Namespace(**vars(args))
+        cleanup_args.apply_worker_cleanup = not args.dry_run
+        cleanup_payload = worker_cleanup_payload(cleanup_args, write_report=not args.dry_run)
+        if cleanup_payload["candidate_count"]:
+            cleanup_item = {
+                "id": f"worker-cleanup-{compact_digest(json.dumps([item.get('session_id') for item in cleanup_payload['archive_candidates']], sort_keys=True))}",
+                "kind": "worker_cleanup",
+                "owner_area": "control-plane",
+                "status": "completed" if cleanup_payload["applied_count"] else "preview",
+                "title": "Worker lifecycle cleanup",
+                "applied_count": cleanup_payload["applied_count"],
+                "candidate_count": cleanup_payload["candidate_count"],
+            }
+            if args.dry_run:
+                return {
+                    "ok": True,
+                    "mutated": False,
+                    "action": "worker_cleanup",
+                    "archive_candidates": cleanup_payload["archive_candidates"],
+                    "candidate_count": cleanup_payload["candidate_count"],
+                    "selected_item": cleanup_item,
+                }
+            report = resolve_control_path(cleanup_payload["report_path"]) if cleanup_payload.get("report_path") else write_worker_cleanup_report(
+                cleanup_payload["evaluations"],
+                cleanup_payload["applied"],
+                dry_run=False,
+            )
+            notification = notify_gmail(
+                action="worker_cleanup",
+                item=cleanup_item,
+                dispatch_result=None,
+                report=report,
+                send=args.send_gmail,
+                force=args.force_notify,
+                to_address=args.to,
+            )
+            return {
+                "ok": True,
+                "mutated": cleanup_payload["mutated"],
+                "action": "worker_cleanup",
+                "applied_count": cleanup_payload["applied_count"],
+                "archive_candidates": cleanup_payload["archive_candidates"],
+                "candidate_count": cleanup_payload["candidate_count"],
+                "notification": notification,
+                "report_path": workspace_relative(report),
+                "selected_item": cleanup_item,
+            }
     item = dispatched_without_result_item(queue)
     if item:
         item = enrich_item_worker_routing(item)
@@ -5820,8 +6372,8 @@ def product_auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-auto-commit, product-sync, release-status, retention, run-once, worker-dispatch, or worker-sync")
+    if args.command not in {"auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-cleanup", "worker-dispatch", "worker-sync"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-auto-commit, product-sync, release-status, retention, run-once, worker-cleanup, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -5845,6 +6397,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--max-worker-dispatches must be at least 1")
     if args.max_fix_dispatches is not None and args.max_fix_dispatches < 0:
         raise SystemExit("--max-fix-dispatches must be at least 0")
+    if args.max_worker_archives < 0:
+        raise SystemExit("--max-worker-archives must be at least 0")
 
 
 def worker_list() -> dict[str, Any]:
@@ -6049,6 +6603,27 @@ def worker_retire(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def worker_cleanup_command(args: argparse.Namespace) -> dict[str, Any]:
+    """Inspect or apply worker lifecycle cleanup and Codex App archival."""
+
+    apply_cleanup = bool(getattr(args, "apply_worker_cleanup", False)) and not args.dry_run
+    refresh_payload = refresh_worker_runs() if apply_cleanup else {"mutated": False, "refreshed": [], "workers": load_workers()}
+    queue = read_queue()
+    queue_changed = sync_queue_worker_run_state(queue, refresh_payload["workers"])
+    workers_changed = reconcile_worker_waiting_state(queue, refresh_payload["workers"]) if apply_cleanup else False
+    if queue_changed and apply_cleanup:
+        write_queue(queue)
+    if workers_changed and apply_cleanup:
+        write_json(WORKERS_PATH, refresh_payload["workers"])
+    cleanup_args = argparse.Namespace(**vars(args))
+    cleanup_args.apply_worker_cleanup = apply_cleanup
+    cleanup_args.dry_run = not apply_cleanup
+    payload = worker_cleanup_payload(cleanup_args, write_report=apply_cleanup)
+    payload["refresh"] = {"mutated": refresh_payload["mutated"], "refreshed": refresh_payload.get("refreshed", [])}
+    payload["queue_synced_from_worker_runs"] = bool(queue_changed and apply_cleanup)
+    return payload
+
+
 def validate() -> dict[str, Any]:
     """Validate control-plane files and summarize current state."""
 
@@ -6246,7 +6821,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "auto-commit", "digest", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "auto-commit", "digest", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-cleanup", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -6275,7 +6850,10 @@ def main() -> int:
     parser.add_argument("--max-worker-dispatches", type=int, default=3)
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
+    parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)
     parser.add_argument("--apply-retention", action="store_true")
+    parser.add_argument("--apply-worker-cleanup", action="store_true")
+    parser.add_argument("--disable-worker-cleanup", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":
@@ -6295,6 +6873,8 @@ def main() -> int:
         payload = retention_command(args)
     elif args.command == "run-once":
         payload = control_run_once(args)
+    elif args.command == "worker-cleanup":
+        payload = worker_cleanup_command(args)
     elif args.command == "worker-dispatch":
         payload = worker_dispatch(args)
     elif args.command == "worker-list":

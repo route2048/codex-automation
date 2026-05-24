@@ -60,39 +60,45 @@ not in the first human-facing paragraph.
    pending worker result JSON files in one short step. A heartbeat may take
    several short state-management steps in sequence instead of stopping after
    the first one.
-5. If a dispatched worker has not written its result JSON and its detached
+5. Run worker lifecycle cleanup after result sync. The control plane may retire
+   and archive high-confidence finished worker threads when the worker is
+   already retired, the queue item is a close candidate, or a user explicitly
+   said in a Codex thread that the worker/session/workorder is done. It must not
+   archive running, needs-attention, protected control-plane, or unresolved
+   judgment-waiting threads.
+6. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
-6. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-7. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
-8. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
-9. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
-10. If no product sync or integration action is pending, evaluate the staging release lane.
-11. If a committed `develop` change is ready, dispatch at most one staging release worker.
-12. If no blocking source-sync or release gate is pending, dispatch a small
+7. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
+8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
+9. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
+10. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
+11. If no product sync or integration action is pending, evaluate the staging release lane.
+12. If a committed `develop` change is ready, dispatch at most one staging release worker.
+13. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
-13. If no legacy revalidation or safe fix candidate can run, dispatch a
+14. If no legacy revalidation or safe fix candidate can run, dispatch a
    read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
    files. If a discovery result is clearly small, local, low/medium risk, and
    has focused verification without product/security/auth/payments/deploy/DB/
    provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
    so the control plane can schedule an autonomous fix worker.
-14. Reuse an existing idle worker session when the validated conflict key
+15. Reuse an existing idle worker session when the validated conflict key
    matches.
-15. Create a new worker session only when there is no matching idle worker for
+16. Create a new worker session only when there is no matching idle worker for
    that conflict key.
-16. If a worker result needs human input, reserve that worker as
+17. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread. Waiting workers block
    edit/fix/release work in that lane, but they do not block unrelated
    read-only revalidation or discovery work.
-17. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-18. Include a natural-language digest in reports and useful Gmail notifications:
+18. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+19. Include a natural-language digest in reports and useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-19. Send Gmail only as a concise status notification when there is something useful for the user.
+20. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -117,6 +123,25 @@ Retention is non-destructive by design: applying it moves old generated reports
 and detached worker runner artifacts under `codex-automation/.archive/` instead
 of deleting them. The normal heartbeat surfaces retention pressure through
 reports and self-review, but broad cleanup still stays explicit.
+
+Manual worker lifecycle cleanup preview/apply:
+
+```bash
+python3 apps/route2048/control_plane.py worker-cleanup --json
+python3 apps/route2048/control_plane.py worker-cleanup --apply-worker-cleanup --json
+```
+
+Worker cleanup is intentionally conservative. The first command is a read-only
+preview; only `--apply-worker-cleanup` writes queue/registry state or archives
+Codex App threads. Cleanup reads the Codex App thread DB, worker registry,
+queue, workorder result JSON, and recent thread text. It may archive a worker
+thread only when the evidence is high confidence: the worker is already retired,
+the queue item is a close candidate, or a user explicitly said the
+worker/session/workorder is complete. It marks the worker retired and sets the
+Codex App `threads.archived` flag. It does not archive the scheduled
+control-plane thread, the automation development thread, self-review threads,
+running workers, needs-attention workers, or unresolved judgment-waiting
+threads.
 
 By default, worker dispatch is asynchronous and a run may take up to eight short
 management actions before stopping. It may also start up to three independent
