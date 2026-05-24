@@ -52,41 +52,47 @@ not in the first human-facing paragraph.
 
 1. Read this file, `state.json`, `queue.jsonl`, and `workers/registry.json`.
 2. Inspect legacy findings and reports only as input data.
-3. Refresh detached worker runner state from `workers/runs/`, then sync all
+3. Read `approvals.json` for explicit control-thread approvals. Current
+   approval records may allow read-only revalidation of exact legacy findings,
+   but they do not allow product edits, deploys, provider mutations, or
+   autonomous fixes.
+4. Refresh detached worker runner state from `workers/runs/`, then sync all
    pending worker result JSON files in one short step. A heartbeat may take
    several short state-management steps in sequence instead of stopping after
    the first one.
-4. If a dispatched worker has not written its result JSON and its detached
+5. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
-5. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-6. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
-7. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
-8. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
-9. If no product sync or integration action is pending, evaluate the staging release lane.
-10. If a committed `develop` change is ready, dispatch at most one staging release worker.
-11. If no blocking source-sync or release gate is pending, dispatch a small
+6. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
+7. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
+8. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
+9. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
+10. If no product sync or integration action is pending, evaluate the staging release lane.
+11. If a committed `develop` change is ready, dispatch at most one staging release worker.
+12. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
-12. If no legacy revalidation or safe fix candidate can run, dispatch a
+13. If no legacy revalidation or safe fix candidate can run, dispatch a
    read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
    files. If a discovery result is clearly small, local, low/medium risk, and
    has focused verification without product/security/auth/payments/deploy/DB/
    provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
    so the control plane can schedule an autonomous fix worker.
-13. Reuse an existing idle worker session when the validated conflict key
+14. Reuse an existing idle worker session when the validated conflict key
    matches.
-14. Create a new worker session only when there is no matching idle worker for
+15. Create a new worker session only when there is no matching idle worker for
    that conflict key.
-15. If a worker result needs human input, reserve that worker as
+16. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
-   while the human is deciding or continuing the thread.
-16. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-17. Include a natural-language digest in reports and useful Gmail notifications:
+   while the human is deciding or continuing the thread. Waiting workers block
+   edit/fix/release work in that lane, but they do not block unrelated
+   read-only revalidation or discovery work.
+17. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+18. Include a natural-language digest in reports and useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-18. Send Gmail only as a concise status notification when there is something useful for the user.
+19. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -176,6 +182,15 @@ focused verification fingerprint. Reviewed `legacy_finding_import` items and
 read-only discovery results that explicitly return `safe_fix_candidate` can both
 feed the autonomous fix lane.
 
+Read-only investigation uses a softer lock than editing. Product edits, fixes,
+release work, and product-worktree integration use the edit lock and are blocked
+by `running`, `needs_attention`, and `waiting_for_user` workers in the same
+conflict key. Read-only legacy revalidation and discovery use the read lock and
+are blocked only by `running` or `needs_attention` workers in that lane. This
+keeps judgment-heavy findings from freezing new exploration while still
+preventing two live readers or a reader and editor from racing through the same
+focused lane in a single heartbeat.
+
 Manual product worktree sync/status run:
 
 ```bash
@@ -194,6 +209,13 @@ are not used as the sync source unless committed.
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
 fix candidates continue.
+
+`approvals.json` can explicitly unblock exact legacy findings for read-only
+revalidation. This only changes the import bucket from `approval_needed` to a
+read-only `worker_revalidate_*` bucket. It does not grant fix permission. If a
+worker later reports a safe fix candidate for one of these read-only approvals,
+the control plane keeps it in `needs_user` until the operator gives a separate
+fix approval in this thread.
 
 When all safe legacy revalidation/fix lanes are exhausted or blocked by waiting
 workers, the control plane may queue a read-only `discovery_scan`. Discovery

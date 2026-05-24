@@ -34,6 +34,7 @@ WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
 WORKER_RUNS_ROOT = CONTROL_ROOT / "workers" / "runs"
 WORKORDERS_ROOT = CONTROL_ROOT / "workorders"
 REPORTS_ROOT = CONTROL_ROOT / "reports"
+APPROVALS_PATH = CONTROL_ROOT / "approvals.json"
 NOTIFICATION_STATE_PATH = CONTROL_ROOT / "notification_state.json"
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 CODEX_STATE_DB_PATH = CODEX_HOME / "state_5.sqlite"
@@ -119,6 +120,7 @@ RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
+READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
@@ -1029,12 +1031,13 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
     return changed
 
 
-def unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
-    """Return lane conflict keys that already have an in-flight or attention-needed worker."""
+def unavailable_worker_routing_keys(workers: dict[str, Any], *, statuses: set[str] | None = None) -> set[str]:
+    """Return lane conflict keys blocked by workers with the given statuses."""
 
+    blocked_statuses = UNAVAILABLE_WORKER_STATUSES if statuses is None else statuses
     keys: set[str] = set()
     for worker in workers.get("workers", []):
-        if worker.get("status") not in UNAVAILABLE_WORKER_STATUSES or not worker.get("owner_area"):
+        if worker.get("status") not in blocked_statuses or not worker.get("owner_area"):
             continue
         keys.add(worker_routing_key(worker))
         if not worker.get("worker_lane") and not worker.get("conflict_key"):
@@ -1044,6 +1047,18 @@ def unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
             if lane:
                 keys.add(str(lane.get("conflict_key") or lane["id"]))
     return keys
+
+
+def edit_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
+    """Return conflict keys unavailable for product edits, fixes, release, and integration work."""
+
+    return unavailable_worker_routing_keys(workers, statuses=UNAVAILABLE_WORKER_STATUSES)
+
+
+def read_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
+    """Return conflict keys unavailable for read-only revalidation and discovery."""
+
+    return unavailable_worker_routing_keys(workers, statuses=READ_UNAVAILABLE_WORKER_STATUSES)
 
 
 def command_display(argv: list[str]) -> str:
@@ -2198,6 +2213,31 @@ def read_legacy_findings() -> list[dict[str, Any]]:
     return findings
 
 
+def read_approvals() -> dict[str, Any]:
+    """Read explicit operator approvals for otherwise gated control-plane work."""
+
+    if not APPROVALS_PATH.exists():
+        return {}
+    payload = read_json(APPROVALS_PATH)
+    if not isinstance(payload, dict):
+        raise SystemExit(f"approvals file must be a JSON object: {workspace_relative(APPROVALS_PATH)}")
+    return payload
+
+
+def legacy_readonly_revalidation_approval(finding: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the explicit read-only approval entry for a legacy finding, if any."""
+
+    approvals = read_approvals()
+    section = approvals.get("legacy_readonly_revalidation")
+    if not isinstance(section, dict) or section.get("enabled") is False:
+        return None
+    finding_paths = {str(path) for path in section.get("finding_paths", []) if path}
+    finding_stems = {str(stem) for stem in section.get("finding_stems", []) if stem}
+    if finding.get("source_path") in finding_paths or finding.get("stem") in finding_stems:
+        return section
+    return None
+
+
 def is_cross_service_owner(owner_areas: list[str]) -> bool:
     """Return whether owner metadata spans multiple service-like areas."""
 
@@ -2242,6 +2282,8 @@ def import_bucket_for(finding: dict[str, Any]) -> str:
     if finding["legacy_status"] != "open":
         return f"legacy_{finding['legacy_status']}"
     if requires_approval(finding):
+        if legacy_readonly_revalidation_approval(finding):
+            return "worker_revalidate_low" if finding["effort"] == "low" else "worker_revalidate_medium"
         return "approval_needed"
     if finding["effort"] == "low":
         return "worker_revalidate_low"
@@ -2275,22 +2317,32 @@ def build_legacy_import_proposals(findings: list[dict[str, Any]]) -> list[dict[s
     proposals: list[dict[str, Any]] = []
     for finding in findings:
         bucket = import_bucket_for(finding)
-        proposals.append(
-            {
-                "id": f"legacy-import-{bucket}-{finding['stem']}",
-                "kind": "legacy_finding_import",
-                "status": proposal_status(bucket),
-                "bucket": bucket,
-                "legacy_status": finding["legacy_status"],
-                "source_path": finding["source_path"],
-                "owner_area": finding["owner_area"],
-                "priority": finding["priority"],
-                "severity": finding["severity"],
-                "effort": finding["effort"],
-                "title": finding["title"],
-                "summary": f"Import legacy finding `{finding['filename']}` as `{bucket}`.",
-            }
-        )
+        approval = legacy_readonly_revalidation_approval(finding)
+        proposal = {
+            "id": f"legacy-import-{bucket}-{finding['stem']}",
+            "kind": "legacy_finding_import",
+            "status": proposal_status(bucket),
+            "bucket": bucket,
+            "legacy_status": finding["legacy_status"],
+            "source_path": finding["source_path"],
+            "owner_area": finding["owner_area"],
+            "priority": finding["priority"],
+            "severity": finding["severity"],
+            "effort": finding["effort"],
+            "title": finding["title"],
+            "summary": f"Import legacy finding `{finding['filename']}` as `{bucket}`.",
+        }
+        if approval:
+            proposal.update(
+                {
+                    "approval_id": approval.get("approval_id", "legacy-readonly-revalidation"),
+                    "approved_at": approval.get("approved_at", ""),
+                    "approved_by": approval.get("approved_by", ""),
+                    "approval_scope": "read_only_revalidation",
+                    "readonly_revalidation_only": True,
+                }
+            )
+        proposals.append(proposal)
     return proposals
 
 
@@ -3952,13 +4004,25 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
             skipped.append({"workorder_id": result["workorder_id"], "reason": "same result already synced"})
             continue
         queue_status = queue_status_for_result(result)
+        effective_needs_user = result["needs_user"]
+        effective_next_action = result["next_action"]
+        effective_recommendation = result["recommendation"]
+        if item.get("readonly_revalidation_only") and (
+            result["status"] == "safe_fix_candidate"
+            or result["recommendation"] in {"fix_with_worker", "safe_fix_candidate"}
+            or result["next_action"] == "fix_with_worker"
+        ):
+            queue_status = "needs_user"
+            effective_needs_user = True
+            effective_next_action = "ask_user"
+            effective_recommendation = "ask_user"
         synced_at = now_iso()
         updated_item = dict(item)
         updated_item.update(
             {
-                "needs_user": result["needs_user"],
-                "next_action": result["next_action"],
-                "recommendation": result["recommendation"],
+                "needs_user": effective_needs_user,
+                "next_action": effective_next_action,
+                "recommendation": effective_recommendation,
                 "result_commit_sha": result.get("commit_sha", ""),
                 "result_digest": digest,
                 "result_path": workspace_relative(path),
@@ -3971,6 +4035,8 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 "verification": result["verification"],
             }
         )
+        if item.get("readonly_revalidation_only") and effective_needs_user and not result["needs_user"]:
+            updated_item["review_gate_reason"] = "read_only_revalidation_approval_does_not_allow_autonomous_fix"
         if result.get("user_message_ja"):
             updated_item["result_user_message_ja"] = result["user_message_ja"]
         if result["session_id"]:
@@ -3989,7 +4055,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 if result["session_id"]:
                     worker["session_id"] = result["session_id"]
                 if dispatch:
-                    dispatch["needs_user"] = result["needs_user"]
+                    dispatch["needs_user"] = effective_needs_user
                     dispatch["queue_status"] = queue_status
                     dispatch["result_digest"] = digest
                     dispatch["result_path"] = workspace_relative(path)
@@ -4004,10 +4070,10 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "display_name": updated_item.get("display_name") or display_name_for_item(updated_item),
                 "kind": updated_item.get("kind", ""),
-                "needs_user": result["needs_user"],
-                "next_action": result["next_action"],
+                "needs_user": effective_needs_user,
+                "next_action": effective_next_action,
                 "queue_status": queue_status,
-                "recommendation": result["recommendation"],
+                "recommendation": effective_recommendation,
                 "commit_sha": result.get("commit_sha", ""),
                 "result_digest": digest,
                 "result_path": workspace_relative(path),
@@ -4265,7 +4331,8 @@ def build_control_plane_digest() -> dict[str, Any]:
 
     queue = read_queue()
     workers = load_workers()
-    excluded_routing_keys = unavailable_worker_routing_keys(workers)
+    edit_excluded_routing_keys = edit_unavailable_worker_routing_keys(workers)
+    read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     proposals = build_legacy_import_proposals(read_legacy_findings())
     queued_ids = {str(item.get("id")) for item in queue}
     pending_result_paths = unsynced_result_paths(queue)
@@ -4285,10 +4352,10 @@ def build_control_plane_digest() -> dict[str, Any]:
     unblocked_dispatchable = [
         proposal
         for proposal in dispatchable_proposals
-        if item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
+        if item_routing_key(enrich_item_worker_routing(dict(proposal))) not in read_excluded_routing_keys
     ]
-    fix_candidates = reviewed_fix_candidates(queue, excluded_routing_keys)
-    next_discovery = next_discovery_candidate(queue, excluded_routing_keys)
+    fix_candidates = reviewed_fix_candidates(queue, edit_excluded_routing_keys)
+    next_discovery = next_discovery_candidate(queue, read_excluded_routing_keys)
     return {
         "counts": {
             "queue_items": len(queue),
@@ -4305,8 +4372,10 @@ def build_control_plane_digest() -> dict[str, Any]:
             "running_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == "running"]),
         },
         "unsynced_worker_results": [workspace_relative(path) for path in pending_result_paths],
-        "excluded_routing_keys": sorted(excluded_routing_keys),
-        "excluded_owner_areas": sorted(excluded_routing_keys),
+        "excluded_routing_keys": sorted(edit_excluded_routing_keys),
+        "excluded_owner_areas": sorted(edit_excluded_routing_keys),
+        "edit_excluded_routing_keys": sorted(edit_excluded_routing_keys),
+        "read_excluded_routing_keys": sorted(read_excluded_routing_keys),
         "waiting_queue_items": [
             {
                 "id": item.get("id"),
@@ -4338,7 +4407,9 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "id": proposal.get("id"),
                 "owner_area": enrich_item_worker_routing(dict(proposal)).get("dispatch_owner_area"),
                 "worker_lane": enrich_item_worker_routing(dict(proposal)).get("dispatch_worker_lane"),
-                "owner_blocked": item_routing_key(enrich_item_worker_routing(dict(proposal))) in excluded_routing_keys,
+                "owner_blocked": item_routing_key(enrich_item_worker_routing(dict(proposal))) in read_excluded_routing_keys,
+                "edit_blocked": item_routing_key(enrich_item_worker_routing(dict(proposal))) in edit_excluded_routing_keys,
+                "read_blocked": item_routing_key(enrich_item_worker_routing(dict(proposal))) in read_excluded_routing_keys,
                 "title": proposal.get("title"),
                 "bucket": proposal.get("bucket"),
                 "summary": proposal_issue_summary(proposal),
@@ -4421,6 +4492,10 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
             f"- 未同期worker結果: {counts.get('unsynced_worker_results', 0)}件"
             f" / 自動修正候補: {counts.get('safe_fix_candidates_unblocked', 0)}件"
             f" / 実行中worker: {counts.get('running_workers', 0)}件"
+        ),
+        (
+            f"- read-only探索ブロックlane: {len(digest.get('read_excluded_routing_keys') or [])}件"
+            f" / editブロックlane: {len(digest.get('edit_excluded_routing_keys') or [])}件"
         ),
         (
             f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
@@ -5382,33 +5457,34 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 def next_worker_batch_item(
     queue: list[dict[str, Any]],
     *,
-    excluded_routing_keys: set[str],
+    edit_excluded_routing_keys: set[str],
+    read_excluded_routing_keys: set[str],
     fix_dispatches: int,
     max_fix_dispatches: int,
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, excluded_routing_keys, kinds={"legacy_finding_fix"})
+    item = pending_queue_item(queue, edit_excluded_routing_keys, kinds={"legacy_finding_fix"})
     if item:
         return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
 
     if fix_dispatches < max_fix_dispatches:
-        fix_candidates = next_fix_candidate_group(queue, excluded_routing_keys)
+        fix_candidates = next_fix_candidate_group(queue, edit_excluded_routing_keys)
         if fix_candidates:
             item = queue_item_from_fix_candidates(fix_candidates)
             source_ids = ", ".join(str(candidate["id"]) for candidate in fix_candidates)
             return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding(s): {source_ids}."], True
 
-    item = pending_queue_item(queue, excluded_routing_keys, kinds={"legacy_finding_import", "discovery_scan"})
+    item = pending_queue_item(queue, read_excluded_routing_keys, kinds={"legacy_finding_import", "discovery_scan"})
     if item:
         return item, "dispatch_pending", ["Dispatched one pending investigation queue item."], False
 
-    proposal = next_dispatchable_proposal(queue, excluded_routing_keys)
+    proposal = next_dispatchable_proposal(queue, read_excluded_routing_keys)
     if proposal:
         item = queue_item_from_proposal(proposal)
         return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
 
-    discovery_item = next_discovery_candidate(queue, excluded_routing_keys)
+    discovery_item = next_discovery_candidate(queue, read_excluded_routing_keys)
     if discovery_item:
         return discovery_item, "queue_and_dispatch_discovery", ["Queued one read-only new-discovery scan."], True
 
@@ -5429,7 +5505,8 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
 
     queue = read_queue()
     workers = load_workers()
-    excluded_routing_keys = unavailable_worker_routing_keys(workers)
+    edit_excluded_routing_keys = edit_unavailable_worker_routing_keys(workers)
+    read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
     fix_dispatches = 0
     max_fix_dispatches = effective_max_fix_dispatches(args)
@@ -5437,7 +5514,8 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     for _ in range(args.max_worker_dispatches):
         item, action, notes, should_append = next_worker_batch_item(
             local_queue if args.dry_run else read_queue(),
-            excluded_routing_keys=excluded_routing_keys,
+            edit_excluded_routing_keys=edit_excluded_routing_keys,
+            read_excluded_routing_keys=read_excluded_routing_keys,
             fix_dispatches=fix_dispatches,
             max_fix_dispatches=max_fix_dispatches,
         )
@@ -5453,7 +5531,8 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
                 write_queue(current_queue)
         result = dispatch_queue_item(item, args, action=action, notes=notes)
         dispatched.append(result)
-        excluded_routing_keys.add(routing_key)
+        edit_excluded_routing_keys.add(routing_key)
+        read_excluded_routing_keys.add(routing_key)
         if item.get("kind") == "legacy_finding_fix":
             fix_dispatches += 1
     if dispatched:
