@@ -51,15 +51,16 @@ to Codex App for decisions.
 3. Sync at most one unsynced worker result.
 4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
 5. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-6. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
-7. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
-8. If no product sync or integration action is pending, evaluate the staging release lane.
-9. If a committed `develop` change is ready, dispatch at most one staging release worker.
-10. If a reviewed finding is safe to fix, dispatch one fix worker; otherwise choose at most one investigation or maintenance action.
-11. Reuse an existing worker session when the owner area matches.
-12. Create a new worker session only when there is no matching active worker.
-13. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-14. Send Gmail only as a concise status notification when there is something useful for the user.
+6. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
+7. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
+8. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
+9. If no product sync or integration action is pending, evaluate the staging release lane.
+10. If a committed `develop` change is ready, dispatch at most one staging release worker.
+11. If a reviewed finding is safe to fix, dispatch one fix worker; otherwise choose at most one investigation or maintenance action.
+12. Reuse an existing worker session when the owner area matches.
+13. Create a new worker session only when there is no matching active worker.
+14. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+15. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -88,8 +89,17 @@ If the automation product worktree is behind `develop`, a syncable worktree is
 fast-forwarded and the run stops there so the next heartbeat evaluates current
 source. If the automation product worktree has committed worker changes ahead of
 `develop`, the control plane rebases it onto current `develop` when needed, then
-fast-forwards canonical `develop`. Rebase conflicts or dirty product worktrees
-stop with a report instead of silently resolving semantics.
+fast-forwards canonical `develop`. Dirty canonical checkout files do not block
+this integration when their paths are disjoint from the committed worker-change
+paths; overlapping dirty paths, rebase conflicts, or dirty product worktrees stop
+with a report instead of silently resolving semantics.
+
+If both the canonical checkout and automation product worktree are dirty, the
+control plane handles them in deterministic lanes instead of mixing them. It
+auto-commits safe canonical groups first, auto-commits safe automation worktree
+groups next, then integrates committed worker changes only when canonical dirty
+paths do not overlap the integration paths. High-risk or overlapping dirty paths
+remain review-gated.
 
 If the product worktree is current, the control plane checks the release lane
 before new investigation work. A staging release worker is created when
@@ -108,6 +118,8 @@ Manual product worktree sync/status run:
 ```bash
 python3 apps/route2048/control_plane.py product-sync --dry-run --json
 python3 apps/route2048/control_plane.py product-sync --json
+python3 apps/route2048/control_plane.py product-auto-commit --dry-run --json
+python3 apps/route2048/control_plane.py product-auto-commit --json
 ```
 
 `product-sync` fast-forwards `codex-automation/.worktrees/route2048` when it is
