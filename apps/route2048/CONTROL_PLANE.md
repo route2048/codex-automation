@@ -198,6 +198,10 @@ product dirty paths overlap the integration paths. A
 `package.json` change is safe only when JSON comparison proves the top-level
 `scripts` object is the only changed dependency-manifest field; dependency,
 package manager, workspace, engine, or lockfile changes remain blocked.
+Paths matched by gitignore rules are also blocked from autonomous commit even
+when they are already tracked. The control plane must not use `git add -f` for
+generated or ignored paths such as `client/src-tauri/gen/`; those
+source-of-truth decisions stay review-gated.
 Auto-commit classification uses inferred change-sets, not only file owner
 groups. The control plane extracts bounded path/diff terms such as
 `llm-accounting-outbox`, `shared-engine`, `native-shell`, `search`, and

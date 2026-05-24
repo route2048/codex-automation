@@ -1807,6 +1807,13 @@ def path_is_package_json(path: str) -> bool:
     return Path(path).name == "package.json"
 
 
+def path_is_git_ignored(path: str, *, cwd: Path) -> bool:
+    """Return whether gitignore rules match a path, even when already tracked."""
+
+    result = git_run(["check-ignore", "--no-index", "--quiet", "--", path], cwd=cwd)
+    return result.returncode == 0
+
+
 def json_object_from_git_head(cwd: Path, path: str) -> dict[str, Any] | None:
     """Read a JSON object from HEAD for a repository path."""
 
@@ -1855,6 +1862,8 @@ def auto_commit_block_reason(entry: dict[str, Any], *, cwd: Path) -> str | None:
         return "conflicted git status"
     for path in path_values:
         normalized = path.lower()
+        if path_is_git_ignored(path, cwd=cwd):
+            return "ignored/generated path"
         if any(term in normalized for term in AUTO_COMMIT_FORBIDDEN_PATH_TERMS):
             return "secret/runtime-looking path"
         if any(normalized.startswith(prefix) for prefix in AUTO_COMMIT_FORBIDDEN_PREFIXES):
@@ -2039,11 +2048,13 @@ def auto_commit_block_priority(reason: str | None) -> int:
         return 0
     if reason == "dependency manifest or lockfile":
         return 1
-    if reason == "approval-gated path":
+    if reason == "ignored/generated path":
         return 2
-    if reason == "secret/runtime-looking path":
+    if reason == "approval-gated path":
         return 3
-    return 4
+    if reason == "secret/runtime-looking path":
+        return 4
+    return 5
 
 
 def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, required_branch: str | None = None) -> dict[str, Any]:
