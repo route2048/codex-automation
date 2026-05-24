@@ -15,19 +15,19 @@ drift を確認します。
 ## 運用モデル
 
 この heartbeat は、product と automation behavior に対して default では
-read-only です。この directory の state、reports、notification dedupe file、
-proposal file だけを書き込みます。
+read-only です。この directory の state、notification dedupe file、
+proposal file だけを書き込みます。Markdown report は runtime artifact としては
+廃止済みで、operator 向けの要約は Codex App thread と Gmail 通知に出します。
 
 承認なしで許可すること:
 
-- git status、automation TOML、queue/workorder/worker state、reports、
+- git status、automation TOML、queue/workorder/worker state、
   route2048 control-plane status を読む。
 - route2048 control-plane の `status`、`validate`、
   `run-once --dry-run` を実行する。
-- `reports/` にセルフレビューレポートを書く。
 - `proposals/open/` に承認付き提案を書く。
 - 短い Gmail 通知を送る。
-- 人間が読む report text、proposal text、Gmail notification text は日本語で
+- 人間が読む Codex App text、proposal text、Gmail notification text は日本語で
   書く。内部 JSON key、command name、id、status value は machine-readable な
   English のままでよい。
 
@@ -37,7 +37,7 @@ Codex/ChatGPT のセルフレビュースレッドで明示承認がない限り
 - route2048 product source を編集する。
 - `~/.codex/automations` を編集する。
 - この self-review directory の外にある queue、worker registry、workorder、
-  notification、report、state file を削除、archive、rewrite する。
+  notification、state file を削除、archive、rewrite する。
 - stage、commit、push、deploy、Docker 実行、migration 実行、secret 変更、
   provider state 変更、Auth0 変更。
 
@@ -57,8 +57,7 @@ run で行うこと:
 4. `python3 apps/route2048/control_plane.py run-once --dry-run --allow-staging-deploy --json` を実行する。
 5. route2048 queue、workorders、worker registry、notification-state size を確認する。
 6. 実際に意味のある issue について、小さな proposal file を作成または更新する。
-7. self-review report を 1 件書く。
-8. open/new proposal、warning、または読む価値のある status 変化がある場合だけ Gmail を送る。
+7. open/new proposal、warning、または読む価値のある status 変化がある場合だけ Gmail を送る。
 
 人間の承認は Codex/ChatGPT のセルフレビュースレッドでの自然文承認です。
 Gmail 返信は通知専用であり、承認として扱いません。

@@ -2,7 +2,7 @@
 
 This directory is the local control plane for route2048 Codex automations.
 It is intentionally outside `workspace/apps/route2048` so automation state,
-worker routing, and run logs do not pollute the product checkout.
+worker routing, and runtime state do not pollute the product checkout.
 
 This control plane was soft-reset on `2026-05-22T18:04:32+09:00`. Previous
 queue, workorder, report, and bytecode files were moved under
@@ -43,10 +43,12 @@ runtime files, the control plane may read the operator-local Gmail config from
 the canonical `apps/route2048/deploy/ops/.runtime/gmail/` directory. Notification
 bodies must stay short enough to read from a phone and must point the user back
 to Codex App for decisions.
-Control-plane notifications and run reports should start with natural operator
-prose that says what happened and what happens next. Internal action names,
-queue states, session ids, and workorder ids belong in detail sections or JSON,
-not in the first human-facing paragraph.
+Control-plane notifications and Codex App output should start with natural
+operator prose that says what happened and what happens next. Internal action
+names, queue states, session ids, and workorder ids belong in JSON details, not
+in the first human-facing paragraph. Routine Markdown reports are retired; the
+durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
+`workers/registry.json`.
 
 ## Central Heartbeat Duties
 
@@ -100,7 +102,7 @@ not in the first human-facing paragraph.
    `digest_counts`. The heartbeat should report `codex_app_message` first.
    Paths, ids, queue states, and result paths are detail, not the primary
    operator surface.
-20. Include a natural-language digest in reports and useful Gmail notifications:
+20. Include a natural-language digest in useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
 21. Send Gmail only as a concise status notification when there is something useful for the user.
@@ -124,10 +126,9 @@ python3 apps/route2048/control_plane.py retention --json
 python3 apps/route2048/control_plane.py retention --apply-retention --json
 ```
 
-Retention is non-destructive by design: applying it moves old generated reports
-and detached worker runner artifacts under `codex-automation/.archive/` instead
-of deleting them. The normal heartbeat surfaces retention pressure through
-reports and self-review, but broad cleanup still stays explicit.
+Runtime Markdown reports are retired and no longer generated. Retention now
+focuses on detached worker runner artifacts under `workers/runs/`; broad cleanup
+still stays explicit.
 
 Manual worker lifecycle cleanup preview/apply:
 
@@ -168,7 +169,7 @@ python3 apps/route2048/control_plane.py auto-commit --json
 no result file is waiting but a dispatched worker has not written its result, it
 resumes that worker and asks for the missing result JSON. If no worker result is
 pending, it classifies dirty files in canonical `apps/route2048`. Safe dirty groups are
-committed on `develop` with explicit pathspecs and a report; `.env`, secrets,
+committed on `develop` with explicit pathspecs and JSON state updates; `.env`, secrets,
 auth, payments, DB migrations, dependency manifests, provider state, and other
 approval-gated paths are left uncommitted and recorded as blocked entries. Dirty
 canonical files are not deployed directly. The same heartbeat may then sync or
@@ -185,7 +186,7 @@ this integration when their paths are disjoint from the committed worker-change
 paths. Dirty automation product worktree files also do not block integration
 when they are only unrelated leftovers and do not overlap the committed
 integration paths. Overlapping dirty paths or rebase conflicts stop with a
-report instead of silently resolving semantics.
+Codex App / JSON state item instead of silently resolving semantics.
 
 If both the canonical checkout and automation product worktree are dirty, the
 control plane handles them in deterministic lanes instead of mixing them. It
@@ -359,7 +360,7 @@ back under `workers/runs/`. The next heartbeat refreshes
 `workers/registry.json`, syncs worker result JSON, and schedules follow-up work.
 
 `workers/runs/` is ignored runtime state. The durable state remains the queue,
-workorders, reports, and worker registry.
+workorders, result JSON, and worker registry.
 
 After every successful dispatch, the helper also registers the worker's
 `display_name` in Codex local thread metadata (`state_5.sqlite` and
@@ -375,8 +376,8 @@ Thread title: route2048 / worker: client / Tauri generated project files are...
 Codex CLI does not currently expose a direct `--name` option for new interactive
 sessions. The title line gives the model context, while the post-dispatch local
 metadata update gives Codex App the readable title. The same value is stored as
-`display_name` in queue items, workorders, worker registry entries, run reports,
-and Gmail notifications.
+`display_name` in queue items, workorders, worker registry entries, and Gmail
+notifications.
 
 Worker dispatch history stores the prompt digest and redacted command only; the
 full worker instruction lives in the Codex session transcript and the workorder.
@@ -397,7 +398,7 @@ Workers must write exactly one JSON object there. The required fields are:
 - `recommendation`: `fix_with_worker`, `safe_fix_candidate`, `ask_user`, `close_candidate`, `more_investigation`, `approval_required`, or `no_action`
 - `summary`
 - `user_message_ja`: natural Japanese prose for the operator. This is the
-  human-facing explanation used by worker-sync reports and Gmail notifications;
+  human-facing explanation used by Codex App output and Gmail notifications;
   do not force headings, raw status words, workorder ids, or result paths into
   this prose unless they genuinely help the human decision.
 - `changed_files`
@@ -442,7 +443,7 @@ future matching owner-area work. The control plane does not infer approval from
 raw chat; it only trusts the durable result JSON written by the worker.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
-The worker prompt must keep all control-plane state and reports under
+The worker prompt must keep all control-plane state, queue, workorders, result JSON, and registry under
 `codex-automation/apps/route2048`, and must keep product edits inside
 `codex-automation/.worktrees/route2048` and within the workorder owner-area
 boundary. Workers must not edit `apps/route2048` directly unless the workorder

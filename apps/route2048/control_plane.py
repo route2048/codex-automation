@@ -128,6 +128,13 @@ MAX_FINDINGS_PER_FIX_WORKORDER = 3
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
 RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
+RUNTIME_REPORTS_ENABLED = False
+RUNTIME_STATE_REFERENCE = (
+    "codex-automation/apps/route2048/state.json, "
+    "codex-automation/apps/route2048/queue.jsonl, "
+    "codex-automation/apps/route2048/workorders/, "
+    "codex-automation/apps/route2048/workers/registry.json"
+)
 MAX_WORKER_ARCHIVES_PER_RUN = 8
 PROTECTED_THREAD_IDS = {
     "019e49f1-d13d-72e0-93f7-2eda2e345376",
@@ -582,6 +589,20 @@ def workspace_relative(path: Path) -> str:
         return str(path.relative_to(WORKSPACE_ROOT))
     except ValueError:
         return str(path)
+
+
+def runtime_report_reference_path() -> Path:
+    """Return the stable state file used when Markdown runtime reports are retired."""
+
+    return STATE_PATH
+
+
+def runtime_reference_line(report: Path) -> str:
+    """Return the operator-facing reference line for notifications."""
+
+    if not RUNTIME_REPORTS_ENABLED and report == runtime_report_reference_path():
+        return f"State: {RUNTIME_STATE_REFERENCE}"
+    return f"Report: {workspace_relative(report)}"
 
 
 def write_text(path: Path, text: str) -> None:
@@ -1446,6 +1467,8 @@ def apply_worker_lifecycle_cleanup(
 def write_worker_cleanup_report(evaluations: list[dict[str, Any]], applied: list[dict[str, Any]], *, dry_run: bool) -> Path:
     """Write a worker lifecycle cleanup report."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("worker-lifecycle-cleanup.md")
     candidates = [item for item in evaluations if item.get("archive_candidate")]
     lines = [
@@ -1928,7 +1951,7 @@ def auto_commit_message(group: str, report_path_value: str, *, root_label: str) 
             f"chore({scope}): auto-commit route2048 {group} changes",
             f"Goal: Capture safe {group} changes from the {root_label} before autonomous integration.",
             "Tests: Not run by auto-commit lane; downstream worker/release gates verify before deploy.",
-            f"Report: {report_path_value}",
+            f"State: {report_path_value}",
         ]
     )
 
@@ -2532,7 +2555,7 @@ def build_worker_prompt(
             "You are a route2048 automation worker controlled by the automation control plane.",
             "",
             "Boundaries:",
-            "- Keep control-plane state and reports under codex-automation/apps/route2048.",
+            "- Keep control-plane state, queue, workorders, result JSON, and registry under codex-automation/apps/route2048.",
             "- Keep product investigation and edits under codex-automation/.worktrees/route2048.",
             "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge-resolution task.",
             escalation_boundary,
@@ -4192,6 +4215,8 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
 def report_path(slug: str) -> Path:
     """Return a dated control-plane report path."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     normalized_slug = slug.removesuffix(".md")
     return dated_child(REPORTS_ROOT, f"{run_timestamp()}-{normalized_slug}.md")
 
@@ -4199,6 +4224,8 @@ def report_path(slug: str) -> Path:
 def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, notes: list[str]) -> Path:
     """Write a concise control-plane run report."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("control-plane-run.md")
     operator_message = control_plane_operator_message(action, item, dispatch_result)
     lines = [
@@ -4295,6 +4322,8 @@ def action_result_summary(result: dict[str, Any]) -> str:
 def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -> Path:
     """Write one summary report for a multi-action heartbeat run."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("control-plane-multi-action-run.md")
     lines = [
         "# Control Plane Multi-action Run",
@@ -4343,6 +4372,8 @@ def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -
 def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[str, Any]) -> Path:
     """Write a report for auto-commit work."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     root_label = str(status.get("root_label") or "canonical checkout")
     root_path = str(status.get("repo_root") or status.get("canonical_product_root") or status.get("product_root") or "")
     lines = [
@@ -4394,6 +4425,8 @@ def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[st
 def write_product_integration_report(action: str, item: dict[str, Any], result: dict[str, Any]) -> Path:
     """Write a report for automation product worktree integration."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("product-worktree-integration.md")
     lines = [
         "# Product Worktree Integration",
@@ -4753,6 +4786,8 @@ def update_workorder_with_result(workorder_id: str, result: dict[str, Any], resu
 def write_worker_sync_report(synced: list[dict[str, Any]], skipped: list[dict[str, Any]], missing: list[str]) -> Path:
     """Write a report for a worker-sync run."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("worker-sync.md")
     lines = [
         "# Worker Sync",
@@ -5817,12 +5852,12 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
             if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
-            else "詳しい実行内容はレポートに残しています。"
+            else "詳しい状態は Codex App の表示と JSON 状態に残しています。"
         )
         sections = [operator_message]
         if action in {"approval_needed", "no_op"} or multi_action_is_idle_digest(action, item):
             sections.append(control_plane_digest_text())
-        sections.extend([f"Report: {workspace_relative(report)}", followup])
+        sections.extend([runtime_reference_line(report), followup])
         return "\n\n".join(sections)
 
     if action == "canonical_auto_commit" and item:
@@ -5835,7 +5870,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 commit_lines,
                 f"保留された高リスク/要判断の dirty entry: {blocked_count}",
                 "未コミットを直接 deploy せず、次回以降の heartbeat で worktree sync / integration / staging release を進めます。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "product_worktree_auto_commit" and item:
@@ -5848,7 +5883,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 commit_lines,
                 f"保留された高リスク/要判断の dirty entry: {blocked_count}",
                 "次回以降の heartbeat で develop 統合、staging release 候補評価へ進みます。canonical checkout に未コミットが残っていても、統合対象パスと重ならなければ統合できます。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "product_worktree_integrate" and item:
@@ -5863,7 +5898,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                     ]
                 ),
                 "次回以降の heartbeat は staging release 候補を評価します。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "product_worktree_sync" and item:
@@ -5878,7 +5913,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                     ]
                 ),
                 "次回以降の heartbeat は、最新の finding と product source を見て worker/release 判定します。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "product_worktree_sync_blocked" and item:
@@ -5895,7 +5930,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         sections.extend(
             [
                 "未コミット変更または worktree 側の先行 commit を整理すると、次回 heartbeat で同期できます。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
         return "\n\n".join(sections)
@@ -5904,20 +5939,20 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         decision_note = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
             if item.get("queue_status") == "needs_user"
-            else "詳しい検証内容はレポートに残しています。"
+            else "詳しい検証内容は worker result JSON と queue 状態に残しています。"
         )
         if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
             return "\n\n".join(
                 [
                     message,
-                    f"Report: {workspace_relative(report)}",
+                    runtime_reference_line(report),
                     decision_note,
                 ]
             )
         return "\n\n".join(
             [
                 message,
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
                 decision_note,
             ]
         )
@@ -5933,7 +5968,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                     ]
                 ),
                 "この heartbeat は staging deploy lane を有効化すると、自動で release worker に渡します。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "release_blocked" and item:
@@ -5944,7 +5979,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 "route2048 自動化は staging deploy 候補を検出しましたが、release gate で停止しました。",
                 blocker_lines,
                 "staging の先行 commit、release target checkout、または deployctl gate を整理してください。未コミットだけなら isolated release からは除外されます。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if action == "approval_needed":
@@ -5953,14 +5988,14 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 f"route2048 自動化には、判断待ち finding が {approval_needed_count()} 件あります。",
                 "判断待ちの finding は個別に保留し、他に安全な worker result 回収や low/medium finding があれば継続します。",
                 "Gmail返信での承認は処理されません。判断や承認は Codex App の control-plane スレッドで行ってください。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
     if not item or not dispatch_result:
         return "\n\n".join(
             [
                 "route2048 自動化は今回、自動で進められる対象を見つけませんでした。",
-                f"Report: {workspace_relative(report)}",
+                runtime_reference_line(report),
             ]
         )
 
@@ -5986,7 +6021,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                     f"session: {dispatch_result.get('session_id')}",
                 ]
             ),
-            f"Report: {workspace_relative(report)}",
+            runtime_reference_line(report),
             "このメールへの返信は処理されません。判断や承認は Codex App の該当スレッドで行ってください。",
         ]
     )
@@ -7343,15 +7378,16 @@ def retention_candidates() -> list[dict[str, Any]]:
     """Return non-destructive archive candidates for generated runtime artifacts."""
 
     candidates: list[dict[str, Any]] = []
-    for path in sorted(REPORTS_ROOT.rglob("*.md")):
-        candidate = retention_candidate(
-            path,
-            kind="report",
-            keep_days=RETENTION_REPORT_KEEP_DAYS,
-            reason="old control-plane report; keep recent reports in place and archive historical noise",
-        )
-        if candidate:
-            candidates.append(candidate)
+    if RUNTIME_REPORTS_ENABLED:
+        for path in sorted(REPORTS_ROOT.rglob("*.md")):
+            candidate = retention_candidate(
+                path,
+                kind="report",
+                keep_days=RETENTION_REPORT_KEEP_DAYS,
+                reason="old control-plane report; keep recent reports in place and archive historical noise",
+            )
+            if candidate:
+                candidates.append(candidate)
     for path in sorted(WORKER_RUNS_ROOT.glob("*")):
         candidate = retention_candidate(
             path,
@@ -7367,6 +7403,8 @@ def retention_candidates() -> list[dict[str, Any]]:
 def write_retention_report(candidates: list[dict[str, Any]], archived: list[dict[str, Any]], *, applied: bool) -> Path:
     """Write a report for runtime retention inspection or archive application."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path("runtime-retention.md")
     lines = [
         "# Runtime Retention",

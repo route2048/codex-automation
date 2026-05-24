@@ -27,6 +27,12 @@ STATE_PATH = CONTROL_ROOT / "state.json"
 REPORTS_ROOT = CONTROL_ROOT / "reports"
 PROPOSALS_OPEN_ROOT = CONTROL_ROOT / "proposals" / "open"
 NOTIFICATION_STATE_PATH = CONTROL_ROOT / "notification_state.json"
+RUNTIME_REPORTS_ENABLED = False
+SELF_REVIEW_STATE_REFERENCE = (
+    "codex-automation/apps/automation-self-review/state.json, "
+    "codex-automation/apps/automation-self-review/proposals/open/, "
+    "codex-automation/apps/automation-self-review/notification_state.json"
+)
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 AUTOMATIONS_ROOT = CODEX_HOME / "automations"
 OPSCTL_PATH = ROUTE_PRODUCT_ROOT / "deploy" / "ops" / "tools" / "opsctl.py"
@@ -58,6 +64,22 @@ def workspace_relative(path: Path) -> str:
         return str(path.relative_to(WORKSPACE_ROOT))
     except ValueError:
         return str(path)
+
+
+def runtime_report_reference_path() -> Path:
+    """Return the stable state file used when self-review Markdown reports are retired."""
+
+    return STATE_PATH
+
+
+def runtime_reference_line(report: Path | None) -> str:
+    """Return the operator-facing reference line."""
+
+    if report and not RUNTIME_REPORTS_ENABLED and report == runtime_report_reference_path():
+        return f"状態: {SELF_REVIEW_STATE_REFERENCE}"
+    if report:
+        return f"レポート: {workspace_relative(report)}"
+    return f"状態: {SELF_REVIEW_STATE_REFERENCE}"
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -337,7 +359,7 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 "decision-backlog",
                 "route2048 キューに判断待ち項目が複数あります",
                 "route2048 control-plane queue に `needs_user` 項目が複数あります。これは runtime 障害ではありませんが、有用な自動化の進捗が埋もれやすくなります。",
-                "各項目の内容と推奨判断をまとめた一括確認レポートの作成を承認してください。",
+                "各項目の内容と推奨判断を Codex App スレッドにまとめて表示する改善を承認してください。",
                 [f"needs_user: `{needs_user}`", f"queue_count: `{queue.get('count', 0)}`"],
                 risk="low",
                 id_title="route2048 queue has multiple user-decision items",
@@ -419,6 +441,8 @@ def write_proposals(proposals: list[dict[str, Any]], *, dry_run: bool) -> list[d
 def report_path() -> Path:
     """Return this run's report path."""
 
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     return dated_child(REPORTS_ROOT, f"{run_timestamp()}-self-review.md")
 
 
@@ -427,6 +451,8 @@ def write_report(snapshot: dict[str, Any], proposals: list[dict[str, Any]], *, d
 
     if dry_run:
         return None
+    if not RUNTIME_REPORTS_ENABLED:
+        return runtime_report_reference_path()
     path = report_path()
     route_action = (snapshot.get("route_control_dry_run") or {}).get("action", "")
     auto_status = next((item for item in snapshot.get("automations", []) if item.get("id") == "route2048-automation-control-plane-heartbeat"), {})
@@ -524,14 +550,14 @@ def notification_body(proposals: list[dict[str, Any]], report: Path | None) -> s
                 f"codex-automation のセルフレビューが改善提案を {len(proposals)} 件検出しました。",
                 proposal_lines,
                 "自動修正はしていません。判断や承認は Codex/ChatGPT のセルフレビュースレッドで行ってください。",
-                f"レポート: {workspace_relative(report) if report else '-'}",
+                runtime_reference_line(report),
             ]
         )
     return "\n\n".join(
         [
             "codex-automation のセルフレビューは異常なしです。",
             "自動修正はしていません。",
-            f"レポート: {workspace_relative(report) if report else '-'}",
+            runtime_reference_line(report),
         ]
     )
 
