@@ -179,11 +179,36 @@
             "state_db_updated": true
           },
           "workorder_id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift"
+        },
+        {
+          "allow_product_commit": false,
+          "allow_staging_release": false,
+          "codex_cd": "codex-automation",
+          "command": "codex -C codex-automation -s workspace-write -a never --no-alt-screen resume 019e5454-4851-7021-9371-77521c99ec74 <tui-paste sha256_16=83875a6799bcc4ed>",
+          "cwd": ".",
+          "dispatched_at": "2026-05-24T15:52:59+09:00",
+          "display_name": "route2048 / worker: client / chat presets API is unwired and untested",
+          "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260521-chat-presets-api-unwired-and-untested",
+          "dry_run": false,
+          "duration_seconds": 331.372,
+          "mode": "resume",
+          "output_bytes": 1319033,
+          "owner_area": "client",
+          "prompt_sha256_16": "83875a6799bcc4ed",
+          "session_id": "019e5454-4851-7021-9371-77521c99ec74",
+          "thread_registration": {
+            "display_name": "route2048 / worker: client / chat presets API is unwired and untested",
+            "ok": true,
+            "session_id": "019e5454-4851-7021-9371-77521c99ec74",
+            "session_index_appended": true,
+            "state_db_updated": true
+          },
+          "workorder_id": "legacy-import-worker_revalidate_medium-20260521-chat-presets-api-unwired-and-untested"
         }
       ],
-      "display_name": "route2048 / worker: client / generated native app icons drift from the sou...",
-      "last_dispatch_at": "2026-05-23T19:19:09+09:00",
-      "last_workorder_id": "legacy-import-worker_revalidate_medium-20260520-tauri-native-generated-icons-drift",
+      "display_name": "route2048 / worker: client / chat presets API is unwired and untested",
+      "last_dispatch_at": "2026-05-24T15:52:59+09:00",
+      "last_workorder_id": "legacy-import-worker_revalidate_medium-20260521-chat-presets-api-unwired-and-untested",
       "owner_area": "client",
       "session_id": "019e5454-4851-7021-9371-77521c99ec74",
       "source": "cli",

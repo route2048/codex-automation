@@ -14,6 +14,13 @@
       "subject": "[route2048自動化] worker起動: route2048 / worker: client / generated native app icons drift from the sou...",
       "thread_id": "19e54588c6f18cf4"
     },
+    "16b7a130ed260096edc2b0bb339eb52d2dfd7e3d465168970709e3b6596493f5": {
+      "message_id": "19e58c2289b0a15c",
+      "report": "codex-automation/apps/route2048/reports/2026/05/24/155259-control-plane-run.md",
+      "sent_at": "2026-05-24T15:53:00+09:00",
+      "subject": "[route2048自動化] worker継続: route2048 / worker: client / chat presets API is unwired and untested",
+      "thread_id": "19e58c2289b0a15c"
+    },
     "1f808690f5d06a1b2bc111e1cefaa87d51b2f18b84c99068277d7c56464084e2": {
       "message_id": "19e54542e015e9cd",
       "report": "codex-automation/apps/route2048/reports/2026/05/23/191423-worker-sync.md",
@@ -41,6 +48,13 @@
       "sent_at": "2026-05-23T17:04:49+09:00",
       "subject": "[route2048自動化] worker結果: route2048 / worker: docs / historical report files are untracked",
       "thread_id": "19e53dd8e81529bb"
+    },
+    "8c715ee5355935ad00fea7e93bdb332888c87faa8ded3ffd6890f2c564e6e124": {
+      "message_id": "19e58c245c54e610",
+      "report": "codex-automation/apps/route2048/reports/2026/05/24/155306-worker-sync.md",
+      "sent_at": "2026-05-24T15:53:07+09:00",
+      "subject": "[route2048自動化] 判断待ち: route2048 / worker: client / chat presets API is unwired and untested",
+      "thread_id": "19e58c245c54e610"
     },
     "aa41ab83dc98f12487d766c908b5d03099130eb12fa68d5a96f43497ed21df6f": {
       "message_id": "19e53f0f711cee96",
