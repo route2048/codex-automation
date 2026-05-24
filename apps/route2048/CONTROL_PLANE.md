@@ -48,17 +48,21 @@ to Codex App for decisions.
 
 1. Read this file, `state.json`, `queue.jsonl`, and `workers/registry.json`.
 2. Inspect legacy findings and reports only as input data.
-3. Sync at most one unsynced worker result.
-4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
+3. Refresh detached worker runner state from `workers/runs/`, then sync at most
+   one unsynced worker result.
+4. If a dispatched worker has not written its result JSON and its detached
+   runner is no longer running, resume that worker and request the missing
+   result.
 5. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
 6. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
 7. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
 8. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
 9. If no product sync or integration action is pending, evaluate the staging release lane.
 10. If a committed `develop` change is ready, dispatch at most one staging release worker.
-11. If a reviewed finding is safe to fix, dispatch one fix worker; otherwise choose at most one investigation or maintenance action.
-12. Reuse an existing worker session when the owner area matches.
-13. Create a new worker session only when there is no matching active worker.
+11. If no higher-priority lane is pending, dispatch a small batch of independent
+   workers and then stop; the control plane does not wait for worker completion.
+12. Reuse an existing idle worker session when the owner area matches.
+13. Create a new worker session only when there is no matching idle worker.
 14. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
 15. Send Gmail only as a concise status notification when there is something useful for the user.
 
@@ -67,6 +71,12 @@ Manual heartbeat-equivalent run:
 ```bash
 python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --json
 ```
+
+By default, worker dispatch is asynchronous and a run may start up to three
+independent workers. Use `--max-worker-dispatches <n>` to tune the batch size,
+`--max-fix-dispatches <n>` to limit product-editing fix workers, and
+`--wait-workers` only for manual debugging where blocking until the sentinel is
+desired.
 
 Manual canonical auto-commit status/run:
 
@@ -181,12 +191,18 @@ python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --pr
 python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --prompt <prompt>
 ```
 
-The second dispatch reuses an active worker when the owner area matches. The
+The second dispatch reuses an idle worker when the owner area matches. The
 control-plane helper wraps the worker prompt with safety boundaries and a
-completion sentinel, starts `codex -C codex-automation ...` in a PTY with no
-prompt argument, pastes the wrapped prompt into the TUI input like a manual
-operator, waits for the sentinel, exits the TUI cleanly, and records the
-resulting `codex resume <session_id>` in `workers/registry.json`.
+completion sentinel, starts a detached runner under `workers/runs/`, and then
+stops without waiting for worker completion. The runner starts
+`codex -C codex-automation ...` in a PTY with no prompt argument, pastes the
+wrapped prompt into the TUI input like a manual operator, waits for the sentinel
+inside the detached process, exits the TUI cleanly, and writes runner metadata
+back under `workers/runs/`. The next heartbeat refreshes
+`workers/registry.json`, syncs worker result JSON, and schedules follow-up work.
+
+`workers/runs/` is ignored runtime state. The durable state remains the queue,
+workorders, reports, and worker registry.
 
 After every successful dispatch, the helper also registers the worker's
 `display_name` in Codex local thread metadata (`state_5.sqlite` and

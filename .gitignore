@@ -1,4 +1,5 @@
 .archive/
 .worktrees/
+apps/route2048/workers/runs/
 **/__pycache__/
 *.pyc

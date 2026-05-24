@@ -31,6 +31,7 @@ PRODUCT_WORKTREE_BRANCH = "codex/automation-route2048"
 STATE_PATH = CONTROL_ROOT / "state.json"
 QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
+WORKER_RUNS_ROOT = CONTROL_ROOT / "workers" / "runs"
 WORKORDERS_ROOT = CONTROL_ROOT / "workorders"
 REPORTS_ROOT = CONTROL_ROOT / "reports"
 NOTIFICATION_STATE_PATH = CONTROL_ROOT / "notification_state.json"
@@ -361,6 +362,139 @@ def find_worker_by_session(workers: dict[str, Any], session_id: str) -> dict[str
         if worker.get("session_id") == session_id:
             return worker
     return None
+
+
+def find_worker_dispatch_by_workorder(workers: dict[str, Any], workorder_id: str) -> tuple[dict[str, Any], dict[str, Any]] | tuple[None, None]:
+    """Find the worker and dispatch record for a workorder id."""
+
+    for worker in workers.get("workers", []):
+        for dispatch in worker.get("dispatches", []):
+            if dispatch.get("workorder_id") == workorder_id:
+                return worker, dispatch
+    return None, None
+
+
+def pid_is_running(pid: Any) -> bool:
+    """Return whether a local process id is still alive."""
+
+    try:
+        process_id = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if process_id <= 0:
+        return False
+    try:
+        os.kill(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def refresh_worker_runs() -> dict[str, Any]:
+    """Refresh worker registry status from detached runner result files."""
+
+    workers = load_workers()
+    refreshed: list[dict[str, Any]] = []
+    changed = False
+    for worker in workers.get("workers", []):
+        worker_has_running_dispatch = False
+        for dispatch in worker.get("dispatches", []):
+            if dispatch.get("runner_status") != "running":
+                continue
+            worker_has_running_dispatch = True
+            result_path_value = dispatch.get("runner_result_path")
+            result_path = resolve_control_path(str(result_path_value)) if result_path_value else None
+            if result_path and result_path.exists():
+                result = read_json(result_path)
+                if not isinstance(result, dict):
+                    raise SystemExit(f"worker runner result must be a JSON object: {workspace_relative(result_path)}")
+                status = "completed" if result.get("ok") else "failed"
+                dispatch["runner_status"] = status
+                dispatch["runner_finished_at"] = result.get("finished_at", now_iso())
+                dispatch["runner_exit_code"] = result.get("exit_code")
+                dispatch["duration_seconds"] = result.get("duration_seconds")
+                dispatch["output_bytes"] = result.get("output_bytes")
+                if result.get("session_id"):
+                    dispatch["session_id"] = result["session_id"]
+                    worker["session_id"] = result["session_id"]
+                if result.get("thread_registration"):
+                    dispatch["thread_registration"] = result["thread_registration"]
+                if result.get("error"):
+                    dispatch["runner_error"] = result["error"]
+                if worker.get("current_run_id") == dispatch.get("runner_run_id"):
+                    worker.pop("current_run_id", None)
+                    worker.pop("current_workorder_id", None)
+                    worker.pop("runner_pid", None)
+                worker["status"] = "active" if result.get("ok") else "needs_attention"
+                refreshed.append(
+                    {
+                        "ok": bool(result.get("ok")),
+                        "owner_area": worker.get("owner_area", ""),
+                        "session_id": worker.get("session_id", ""),
+                        "status": status,
+                        "workorder_id": dispatch.get("workorder_id", ""),
+                    }
+                )
+                changed = True
+                continue
+            if not pid_is_running(dispatch.get("runner_pid")):
+                dispatch["runner_status"] = "lost"
+                dispatch["runner_finished_at"] = now_iso()
+                dispatch["runner_error"] = "runner process is not alive and no result file was written"
+                worker["status"] = "needs_attention"
+                refreshed.append(
+                    {
+                        "ok": False,
+                        "owner_area": worker.get("owner_area", ""),
+                        "session_id": worker.get("session_id", ""),
+                        "status": "lost",
+                        "workorder_id": dispatch.get("workorder_id", ""),
+                    }
+                )
+                changed = True
+        if worker.get("status") == "running" and not worker_has_running_dispatch:
+            worker["status"] = "active"
+            changed = True
+    if changed:
+        write_json(WORKERS_PATH, workers)
+    return {"mutated": changed, "refreshed": refreshed, "workers": workers}
+
+
+def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, Any]) -> bool:
+    """Copy detached worker run status and session ids into queue items."""
+
+    changed = False
+    for item in queue:
+        workorder_id = str(item.get("id") or "")
+        if not workorder_id:
+            continue
+        worker, dispatch = find_worker_dispatch_by_workorder(workers, workorder_id)
+        if not worker or not dispatch:
+            continue
+        if dispatch.get("session_id") and item.get("session_id") != dispatch["session_id"]:
+            item["session_id"] = dispatch["session_id"]
+            changed = True
+        runner_status = dispatch.get("runner_status")
+        if runner_status and item.get("worker_run_status") != runner_status:
+            item["worker_run_status"] = runner_status
+            item["updated_at"] = now_iso()
+            changed = True
+        if dispatch.get("runner_run_id") and item.get("worker_run_id") != dispatch["runner_run_id"]:
+            item["worker_run_id"] = dispatch["runner_run_id"]
+            changed = True
+    return changed
+
+
+def unavailable_worker_owner_areas(workers: dict[str, Any]) -> set[str]:
+    """Return owner areas that already have an in-flight or attention-needed worker."""
+
+    return {
+        str(worker.get("owner_area"))
+        for worker in workers.get("workers", [])
+        if worker.get("status") in {"running", "needs_attention"} and worker.get("owner_area")
+    }
 
 
 def command_display(argv: list[str]) -> str:
@@ -1317,6 +1451,110 @@ expect {
     }
 
 
+def worker_run_path(run_id: str) -> Path:
+    """Return the detached worker runner input file path."""
+
+    return WORKER_RUNS_ROOT / f"{run_id}.json"
+
+
+def worker_run_result_path(run_id: str) -> Path:
+    """Return the detached worker runner result file path."""
+
+    return WORKER_RUNS_ROOT / f"{run_id}.result.json"
+
+
+def worker_run_log_path(run_id: str) -> Path:
+    """Return the detached worker runner log path."""
+
+    return WORKER_RUNS_ROOT / f"{run_id}.log"
+
+
+def start_detached_worker_runner(run_payload: dict[str, Any]) -> dict[str, Any]:
+    """Start a detached worker runner process and return process metadata."""
+
+    run_id = str(run_payload["run_id"])
+    run_path = worker_run_path(run_id)
+    result_path = worker_run_result_path(run_id)
+    log_path = worker_run_log_path(run_id)
+    run_payload = dict(run_payload)
+    run_payload["run_path"] = workspace_relative(run_path)
+    run_payload["runner_result_path"] = workspace_relative(result_path)
+    run_payload["runner_log_path"] = workspace_relative(log_path)
+    write_json(run_path, run_payload)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("ab") as log_file:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "worker-runner",
+                "--run-file",
+                str(run_path),
+            ],
+            cwd=WORKSPACE_ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return {
+        "runner_pid": process.pid,
+        "runner_run_id": run_id,
+        "runner_run_path": workspace_relative(run_path),
+        "runner_result_path": workspace_relative(result_path),
+        "runner_log_path": workspace_relative(log_path),
+        "runner_status": "running",
+    }
+
+
+def worker_runner(args: argparse.Namespace) -> dict[str, Any]:
+    """Run a detached interactive Codex worker from a run payload file."""
+
+    run_path = resolve_control_path(args.run_file)
+    payload = read_json(run_path)
+    if not isinstance(payload, dict):
+        raise SystemExit(f"worker run payload must be a JSON object: {workspace_relative(run_path)}")
+    result_path = resolve_control_path(str(payload["runner_result_path"]))
+    started_at = now_iso()
+    try:
+        result = run_interactive_codex(
+            payload["argv"],
+            prompt=payload["prompt"],
+            done_token=payload["done_token"],
+            resume_session_id=payload.get("resume_session_id") or None,
+            timeout_seconds=int(payload["timeout_seconds"]),
+        )
+        thread_registration = register_codex_thread_title(result["session_id"], str(payload["display_name"]))
+        output = {
+            "ok": True,
+            "done_token": payload["done_token"],
+            "duration_seconds": result["duration_seconds"],
+            "exit_code": result["exit_code"],
+            "finished_at": now_iso(),
+            "output_bytes": result["output_bytes"],
+            "run_id": payload["run_id"],
+            "session_id": result["session_id"],
+            "started_at": started_at,
+            "thread_registration": thread_registration,
+            "workorder_id": payload["workorder_id"],
+        }
+        write_json(result_path, output)
+        return output
+    except BaseException as exc:
+        output = {
+            "ok": False,
+            "error": str(exc),
+            "finished_at": now_iso(),
+            "run_id": payload.get("run_id", ""),
+            "session_id": payload.get("resume_session_id", ""),
+            "started_at": started_at,
+            "workorder_id": payload.get("workorder_id", ""),
+        }
+        write_json(result_path, output)
+        return output
+
+
 def clean_metadata_value(value: str) -> str:
     """Normalize a Markdown metadata value."""
 
@@ -1533,15 +1771,19 @@ def legacy_import_dry_run(compact: bool = False) -> dict[str, Any]:
     return payload
 
 
-def next_dispatchable_proposal(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+def next_dispatchable_proposal(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
     """Select the next safe legacy finding proposal that is not already queued."""
 
+    excluded_owner_areas = excluded_owner_areas or set()
     queued_ids = {str(item.get("id")) for item in queue}
     proposals = build_legacy_import_proposals(read_legacy_findings())
     dispatchable = [
         proposal
         for proposal in proposals
-        if proposal["bucket"] in DISPATCHABLE_BUCKETS and proposal["status"] == "pending" and proposal["id"] not in queued_ids
+        if proposal["bucket"] in DISPATCHABLE_BUCKETS
+        and proposal["status"] == "pending"
+        and proposal["id"] not in queued_ids
+        and normalized_owner_area(proposal["owner_area"]) not in excluded_owner_areas
     ]
     dispatchable.sort(key=lambda proposal: (DISPATCHABLE_BUCKETS.index(proposal["bucket"]), proposal["id"]))
     return dispatchable[0] if dispatchable else None
@@ -1565,9 +1807,10 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def next_fix_candidate(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+def next_fix_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
     """Return the oldest reviewed finding that is ready for a fix worker."""
 
+    excluded_owner_areas = excluded_owner_areas or set()
     existing_fix_sources = {str(item.get("source_queue_id")) for item in queue if item.get("kind") == "legacy_finding_fix"}
     candidates = [
         item
@@ -1577,6 +1820,7 @@ def next_fix_candidate(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
         and item.get("next_action") == "fix_with_worker"
         and str(item.get("id")) not in existing_fix_sources
         and not item.get("needs_user")
+        and item.get("dispatch_owner_area") not in excluded_owner_areas
     ]
     candidates.sort(key=lambda item: (str(item.get("risk") or "unknown"), str(item.get("id") or "")))
     return candidates[0] if candidates else None
@@ -1612,11 +1856,14 @@ def queue_item_from_fix_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def pending_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+def pending_queue_item(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
     """Return the oldest pending legacy finding queue item."""
 
+    excluded_owner_areas = excluded_owner_areas or set()
     for item in queue:
         if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix"} and item.get("status") == "pending":
+            if item.get("dispatch_owner_area") in excluded_owner_areas:
+                continue
             return item
     return None
 
@@ -1654,6 +1901,8 @@ def dispatched_without_result_item(queue: list[dict[str, Any]]) -> dict[str, Any
         if item.get("result_digest") or item.get("result_status"):
             continue
         if queue_item_has_result_file(item):
+            continue
+        if item.get("worker_run_status") == "running":
             continue
         return item
     return None
@@ -2318,6 +2567,7 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
         prompt=prompt,
         sandbox=args.sandbox,
         timeout_seconds=timeout_seconds,
+        wait_workers=args.wait_workers,
         workorder_id=item["id"],
     )
     try:
@@ -2338,6 +2588,8 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     updated_item["session_id"] = dispatch_result["session_id"]
     updated_item["status"] = "dispatched"
     updated_item["updated_at"] = now_iso()
+    updated_item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+    updated_item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
     updated_item["workorder_path"] = workspace_relative(workorder_path)
     write_queue(queue)
     report = write_run_report(action, updated_item, dispatch_result, notes)
@@ -3084,7 +3336,10 @@ def notify_gmail(
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one manual heartbeat-equivalent control-plane step."""
 
+    refresh_payload = {"mutated": False, "refreshed": [], "workers": load_workers()} if args.dry_run else refresh_worker_runs()
     queue = read_queue()
+    if sync_queue_worker_run_state(queue, refresh_payload["workers"]) and not args.dry_run:
+        write_queue(queue)
     unsynced_result_path = next_unsynced_result_path(queue)
     if unsynced_result_path:
         sync_args = argparse.Namespace(
@@ -3152,6 +3407,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             prompt=prompt,
             sandbox=args.sandbox,
             timeout_seconds=args.timeout_seconds,
+            wait_workers=args.wait_workers,
             workorder_id=item["id"],
         )
         dispatch_result = worker_dispatch(dispatch_args)
@@ -3163,6 +3419,8 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         item["session_id"] = dispatch_result["session_id"]
         item["status"] = "result_requested"
         item["updated_at"] = now_iso()
+        item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+        item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
         item["workorder_path"] = workspace_relative(workorder_path)
         write_queue(queue)
         report = write_run_report("request_worker_result", item, dispatch_result, ["Requested a missing worker result without touching approval-gated findings."])
@@ -3479,123 +3737,100 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             notes=["Queued and dispatched a staging release candidate."],
         )
 
-    item = pending_queue_item(queue)
-    notes: list[str] = []
-    action = "dispatch_pending"
-    if not item:
-        fix_candidate = next_fix_candidate(queue)
+    return dispatch_worker_batch(args)
+
+
+def next_worker_batch_item(
+    queue: list[dict[str, Any]],
+    *,
+    excluded_owner_areas: set[str],
+    fix_dispatches: int,
+    max_fix_dispatches: int,
+) -> tuple[dict[str, Any] | None, str, list[str], bool]:
+    """Select the next worker item for an asynchronous dispatch batch."""
+
+    item = pending_queue_item(queue, excluded_owner_areas)
+    if item:
+        return item, "dispatch_pending", ["Dispatched one pending queue item."], False
+
+    if fix_dispatches < max_fix_dispatches:
+        fix_candidate = next_fix_candidate(queue, excluded_owner_areas)
         if fix_candidate:
             item = queue_item_from_fix_candidate(fix_candidate)
-            action = "queue_and_dispatch_fix"
-            notes.append(f"Queued autonomous fix workorder from reviewed finding {fix_candidate['id']}.")
-            if not args.dry_run:
-                queue.append(item)
-                write_queue(queue)
-        else:
-            item = None
-    if not item:
-        proposal = next_dispatchable_proposal(queue)
-        if not proposal:
-            action = "approval_needed" if approval_needed_count() else "no_op"
-            report = None
-            notification = None
-            if not args.dry_run:
-                note = (
-                    f"No dispatchable legacy finding proposals remain; {approval_needed_count()} approval-needed findings remain."
-                    if action == "approval_needed"
-                    else "No dispatchable legacy finding proposals remain."
-                )
-                report = write_run_report(action, None, None, [note])
-                notification = notify_gmail(
-                    action=action,
-                    item=None,
-                    dispatch_result=None,
-                    report=report,
-                    send=args.send_gmail,
-                    force=args.force_notify,
-                    to_address=args.to,
-                )
-            return {
-                "ok": True,
-                "mutated": not args.dry_run,
-                "action": action,
-                "notification": notification,
-                "report_path": workspace_relative(report) if report else None,
-            }
-        item = queue_item_from_proposal(proposal)
-        action = "queue_and_dispatch"
-        notes.append("Queued one dispatchable legacy finding proposal.")
-        if not args.dry_run:
-            queue.append(item)
-            write_queue(queue)
+            return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding {fix_candidate['id']}."], True
 
-    workorder_path = workorder_path_for(item)
-    workorder = build_workorder(item)
-    prompt = worker_prompt_for_workorder(item, workorder_path)
-    dispatch_result = None
-    if args.dry_run:
+    proposal = next_dispatchable_proposal(queue, excluded_owner_areas)
+    if proposal:
+        item = queue_item_from_proposal(proposal)
+        return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
+
+    return None, "approval_needed" if approval_needed_count() else "no_op", [], False
+
+
+def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
+    """Dispatch multiple independent worker items without waiting for completion."""
+
+    queue = read_queue()
+    workers = load_workers()
+    excluded_owner_areas = unavailable_worker_owner_areas(workers)
+    dispatched: list[dict[str, Any]] = []
+    fix_dispatches = 0
+    local_queue = [dict(item) for item in queue]
+    for _ in range(args.max_worker_dispatches):
+        item, action, notes, should_append = next_worker_batch_item(
+            local_queue if args.dry_run else read_queue(),
+            excluded_owner_areas=excluded_owner_areas,
+            fix_dispatches=fix_dispatches,
+            max_fix_dispatches=args.max_fix_dispatches,
+        )
+        if not item:
+            break
+        owner_area = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+        if should_append:
+            local_queue.append(item)
+            if not args.dry_run:
+                current_queue = read_queue()
+                current_queue.append(item)
+                write_queue(current_queue)
+        result = dispatch_queue_item(item, args, action=action, notes=notes)
+        dispatched.append(result)
+        excluded_owner_areas.add(owner_area)
+        if item.get("kind") == "legacy_finding_fix":
+            fix_dispatches += 1
+    if dispatched:
         return {
             "ok": True,
-            "mutated": False,
-            "action": action,
-            "selected_item": item,
-            "workorder_path": workspace_relative(workorder_path),
-            "worker_prompt_sha256_16": compact_digest(prompt),
+            "mutated": not args.dry_run,
+            "action": "dispatch_batch",
+            "dispatch_count": len(dispatched),
+            "dispatches": dispatched,
         }
 
-    write_json(workorder_path, workorder)
-    dispatch_args = argparse.Namespace(
-        allow_product_commit=item.get("kind") == "legacy_finding_fix",
-        allow_staging_release=item.get("kind") == "staging_release",
-        approval_policy=args.approval_policy,
-        display_name=item.get("display_name") or display_name_for_item(item),
-        dry_run=False,
-        no_reuse=False,
-        owner_area=item["dispatch_owner_area"],
-        prompt=prompt,
-        sandbox=args.sandbox,
-        timeout_seconds=args.timeout_seconds,
-        workorder_id=item["id"],
-    )
-    try:
-        dispatch_result = worker_dispatch(dispatch_args)
-    except BaseException:
-        item["attempts"] = int(item.get("attempts", 0)) + 1
-        item["status"] = "failed"
-        item["updated_at"] = now_iso()
-        item["workorder_path"] = workspace_relative(workorder_path)
-        write_queue(queue)
-        raise
-
-    item["attempts"] = int(item.get("attempts", 0)) + 1
-    item["dispatched_at"] = now_iso()
-    item["display_name"] = dispatch_result["display_name"]
-    item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
-    item["session_id"] = dispatch_result["session_id"]
-    item["status"] = "dispatched"
-    item["updated_at"] = now_iso()
-    item["workorder_path"] = workspace_relative(workorder_path)
-    write_queue(queue)
-    report = write_run_report(action, item, dispatch_result, notes or ["Dispatched one pending queue item."])
-    notification = notify_gmail(
-        action=action,
-        item=item,
-        dispatch_result=dispatch_result,
-        report=report,
-        send=args.send_gmail,
-        force=args.force_notify,
-        to_address=args.to,
-    )
+    action = "approval_needed" if approval_needed_count() else "no_op"
+    report = None
+    notification = None
+    if not args.dry_run:
+        note = (
+            f"No dispatchable legacy finding proposals remain; {approval_needed_count()} approval-needed findings remain."
+            if action == "approval_needed"
+            else "No dispatchable legacy finding proposals remain."
+        )
+        report = write_run_report(action, None, None, [note])
+        notification = notify_gmail(
+            action=action,
+            item=None,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
     return {
         "ok": True,
-        "mutated": True,
+        "mutated": not args.dry_run,
         "action": action,
         "notification": notification,
-        "report_path": workspace_relative(report),
-        "selected_item": item,
-        "session_id": dispatch_result["session_id"],
-        "reused_existing_worker": dispatch_result["reused_existing_worker"],
-        "workorder_path": workspace_relative(workorder_path),
+        "report_path": workspace_relative(report) if report else None,
     }
 
 
@@ -3862,28 +4097,38 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
             raise SystemExit("worker-dispatch requires --prompt")
         if args.timeout_seconds < 30:
             raise SystemExit("--timeout-seconds must be at least 30")
+    if args.command == "worker-runner" and not args.run_file:
+        raise SystemExit("worker-runner requires --run-file")
     if args.command == "worker-retire" and not args.session_id:
         raise SystemExit("worker-retire requires --session-id")
     if args.allow_staging_deploy and args.deploy_env != "staging":
         raise SystemExit("--allow-staging-deploy is only valid with --deploy-env staging")
+    if args.max_worker_dispatches < 1:
+        raise SystemExit("--max-worker-dispatches must be at least 1")
+    if args.max_fix_dispatches < 0:
+        raise SystemExit("--max-fix-dispatches must be at least 0")
 
 
 def worker_list() -> dict[str, Any]:
     """Return worker registry contents."""
 
-    workers = load_workers()
+    refresh_payload = refresh_worker_runs()
+    workers = refresh_payload["workers"]
     return {
         "ok": True,
+        "refresh": {"mutated": refresh_payload["mutated"], "refreshed": refresh_payload["refreshed"]},
         "workers": workers["workers"],
         "worker_count": len(workers["workers"]),
         "active_workers": len([worker for worker in workers["workers"] if worker.get("status") == "active"]),
+        "running_workers": len([worker for worker in workers["workers"] if worker.get("status") == "running"]),
     }
 
 
 def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch a worker turn through the interactive Codex CLI."""
 
-    workers = load_workers()
+    refresh_payload = {"workers": load_workers()} if args.dry_run else refresh_worker_runs()
+    workers = refresh_payload["workers"]
     owner_area = args.owner_area.strip()
     existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area)
     workorder_id = args.workorder_id or f"manual-{owner_area}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
@@ -3906,6 +4151,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     )
     mode = "resume" if existing_worker else "new"
     prompt_digest = compact_digest(prompt)
+    run_id = f"{dt.datetime.now().strftime('%Y%m%d%H%M%S')}-{compact_digest(workorder_id + prompt_digest)}"
+    resume_session_id = existing_worker.get("session_id") if existing_worker else None
     dispatch = {
         "mode": mode,
         "owner_area": owner_area,
@@ -3919,33 +4166,73 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "dry_run": args.dry_run,
         "allow_staging_release": allow_staging_release,
         "allow_product_commit": allow_product_commit,
+        "runner_run_id": run_id,
     }
     if args.dry_run:
         return {"ok": True, "mutated": False, "dispatch": dispatch}
 
-    result = run_interactive_codex(
-        argv,
-        prompt=prompt,
-        done_token=done_token,
-        resume_session_id=existing_worker.get("session_id") if existing_worker else None,
-        timeout_seconds=args.timeout_seconds,
-    )
     timestamp = now_iso()
-    thread_registration = register_codex_thread_title(result["session_id"], display_name)
-    dispatch.update(
-        {
-            "dry_run": False,
-            "session_id": result["session_id"],
-            "duration_seconds": result["duration_seconds"],
-            "output_bytes": result["output_bytes"],
-            "dispatched_at": timestamp,
-            "thread_registration": thread_registration,
-        }
-    )
+    wait_for_worker = bool(getattr(args, "wait_workers", False))
+    if wait_for_worker:
+        result = run_interactive_codex(
+            argv,
+            prompt=prompt,
+            done_token=done_token,
+            resume_session_id=resume_session_id,
+            timeout_seconds=args.timeout_seconds,
+        )
+        thread_registration = register_codex_thread_title(result["session_id"], display_name)
+        dispatch.update(
+            {
+                "dry_run": False,
+                "session_id": result["session_id"],
+                "duration_seconds": result["duration_seconds"],
+                "output_bytes": result["output_bytes"],
+                "dispatched_at": timestamp,
+                "runner_status": "completed",
+                "thread_registration": thread_registration,
+            }
+        )
+        session_id = result["session_id"]
+    else:
+        runner = start_detached_worker_runner(
+            {
+                "allow_product_commit": allow_product_commit,
+                "allow_staging_release": allow_staging_release,
+                "argv": argv,
+                "display_name": display_name,
+                "done_token": done_token,
+                "owner_area": owner_area,
+                "prompt": prompt,
+                "prompt_sha256_16": prompt_digest,
+                "resume_session_id": resume_session_id or "",
+                "run_id": run_id,
+                "timeout_seconds": args.timeout_seconds,
+                "workorder_id": workorder_id,
+            }
+        )
+        dispatch.update(
+            {
+                "detached": True,
+                "dispatched_at": timestamp,
+                "dry_run": False,
+                "session_id": resume_session_id or "",
+                **runner,
+            }
+        )
+        session_id = resume_session_id or ""
+        thread_registration = None
     if existing_worker:
         existing_worker["display_name"] = display_name
         existing_worker["last_dispatch_at"] = timestamp
         existing_worker["last_workorder_id"] = workorder_id
+        existing_worker["status"] = "active" if wait_for_worker else "running"
+        if not wait_for_worker:
+            existing_worker["current_run_id"] = run_id
+            existing_worker["current_workorder_id"] = workorder_id
+            existing_worker["runner_pid"] = dispatch.get("runner_pid")
+        if session_id:
+            existing_worker["session_id"] = session_id
         existing_worker.setdefault("dispatches", []).append(dispatch)
     else:
         workers["workers"].append(
@@ -3956,22 +4243,34 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "last_dispatch_at": timestamp,
                 "last_workorder_id": workorder_id,
                 "owner_area": owner_area,
-                "session_id": result["session_id"],
+                "session_id": session_id,
                 "source": "cli",
-                "status": "active",
+                "status": "active" if wait_for_worker else "running",
+                **(
+                    {}
+                    if wait_for_worker
+                    else {
+                        "current_run_id": run_id,
+                        "current_workorder_id": workorder_id,
+                        "runner_pid": dispatch.get("runner_pid"),
+                    }
+                ),
                 "worker_kind": "interactive_cli",
             }
         )
     write_json(WORKERS_PATH, workers)
-    return {
+    payload = {
         "ok": True,
         "mutated": True,
         "dispatch": dispatch,
         "display_name": display_name,
-        "session_id": result["session_id"],
+        "session_id": session_id,
         "reused_existing_worker": existing_worker is not None,
-        "thread_registration": thread_registration,
+        "runner_status": dispatch.get("runner_status", "completed"),
     }
+    if thread_registration:
+        payload["thread_registration"] = thread_registration
+    return payload
 
 
 def worker_retire(args: argparse.Namespace) -> dict[str, Any]:
@@ -4041,13 +4340,14 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--owner-area")
     parser.add_argument("--prompt")
     parser.add_argument("--workorder-id")
+    parser.add_argument("--run-file")
     parser.add_argument("--timeout-seconds", type=int, default=900)
     parser.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"], default="workspace-write")
     parser.add_argument("--approval-policy", choices=["untrusted", "on-request", "never"], default="never")
@@ -4063,6 +4363,9 @@ def main() -> int:
     parser.add_argument("--allow-staging-deploy", action="store_true")
     parser.add_argument("--disable-auto-commit", action="store_true")
     parser.add_argument("--allow-product-commit", action="store_true")
+    parser.add_argument("--wait-workers", action="store_true")
+    parser.add_argument("--max-worker-dispatches", type=int, default=3)
+    parser.add_argument("--max-fix-dispatches", type=int, default=1)
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":
@@ -4084,6 +4387,8 @@ def main() -> int:
         payload = worker_list()
     elif args.command == "worker-retire":
         payload = worker_retire(args)
+    elif args.command == "worker-runner":
+        payload = worker_runner(args)
     elif args.command == "worker-sync":
         payload = worker_sync(args)
     else:
