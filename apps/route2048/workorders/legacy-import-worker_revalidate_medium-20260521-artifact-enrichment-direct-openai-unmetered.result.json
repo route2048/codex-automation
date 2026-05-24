@@ -1,0 +1,29 @@
+{
+  "workorder_id": "legacy-import-worker_revalidate_medium-20260521-artifact-enrichment-direct-openai-unmetered",
+  "session_id": "",
+  "status": "approval_required",
+  "recommendation": "approval_required",
+  "summary": "Finding is still valid. Artifact content completion and embedding helpers still call OpenAI directly with OPENAI_API_KEY via httpx, outside llm_proxy/quota_service/usage_meter. Missing key or provider failures still return None and are tolerated. Artifact creation still waits for embedding before the first commit but commits without an embedding when generation fails, and import enrichment still stamps derived.enrichment_completed after content completion and embedding attempts even when those helpers produce no result. A fix needs an explicit product/ops decision because it crosses quota, usage accounting, system-owned LLM policy, retry state, and artifact enrichment semantics.",
+  "changed_files": [],
+  "verification": {
+    "already_run": [
+      "Read workorder JSON and legacy finding file.",
+      "Resolved route2048 app with workspace-maintenance app_resolver.py; no app-local audit contract was present under apps/route2048.",
+      "Confirmed content_completion.py reads OPENAI_API_KEY and posts directly to https://api.openai.com/v1/chat/completions, returning None on missing key, non-200 response, or exception.",
+      "Confirmed embedding.py reads OPENAI_API_KEY and posts directly to https://api.openai.com/v1/embeddings, returning None on missing key, non-200 response, or exception.",
+      "Confirmed routers/artifacts/create.py calls generate_artifact_embedding before db.commit and treats None as non-blocking by only setting artifact.embedding when a vector is returned.",
+      "Confirmed artifact_import_enrichment.py calls run_content_completion_for_artifact and generate_artifact_embedding, then unconditionally stamps derived.enrichment_completed before committing changed metadata.",
+      "Confirmed llm_proxy.py has quota reservation, usage recording, and quota finalization around chat completions, but the artifact enrichment helpers do not import or call that path.",
+      "Confirmed usage_meter.py has system event defaults, and worker_dispatch has a system usage recorder, but artifact enrichment does not use those helpers.",
+      "Searched targeted tests for artifact enrichment, direct OpenAI, llm_proxy, usage, quota, and metering coverage; existing artifact_enrichment_task_contract only checks task naming/registry/async runner and no focused metering or retry-state test was found.",
+      "Did not run pytest because the workorder allows only the result JSON write and test execution may create cache files in the product worktree."
+    ],
+    "suggested_commands": [
+      "rg -n \"OPENAI_API_KEY|chat/completions|embeddings|generate_artifact_embedding|run_content_completion_for_artifact|enrichment_completed|llm_proxy|usage_meter|quota\" .worktrees/route2048/container/main/api/v1/app/src/app/services/artifacts .worktrees/route2048/container/main/api/v1/app/src/app/routers/artifacts .worktrees/route2048/container/main/api/v1/app/tests -g '*.py'",
+      "cd .worktrees/route2048/container/main/api/v1/app && pytest tests/test_artifact_enrichment_llm_metering.py"
+    ]
+  },
+  "needs_user": true,
+  "risk": "medium",
+  "next_action": "ask_user"
+}

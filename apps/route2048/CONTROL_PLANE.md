@@ -50,15 +50,16 @@ to Codex App for decisions.
 2. Inspect legacy findings and reports only as input data.
 3. Sync at most one unsynced worker result.
 4. If a dispatched worker has not written its result JSON, resume that worker and request the missing result.
-5. Before selecting new work, sync `codex-automation/.worktrees/route2048` to clean canonical `apps/route2048` `develop`.
-6. If product worktree sync is blocked by dirty files, branch drift, or worktree-local commits, stop that run with a report instead of reading stale findings.
-7. If no product sync action is pending, evaluate the staging release lane.
-8. If a committed `develop` change is ready, dispatch at most one staging release worker.
-9. If no release action is pending, choose at most one investigation or maintenance action.
-10. Reuse an existing worker session when the owner area matches.
-11. Create a new worker session only when there is no matching active worker.
-12. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-13. Send Gmail only as a concise status notification when there is something useful for the user.
+5. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
+6. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
+7. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
+8. If no product sync or integration action is pending, evaluate the staging release lane.
+9. If a committed `develop` change is ready, dispatch at most one staging release worker.
+10. If a reviewed finding is safe to fix, dispatch one fix worker; otherwise choose at most one investigation or maintenance action.
+11. Reuse an existing worker session when the owner area matches.
+12. Create a new worker session only when there is no matching active worker.
+13. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+14. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -66,23 +67,41 @@ Manual heartbeat-equivalent run:
 python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --json
 ```
 
+Manual canonical auto-commit status/run:
+
+```bash
+python3 apps/route2048/control_plane.py auto-commit --dry-run --json
+python3 apps/route2048/control_plane.py auto-commit --json
+```
+
 `run-once` first syncs at most one unsynced worker result. If no result file is
 waiting but a dispatched worker has not written its result, it resumes that
 worker and asks for the missing result JSON. If no worker result is pending, it
-checks whether the automation product worktree is behind canonical clean
-`develop`. A syncable worktree is fast-forwarded and the run stops there so the
-next heartbeat evaluates current source. A blocked sync writes a report and
-does not continue into stale findings. If the product worktree is current, the
-control plane checks the release lane before new investigation work. A staging
-release worker is created only when `apps/route2048` is on clean `develop`,
-`develop` is ahead of `staging`, and `staging` is not ahead of `develop`. The
-release worker fast-forwards the `staging` ref from `develop`, deploys `--ref
-staging`, runs smoke checks, and writes a structured result JSON under
+classifies dirty files in canonical `apps/route2048`. Safe dirty groups are
+committed on `develop` with explicit pathspecs and a report; `.env`, secrets,
+auth, payments, DB migrations, dependency manifests, provider state, and other
+approval-gated paths are left uncommitted and recorded as blocked entries. Dirty
+canonical files are not deployed directly. The next run syncs or integrates the
+automation product worktree against the committed `develop` ref.
+
+If the automation product worktree is behind `develop`, a syncable worktree is
+fast-forwarded and the run stops there so the next heartbeat evaluates current
+source. If the automation product worktree has committed worker changes ahead of
+`develop`, the control plane rebases it onto current `develop` when needed, then
+fast-forwards canonical `develop`. Rebase conflicts or dirty product worktrees
+stop with a report instead of silently resolving semantics.
+
+If the product worktree is current, the control plane checks the release lane
+before new investigation work. A staging release worker is created when
+`develop` is ahead of `staging`, `staging` is not ahead of `develop`, the visible
+checkout is not currently on `staging`, and the target is `staging`. Canonical
+dirty files are warnings, not blockers, because release apply uses `--ref
+staging --isolated` and excludes uncommitted files. The release worker
+fast-forwards the `staging` ref from `develop`, deploys `--ref staging`, runs
+smoke checks, and writes a structured result JSON under
 `codex-automation/apps/route2048/workorders/`. If no release is pending, the
-control plane picks at most one safe legacy finding candidate, writes one
-workorder, dispatches one product-read-only worker turn, updates `queue.jsonl`,
-and writes a dated control-plane report. It does not start or modify the
-scheduled heartbeat.
+control plane dispatches a fix worker for a reviewed safe candidate, or picks at
+most one safe legacy finding candidate for read-only revalidation.
 
 Manual product worktree sync/status run:
 
@@ -91,10 +110,11 @@ python3 apps/route2048/control_plane.py product-sync --dry-run --json
 python3 apps/route2048/control_plane.py product-sync --json
 ```
 
-`product-sync` only fast-forwards `codex-automation/.worktrees/route2048` when
-the canonical checkout is clean `develop`, the automation worktree is clean on
-`codex/automation-route2048`, and the automation branch has no commits ahead of
-`develop`. It does not auto-commit canonical dirty files.
+`product-sync` fast-forwards `codex-automation/.worktrees/route2048` when it is
+behind `develop`, or integrates committed worker changes from
+`codex/automation-route2048` into canonical `develop` when the automation
+worktree is ahead. Canonical dirty files are handled by the auto-commit lane and
+are not used as the sync source unless committed.
 
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
@@ -108,10 +128,9 @@ whether those commits are deploy candidates.
 
 Staging can be automated when all gates pass:
 
-- canonical checkout `apps/route2048` is on `develop`;
-- canonical checkout has no uncommitted files;
 - `develop` is ahead of `staging`;
 - `staging` is not ahead of `develop`;
+- canonical checkout is not currently on `staging`;
 - the release target is `staging`, never `prod`.
 
 The staging release worker may update the `staging` branch ref from `develop`
@@ -125,7 +144,8 @@ git -C /Users/takatoshi/workspace/apps/route2048 branch -f staging develop
 python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging validate
 python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging state doctor
 python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release plan --ref staging
-python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release apply --ref staging --isolated --yes
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release diff-plan --ref staging
+python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging release apply --ref staging --test-base-ref <previous-staging-head> --isolated --yes
 python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging test smoke --base-url https://staging.20020911.com
 python3 /Users/takatoshi/.codex/local-marketplaces/workspace-tools/plugins/workspace-deploy/scripts/deployctl_runner.py --workspace /Users/takatoshi/workspace --app route2048 --env staging test live-smoke --base-url https://staging.20020911.com --api-url https://api.staging.20020911.com --payments-api-url https://api.payments.staging.20020911.com --orchestrator-url https://orchestrator.staging.20020911.com
 ```
@@ -249,7 +269,15 @@ Workers must stop and report back to the control plane before touching:
 - cross-service behavior;
 - ambiguous product or UX specifications.
 
-Workers must not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push.
+Investigation workers must not deploy, run Docker, run migrations, destroy
+resources, change Auth0, change secrets, mutate provider state, stage, commit,
+or push.
+
+Fix workers are the exception for low/medium-risk reviewed findings. They may
+edit only `codex-automation/.worktrees/route2048`, stage explicit paths, and
+commit on `codex/automation-route2048`. They must stop and write a blocked
+result before touching approval-gated boundaries. The control plane, not the
+fix worker, owns integration into `develop`, staging promotion, and deploy.
 
 Release workers are the only exception for staging deploys. They may run the
 staging release procedure above after all release gates pass, and only via

@@ -90,6 +90,8 @@ DISPATCHABLE_BUCKETS = ("worker_revalidate_low", "worker_revalidate_medium")
 RESULT_STATUS_TO_QUEUE_STATUS = {
     "approval_required": "needs_user",
     "failed": "failed",
+    "fix_blocked": "needs_user",
+    "fix_committed": "commit_ready",
     "needs_more_investigation": "needs_more_investigation",
     "safe_fix_candidate": "reviewed",
     "staging_deploy_blocked": "needs_user",
@@ -102,13 +104,15 @@ RESULT_RECOMMENDATIONS = {
     "ask_user",
     "close_candidate",
     "deployed",
+    "fixed",
     "fix_with_worker",
+    "merge_to_develop",
     "more_investigation",
     "no_action",
     "retry_deploy",
     "safe_fix_candidate",
 }
-RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "monitor", "no_action", "requeue_investigation", "retry_deploy"}
+RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_to_develop", "monitor", "no_action", "requeue_investigation", "retry_deploy"}
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 APPROVAL_OWNER_TERMS = {
     "auth",
@@ -150,6 +154,46 @@ SERVICE_OWNER_AREAS = {
     "runtime",
     "security",
 }
+AUTO_COMMIT_FORBIDDEN_PATH_TERMS = (
+    ".env",
+    ".runtime",
+    "secret",
+    "secrets",
+    "token",
+    "credential",
+    "credentials",
+    "private-key",
+    "private_key",
+)
+AUTO_COMMIT_FORBIDDEN_PREFIXES = (
+    "client/src/app/auth/",
+    "client/src/shared/auth/",
+    "container/db/",
+    "container/payments/",
+    "deploy/envs/",
+    "deploy/ops/.runtime/",
+    "deploy/providers/",
+)
+AUTO_COMMIT_DEPENDENCY_FILENAMES = {
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "pyproject.toml",
+    "poetry.lock",
+    "uv.lock",
+}
+AUTO_COMMIT_SECRET_PATTERNS = (
+    re.compile(r"BEGIN (?:RSA |EC |OPENSSH |)?PRIVATE KEY"),
+    re.compile(r"\bAWS_SECRET_ACCESS_KEY\b"),
+    re.compile(r"\bAUTH0_[A-Z0-9_]*SECRET\b"),
+    re.compile(r"\bOPENAI_API_KEY\s*="),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{12,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+)
 
 
 def read_json(path: Path) -> Any:
@@ -337,6 +381,43 @@ def git_status_lines(cwd: Path) -> list[str]:
     return [line for line in output.splitlines() if line.strip()]
 
 
+def git_status_entries(cwd: Path) -> list[dict[str, Any]]:
+    """Return parsed porcelain status entries for explicit path staging."""
+
+    completed = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=cwd,
+        text=False,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        message = completed.stderr.decode("utf-8", errors="replace").strip() or f"exit status {completed.returncode}"
+        raise SystemExit(f"git status failed in {workspace_relative(cwd)}: {message}")
+    tokens = completed.stdout.split(b"\0")
+    entries: list[dict[str, Any]] = []
+    index = 0
+    while index < len(tokens):
+        raw = tokens[index]
+        index += 1
+        if not raw:
+            continue
+        text = raw.decode("utf-8", errors="surrogateescape")
+        if len(text) < 4:
+            raise SystemExit(f"unexpected git status token in {workspace_relative(cwd)}: {text!r}")
+        status = text[:2]
+        path = text[3:]
+        paths = [path]
+        if "R" in status or "C" in status:
+            if index >= len(tokens) or not tokens[index]:
+                raise SystemExit(f"rename/copy status missing source path for {path}")
+            old_path = tokens[index].decode("utf-8", errors="surrogateescape")
+            index += 1
+            paths.append(old_path)
+        entries.append({"status": status, "path": path, "paths": paths})
+    return entries
+
+
 def git_branch(cwd: Path) -> str:
     """Return the current branch name for a git worktree."""
 
@@ -357,6 +438,206 @@ def git_left_right(left_ref: str, right_ref: str, *, cwd: Path = CANONICAL_PRODU
     if len(parts) != 2:
         raise SystemExit(f"unexpected git rev-list output for {left_ref}...{right_ref}: {output}")
     return int(parts[0]), int(parts[1])
+
+
+def path_is_dependency_file(path: str) -> bool:
+    """Return whether a path is a dependency manifest or lockfile."""
+
+    name = Path(path).name
+    return name in AUTO_COMMIT_DEPENDENCY_FILENAMES
+
+
+def auto_commit_block_reason(entry: dict[str, Any]) -> str | None:
+    """Return why a dirty entry must not be auto-committed."""
+
+    status = str(entry["status"])
+    path_values = [str(path) for path in entry["paths"]]
+    if "U" in status or status in {"AA", "DD"}:
+        return "conflicted git status"
+    for path in path_values:
+        normalized = path.lower()
+        if any(term in normalized for term in AUTO_COMMIT_FORBIDDEN_PATH_TERMS):
+            return "secret/runtime-looking path"
+        if any(normalized.startswith(prefix) for prefix in AUTO_COMMIT_FORBIDDEN_PREFIXES):
+            return "approval-gated path"
+        if "/migrations/" in normalized or "/alembic/versions/" in normalized:
+            return "DB migration path"
+        if path_is_dependency_file(path):
+            return "dependency manifest or lockfile"
+    return None
+
+
+def auto_commit_group_for_path(path: str) -> str:
+    """Classify a path into a small auto-commit owner group."""
+
+    if path.startswith(("reports/", "specs/", "tasks/", "reference/")) or Path(path).name in {"README.md", "AGENTS.md"}:
+        return "docs"
+    if "/tests/" in path or path.startswith(("tests/", "client/tests/")) or Path(path).name.startswith("test_"):
+        return "tests"
+    if path.startswith("client/"):
+        return "client"
+    if path.startswith(("container/main/", "container/shared/")):
+        return "main"
+    if path.startswith(("container/session-orchestrator/", "container/session-runtime/")):
+        return "runtime"
+    if path.startswith("deploy/"):
+        return "deploy-docs"
+    return "misc"
+
+
+def auto_commit_status() -> dict[str, Any]:
+    """Classify canonical checkout dirty files for autonomous preflight commits."""
+
+    status: dict[str, Any] = {
+        "ok": True,
+        "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
+        "current_branch": "",
+        "current_head": "",
+        "dirty_entries": [],
+        "dirty_files": [],
+        "committable_groups": {},
+        "blocked_entries": [],
+        "committable": False,
+        "blocked": False,
+    }
+    if not CANONICAL_PRODUCT_ROOT.exists():
+        status["ok"] = False
+        status["blocked"] = True
+        status["blocked_entries"].append({"path": workspace_relative(CANONICAL_PRODUCT_ROOT), "reason": "canonical product root missing"})
+        return status
+
+    current_branch = git_branch(CANONICAL_PRODUCT_ROOT)
+    current_head = git_rev("HEAD", cwd=CANONICAL_PRODUCT_ROOT)
+    entries = git_status_entries(CANONICAL_PRODUCT_ROOT)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    blocked: list[dict[str, Any]] = []
+    for entry in entries:
+        reason = auto_commit_block_reason(entry)
+        entry_payload = {
+            "status": entry["status"],
+            "path": entry["path"],
+            "paths": entry["paths"],
+        }
+        if reason:
+            blocked.append({**entry_payload, "reason": reason})
+            continue
+        group = auto_commit_group_for_path(str(entry["path"]))
+        groups.setdefault(group, []).append(entry_payload)
+
+    status.update(
+        {
+            "current_branch": current_branch,
+            "current_head": current_head,
+            "dirty_entries": entries,
+            "dirty_files": [entry["path"] for entry in entries],
+            "committable_groups": groups,
+            "blocked_entries": blocked,
+            "committable": any(groups.values()),
+            "blocked": bool(blocked),
+        }
+    )
+    return status
+
+
+def git_run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run git without shell expansion."""
+
+    return subprocess.run(["git", *argv], cwd=cwd, text=True, capture_output=True, check=False)
+
+
+def ensure_no_secret_like_staged_diff(paths: list[str]) -> None:
+    """Fail fast when staged selected paths look like they contain secrets."""
+
+    diff = git_run(["diff", "--cached", "--", *paths], cwd=CANONICAL_PRODUCT_ROOT)
+    if diff.returncode != 0:
+        message = diff.stderr.strip() or diff.stdout.strip() or f"exit status {diff.returncode}"
+        raise SystemExit(f"git diff --cached failed before auto-commit: {message}")
+    for line in diff.stdout.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        for pattern in AUTO_COMMIT_SECRET_PATTERNS:
+            if pattern.search(line):
+                raise SystemExit(f"auto-commit secret scan blocked selected paths on pattern {pattern.pattern!r}")
+
+
+def auto_commit_message(group: str, report_path_value: str) -> str:
+    """Return an autonomous product commit message for one owner group."""
+
+    scope = re.sub(r"[^a-z0-9-]+", "-", group.lower()).strip("-") or "misc"
+    return "\n\n".join(
+        [
+            f"chore({scope}): auto-commit route2048 {group} changes",
+            f"Goal: Capture safe {group} changes from the canonical checkout before autonomous integration.",
+            "Tests: Not run by auto-commit lane; downstream worker/release gates verify before deploy.",
+            f"Report: {report_path_value}",
+        ]
+    )
+
+
+def execute_auto_commit(status: dict[str, Any], report_path_value: str) -> dict[str, Any]:
+    """Commit committable canonical checkout groups with explicit pathspecs."""
+
+    groups = status.get("committable_groups") or {}
+    if not isinstance(groups, dict) or not any(groups.values()):
+        raise SystemExit("auto-commit has no committable groups")
+    if str(status.get("current_branch") or "") != "develop":
+        raise SystemExit("auto-commit currently requires canonical checkout to be on develop")
+
+    commits: list[dict[str, Any]] = []
+    for group in sorted(groups):
+        entries = groups[group]
+        paths = sorted({path for entry in entries for path in entry.get("paths", []) if path})
+        if not paths:
+            continue
+        add_result = git_run(["add", "-A", "--", *paths], cwd=CANONICAL_PRODUCT_ROOT)
+        if add_result.returncode != 0:
+            message = add_result.stderr.strip() or add_result.stdout.strip() or f"exit status {add_result.returncode}"
+            raise SystemExit(f"git add failed for auto-commit group {group}: {message}")
+        check_result = git_run(["diff", "--cached", "--check", "--", *paths], cwd=CANONICAL_PRODUCT_ROOT)
+        if check_result.returncode != 0:
+            message = check_result.stderr.strip() or check_result.stdout.strip() or f"exit status {check_result.returncode}"
+            raise SystemExit(f"git diff --check failed for auto-commit group {group}: {message}")
+        ensure_no_secret_like_staged_diff(paths)
+        commit_result = git_run(["commit", "--only", "-m", auto_commit_message(group, report_path_value), "--", *paths], cwd=CANONICAL_PRODUCT_ROOT)
+        if commit_result.returncode != 0:
+            message = commit_result.stderr.strip() or commit_result.stdout.strip() or f"exit status {commit_result.returncode}"
+            raise SystemExit(f"git commit failed for auto-commit group {group}: {message}")
+        commit_sha = git_rev("HEAD", cwd=CANONICAL_PRODUCT_ROOT)
+        commits.append(
+            {
+                "group": group,
+                "commit": commit_sha,
+                "paths": paths,
+                "summary": commit_result.stdout.strip(),
+            }
+        )
+    return {
+        "ok": True,
+        "commits": commits,
+        "after": auto_commit_status(),
+    }
+
+
+def record_auto_commit(action: str, status: dict[str, Any], result: dict[str, Any] | None = None) -> None:
+    """Persist the latest canonical checkout auto-commit state."""
+
+    state = read_json(STATE_PATH) if STATE_PATH.exists() else {}
+    if not isinstance(state, dict):
+        raise SystemExit("state.json must be a JSON object")
+    timestamp = now_iso()
+    state["canonical_auto_commit"] = {
+        "action": action,
+        "at": timestamp,
+        "current_branch": status.get("current_branch"),
+        "current_head": status.get("current_head"),
+        "dirty_count": len(status.get("dirty_files") or []),
+        "committable_groups": sorted((status.get("committable_groups") or {}).keys()),
+        "blocked_count": len(status.get("blocked_entries") or []),
+        "commits": (result or {}).get("commits", []),
+    }
+    state["last_canonical_auto_commit_at"] = timestamp
+    state["updated_at"] = timestamp
+    write_json(STATE_PATH, state)
 
 
 def deploy_runner_command(env: str, *deploy_args: str) -> str:
@@ -392,6 +673,8 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
         "blockers": [],
         "canonical_dirty_files": [],
         "product_dirty_files": [],
+        "integration_candidate": False,
+        "integration_blocked": False,
     }
     if not CANONICAL_PRODUCT_ROOT.exists():
         status["blocked"] = True
@@ -426,32 +709,28 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
             "source_ahead": source_ahead,
         }
     )
-    if canonical_branch != source_branch:
-        status["blockers"].append(f"canonical checkout must be on {source_branch}, got {canonical_branch or '(detached)'}")
-    if canonical_dirty:
-        status["blockers"].append("canonical checkout has uncommitted changes")
-    if canonical_head != canonical_source_head:
-        status["blockers"].append(f"canonical HEAD does not match {source_branch}")
     if product_branch != PRODUCT_WORKTREE_BRANCH:
         status["blockers"].append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
     if product_dirty:
         status["blockers"].append("automation product worktree has uncommitted changes")
     if canonical_source_head != product_source_head:
         status["blockers"].append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
-    if product_ahead:
-        status["blockers"].append(f"automation product worktree has {product_ahead} commit(s) not in {source_branch}")
 
     status["candidate"] = bool(source_ahead > 0)
     status["blocked"] = bool(status["blockers"])
-    status["syncable"] = bool(status["candidate"] and not status["blocked"])
+    status["integration_candidate"] = bool(product_ahead > 0 and not product_dirty and product_branch == PRODUCT_WORKTREE_BRANCH)
+    status["integration_blocked"] = bool(product_ahead > 0 and status["blocked"])
+    status["syncable"] = bool(status["candidate"] and product_ahead == 0 and not status["blocked"])
     status["up_to_date"] = bool(product_head == canonical_source_head and not status["blocked"])
-    status["needs_attention"] = bool(status["candidate"] or status["blocked"])
+    status["needs_attention"] = bool(status["candidate"] or status["blocked"] or status["integration_candidate"])
     return status
 
 
 def product_sync_action(status: dict[str, Any]) -> str | None:
     """Choose the control-plane action for a product worktree status."""
 
+    if status.get("integration_candidate"):
+        return "product_worktree_integrate"
     if status.get("syncable"):
         return "product_worktree_sync"
     if status.get("blocked") and status.get("needs_attention"):
@@ -464,13 +743,15 @@ def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
 
     source_head = str(status.get("canonical_source_head") or status.get("product_source_head") or "unknown")
     blocker_digest = compact_digest(json.dumps(status.get("blockers", []), ensure_ascii=False, sort_keys=True))
-    suffix = source_head[:12] if action == "product_worktree_sync" else blocker_digest
-    state = "pending" if action == "product_worktree_sync" else "blocked"
-    title = (
-        f"Sync automation product worktree to {status.get('source_branch', 'develop')} {source_head[:12]}"
-        if action == "product_worktree_sync"
-        else "Automation product worktree sync is blocked"
-    )
+    product_head = str(status.get("product_head") or "unknown")
+    suffix = product_head[:12] if action == "product_worktree_integrate" else source_head[:12] if action == "product_worktree_sync" else blocker_digest
+    state = "pending" if action in {"product_worktree_sync", "product_worktree_integrate"} else "blocked"
+    if action == "product_worktree_integrate":
+        title = f"Integrate automation product commits into {status.get('source_branch', 'develop')} {product_head[:12]}"
+    elif action == "product_worktree_sync":
+        title = f"Sync automation product worktree to {status.get('source_branch', 'develop')} {source_head[:12]}"
+    else:
+        title = "Automation product worktree sync is blocked"
     return {
         "id": f"{action}-{suffix}",
         "kind": "product_worktree_sync",
@@ -540,6 +821,56 @@ def execute_product_worktree_sync(status: dict[str, Any]) -> dict[str, Any]:
         "after": after,
         "before_product_head": before_head,
         "after_product_head": after.get("product_head"),
+        "merge_output": merge_output,
+    }
+
+
+def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, Any]:
+    """Integrate committed automation product worktree changes into canonical develop."""
+
+    if not status.get("integration_candidate"):
+        raise SystemExit("product worktree has no integration candidate")
+    if status.get("product_dirty_files"):
+        raise SystemExit("product worktree integration requires a clean automation worktree")
+    if git_branch(CANONICAL_PRODUCT_ROOT) != str(status["source_branch"]):
+        raise SystemExit("product worktree integration currently requires the canonical checkout on develop")
+    if git_status_lines(CANONICAL_PRODUCT_ROOT):
+        raise SystemExit("product worktree integration requires canonical checkout to be clean after auto-commit lane")
+
+    source_branch = str(status["source_branch"])
+    before_source_head = str(status["canonical_source_head"])
+    before_product_head = str(status["product_head"])
+    rebase_output = ""
+    if int(status.get("source_ahead") or 0) > 0:
+        rebase_result = git_run(["rebase", source_branch], cwd=PRODUCT_ROOT)
+        if rebase_result.returncode != 0:
+            git_run(["rebase", "--abort"], cwd=PRODUCT_ROOT)
+            message = rebase_result.stderr.strip() or rebase_result.stdout.strip() or f"exit status {rebase_result.returncode}"
+            raise SystemExit(f"product worktree rebase conflict; human-approved conflict resolution is required: {message}")
+        rebase_output = rebase_result.stdout.strip()
+
+    merge_output = git_text("merge", "--ff-only", PRODUCT_WORKTREE_BRANCH, cwd=CANONICAL_PRODUCT_ROOT)
+    after = product_worktree_status(source_branch)
+    if after.get("blocked") or after.get("product_ahead") or after.get("source_ahead"):
+        raise SystemExit("product worktree integration did not finish cleanly")
+    record_product_worktree_sync(
+        "product_worktree_integrate",
+        after,
+        {
+            "before_source_head": before_source_head,
+            "before_product_head": before_product_head,
+            "after_source_head": after.get("canonical_source_head"),
+            "after_product_head": after.get("product_head"),
+        },
+    )
+    return {
+        "before": status,
+        "after": after,
+        "before_source_head": before_source_head,
+        "before_product_head": before_product_head,
+        "after_source_head": after.get("canonical_source_head"),
+        "after_product_head": after.get("product_head"),
+        "rebase_output": rebase_output,
         "merge_output": merge_output,
     }
 
@@ -618,7 +949,14 @@ def codex_cd_arg() -> str:
     return str(AUTOMATION_ROOT.relative_to(WORKSPACE_ROOT))
 
 
-def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str, allow_staging_release: bool = False) -> str:
+def build_worker_prompt(
+    user_prompt: str,
+    done_token: str,
+    *,
+    display_name: str,
+    allow_staging_release: bool = False,
+    allow_product_commit: bool = False,
+) -> str:
     """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
 
     if not done_token.startswith(WORKER_DONE_PREFIX):
@@ -635,6 +973,13 @@ def build_worker_prompt(user_prompt: str, done_token: str, *, display_name: str,
             "and only through the explicit workspace-deploy runner command in the task. Do not run production release apply, "
             "Docker, migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual stage, push, "
             "or arbitrary deploy commands."
+        )
+    elif allow_product_commit:
+        escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
+        operation_boundary = (
+            "- Fix worker exception: product edits and explicit-path git commit are allowed only inside "
+            "codex-automation/.worktrees/route2048 and only for the current workorder. Do not deploy, run Docker, "
+            "run migrations, destroy resources, change Auth0, change secrets, mutate provider state, push, or edit apps/route2048 directly."
         )
     else:
         escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
@@ -1089,11 +1434,58 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def next_fix_candidate(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the oldest reviewed finding that is ready for a fix worker."""
+
+    existing_fix_sources = {str(item.get("source_queue_id")) for item in queue if item.get("kind") == "legacy_finding_fix"}
+    candidates = [
+        item
+        for item in queue
+        if item.get("kind") == "legacy_finding_import"
+        and item.get("status") == "reviewed"
+        and item.get("next_action") == "fix_with_worker"
+        and str(item.get("id")) not in existing_fix_sources
+        and not item.get("needs_user")
+    ]
+    candidates.sort(key=lambda item: (str(item.get("risk") or "unknown"), str(item.get("id") or "")))
+    return candidates[0] if candidates else None
+
+
+def queue_item_from_fix_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Create a fix-worker queue item from a reviewed finding candidate."""
+
+    timestamp = now_iso()
+    item_id = f"fix-{candidate['id']}"
+    title = f"Fix {candidate.get('title') or candidate['id']}"
+    return {
+        "attempts": 0,
+        "created_at": timestamp,
+        "dispatch_owner_area": candidate["dispatch_owner_area"],
+        "display_name": display_name_for_owner(candidate["dispatch_owner_area"], title),
+        "effort": candidate.get("effort", ""),
+        "id": item_id,
+        "kind": "legacy_finding_fix",
+        "legacy_status": candidate.get("legacy_status", ""),
+        "owner_area": candidate.get("owner_area", ""),
+        "priority": candidate.get("priority", ""),
+        "risk": candidate.get("risk", ""),
+        "severity": candidate.get("severity", ""),
+        "source_path": candidate.get("source_path", ""),
+        "source_queue_id": candidate["id"],
+        "source_result_summary": candidate.get("result_summary", ""),
+        "status": "pending",
+        "summary": f"Autonomously fix reviewed finding `{candidate.get('title') or candidate['id']}`.",
+        "title": title,
+        "updated_at": timestamp,
+        "verification": candidate.get("verification", {}),
+    }
+
+
 def pending_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return the oldest pending legacy finding queue item."""
 
     for item in queue:
-        if item.get("kind") == "legacy_finding_import" and item.get("status") == "pending":
+        if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix"} and item.get("status") == "pending":
             return item
     return None
 
@@ -1161,6 +1553,7 @@ def release_status(env: str = "staging") -> dict[str, Any]:
         "blocked": False,
         "blockers": [],
         "dirty_files": [],
+        "warnings": [],
     }
     if not DEPLOYCTL_PATH.exists():
         status["blocked"] = True
@@ -1175,9 +1568,9 @@ def release_status(env: str = "staging") -> dict[str, Any]:
 
     current_branch = git_branch(CANONICAL_PRODUCT_ROOT)
     dirty_files = git_status_lines(CANONICAL_PRODUCT_ROOT)
-    source_head = git_rev(source_branch)
-    target_head = git_rev(target_branch)
-    source_ahead, target_ahead = git_left_right(source_branch, target_branch)
+    source_head = git_rev(source_branch, cwd=CANONICAL_PRODUCT_ROOT)
+    target_head = git_rev(target_branch, cwd=CANONICAL_PRODUCT_ROOT)
+    source_ahead, target_ahead = git_left_right(source_branch, target_branch, cwd=CANONICAL_PRODUCT_ROOT)
     status.update(
         {
             "current_branch": current_branch,
@@ -1191,12 +1584,13 @@ def release_status(env: str = "staging") -> dict[str, Any]:
     if env == "prod":
         status["blocked"] = True
         status["blockers"].append("prod release apply requires explicit human approval")
-    if current_branch != source_branch:
+    if current_branch == target_branch:
         status["blocked"] = True
-        status["blockers"].append(f"canonical checkout must stay on {source_branch}, got {current_branch or '(detached)'}")
+        status["blockers"].append(f"canonical checkout must not be on release target branch {target_branch}")
+    elif current_branch != source_branch:
+        status["warnings"].append(f"canonical checkout is on {current_branch or '(detached)'}; release uses refs/heads/{target_branch}, not working tree")
     if dirty_files:
-        status["blocked"] = True
-        status["blockers"].append("canonical checkout has uncommitted changes")
+        status["warnings"].append("canonical checkout has uncommitted changes; isolated release excludes them")
     if target_ahead:
         status["blocked"] = True
         status["blockers"].append(f"{target_branch} has {target_ahead} commit(s) not in {source_branch}")
@@ -1244,6 +1638,7 @@ def queue_item_from_release_status(status: dict[str, Any]) -> dict[str, Any]:
         "target_head": status["target_head"],
         "title": title,
         "updated_at": timestamp,
+        "warnings": status.get("warnings", []),
     }
 
 
@@ -1343,6 +1738,46 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
 
     if item.get("kind") == "staging_release":
         return build_release_workorder(item)
+    if item.get("kind") == "legacy_finding_fix":
+        result_path = result_path_for_workorder_id(item["id"])
+        return {
+            "created_at": now_iso(),
+            "id": item["id"],
+            "kind": "legacy_finding_fix",
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "owner_area": item["dispatch_owner_area"],
+            "queue_item": item,
+            "result_path": workspace_relative(result_path),
+            "result_schema": {
+                "changed_files": "array of workspace-relative product paths changed by the fix",
+                "commit_sha": "commit created on codex/automation-route2048; empty only when blocked/failed",
+                "needs_user": "boolean",
+                "next_action": "merge_to_develop | ask_user | requeue_investigation | no_action",
+                "recommendation": "fixed | ask_user | approval_required | more_investigation | no_action",
+                "risk": "low | medium | high | unknown",
+                "session_id": "Codex worker session id if known; empty string allowed",
+                "status": "fix_committed | fix_blocked | approval_required | needs_more_investigation | failed",
+                "summary": "short Japanese or English summary",
+                "verification": {
+                    "already_run": "array of strings or compact JSON command evidence objects",
+                    "suggested_commands": "array of strings or compact JSON command objects",
+                },
+                "workorder_id": item["id"],
+            },
+            "safety": {
+                "allow_control_plane_result_write": True,
+                "allow_product_edits": True,
+                "allow_product_commit": True,
+                "allowed_root": "codex-automation/.worktrees/route2048",
+                "commit_branch": PRODUCT_WORKTREE_BRANCH,
+                "result_write_path": workspace_relative(result_path),
+                "forbidden": [
+                    "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive/broad-refactor/spec changes",
+                    "Docker, migrations, deploy, provider state, push",
+                    "editing apps/route2048 directly",
+                ],
+            },
+        }
 
     result_path = result_path_for_workorder_id(item["id"])
     return {
@@ -1390,6 +1825,7 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
     branch_promote_command = command_display(
         ["git", "-C", str(CANONICAL_PRODUCT_ROOT), "branch", "-f", config["target_branch"], config["source_branch"]]
     )
+    test_base_ref = str(item.get("target_head") or config["target_branch"])
     return "\n".join(
         [
             f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
@@ -1411,18 +1847,20 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
             "- This thread must stay in the Codex App codex-automation project, but every deploy command must explicitly target `/Users/takatoshi/workspace` through deployctl_runner.py.",
             "- Do not run Docker service startup, DB migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual git stage, push, or modify files outside the release/report result boundary.",
             "- Do not use repo-relative deployctl commands from codex-automation.",
-            "- Before mutating anything, verify canonical checkout `/Users/takatoshi/workspace/apps/route2048` is on `develop`, clean, and `develop...staging` has develop ahead and staging not ahead.",
-            "- If any gate fails, do not deploy. Write a result JSON with status `staging_deploy_blocked`, needs_user true, and next_action `ask_user`.",
+            "- Before mutating anything, verify `develop...staging` has develop ahead and staging not ahead, and verify the canonical checkout is not currently on `staging`.",
+            "- Canonical checkout dirty files do not block this release by themselves. They are excluded because release apply uses `--ref staging --isolated`; mention them as residual risk if present.",
+            "- If branch/ref, deployctl, diff-plan, or smoke gates fail, do not deploy. Write a result JSON with status `staging_deploy_blocked`, needs_user true, and next_action `ask_user`.",
             "",
             "Staging release procedure:",
             f"1. Run `{branch_promote_command}` to fast-forward the staging ref without switching the editor checkout away from develop.",
             f"2. Run `{deploy_runner_command(env, 'validate')}`.",
             f"3. Run `{deploy_runner_command(env, 'state', 'doctor')}`.",
             f"4. Run `{deploy_runner_command(env, 'release', 'plan', '--ref', config['release_ref'])}`.",
-            f"5. Run `{deploy_runner_command(env, 'release', 'apply', '--ref', config['release_ref'], '--isolated', '--yes')}`.",
-            f"6. Run `{deploy_runner_command(env, 'test', 'smoke', '--base-url', config['base_url'])}`.",
-            f"7. Run `{deploy_runner_command(env, 'test', 'live-smoke', '--base-url', config['base_url'], '--api-url', config['api_url'], '--payments-api-url', config['payments_api_url'], '--orchestrator-url', config['orchestrator_url'])}`.",
-            "8. Write exactly one result JSON at the Result file path. Include command evidence, changed_files, risk, and residual risk.",
+            f"5. Run `{deploy_runner_command(env, 'release', 'diff-plan', '--ref', config['release_ref'])}` and stop if it reports blockers.",
+            f"6. Run `{deploy_runner_command(env, 'release', 'apply', '--ref', config['release_ref'], '--test-base-ref', test_base_ref, '--isolated', '--yes')}`.",
+            f"7. Run `{deploy_runner_command(env, 'test', 'smoke', '--base-url', config['base_url'])}`.",
+            f"8. Run `{deploy_runner_command(env, 'test', 'live-smoke', '--base-url', config['base_url'], '--api-url', config['api_url'], '--payments-api-url', config['payments_api_url'], '--orchestrator-url', config['orchestrator_url'])}`.",
+            "9. Write exactly one result JSON at the Result file path. Include command evidence, changed_files, risk, and residual risk.",
             "",
             "The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
             "Use status `staging_deployed`, recommendation `deployed`, needs_user false, next_action `monitor` only after the release and smoke checks pass.",
@@ -1436,6 +1874,35 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
 
     if item.get("kind") == "staging_release":
         return release_worker_prompt_for_workorder(item, workorder_path)
+    if item.get("kind") == "legacy_finding_fix":
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 control-plane fix workorder.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Finding: {item['source_path']}",
+                f"Title: {item['title']}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                f"Commit branch: {PRODUCT_WORKTREE_BRANCH}",
+                "",
+                "Instructions:",
+                "- Read the workorder JSON, the finding file, and the synced review summary.",
+                "- Implement the smallest root-cause fix inside codex-automation/.worktrees/route2048 only.",
+                "- Stay within the owner-area boundary. If the fix touches auth, security, payments, billing, deploy/provider state, DB schema/migration, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specification, stop and write a blocked result.",
+                "- Run focused verification for the changed area. Broaden only when shared behavior changed.",
+                "- Stage only explicit changed paths with git -C codex-automation/.worktrees/route2048 add -- <paths>; never use git add .",
+                "- Commit the fix on codex/automation-route2048 with a concise message and include the workorder id in the body.",
+                "- Do not push, deploy, run Docker, run migrations, edit apps/route2048 directly, touch secrets, or mutate provider state.",
+                "- Write exactly one result JSON file at the Result file path.",
+                "- For a successful fix use status `fix_committed`, recommendation `fixed`, next_action `merge_to_develop`, needs_user false, and include commit_sha plus changed_files.",
+                "- If blocked, use status `fix_blocked` or `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
+                "- End with a concise Japanese status and the result file path.",
+            ]
+        )
 
     return "\n".join(
         [
@@ -1492,6 +1959,28 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
 
     if item.get("kind") == "staging_release":
         return release_result_request_prompt(item, workorder_path)
+    if item.get("kind") == "legacy_finding_fix":
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Continue this route2048 fix workorder only far enough to write the missing result JSON.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Finding: {item['source_path']}",
+                f"Title: {item['title']}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                "",
+                "Instructions:",
+                "- Reuse prior context from this same worker thread.",
+                "- Do not start a new fix attempt unless the result cannot be written from existing evidence.",
+                "- Do not push, deploy, run Docker, run migrations, touch secrets, mutate provider state, or edit apps/route2048 directly.",
+                "- Write exactly one result JSON at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+                "- End with a concise Japanese status and the result file path.",
+            ]
+        )
 
     return "\n".join(
         [
@@ -1568,6 +2057,83 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     return path
 
 
+def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[str, Any]) -> Path:
+    """Write a report for canonical checkout auto-commit work."""
+
+    lines = [
+        "# Canonical Auto Commit",
+        "",
+        f"Date: {now_iso()}",
+        f"Canonical root: {status.get('canonical_product_root', '')}",
+        f"Branch: {status.get('current_branch', '')}",
+        f"Before head: {status.get('current_head', '')}",
+        "",
+        "## Commits",
+        "",
+    ]
+    commits = result.get("commits") or []
+    if commits:
+        for commit in commits:
+            lines.extend(
+                [
+                    f"- group: {commit.get('group', '')}",
+                    f"  commit: {commit.get('commit', '')}",
+                    f"  paths: {', '.join(commit.get('paths') or [])}",
+                ]
+            )
+    else:
+        lines.append("- none")
+    blocked_entries = status.get("blocked_entries") or []
+    lines.extend(["", "## Blocked Entries", ""])
+    if blocked_entries:
+        for entry in blocked_entries:
+            lines.append(f"- {entry.get('path', '')}: {entry.get('reason', '')}")
+    else:
+        lines.append("- none")
+    lines.extend(
+        [
+            "",
+            "## Verification",
+            "",
+            "- git add used explicit pathspecs only",
+            "- git diff --cached --check ran before each commit",
+            "- staged added-line secret scan ran before each commit",
+            "- downstream worker/release gates are still required before deploy",
+        ]
+    )
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
+def write_product_integration_report(action: str, item: dict[str, Any], result: dict[str, Any]) -> Path:
+    """Write a report for automation product worktree integration."""
+
+    path = report_path("product-worktree-integration.md")
+    lines = [
+        "# Product Worktree Integration",
+        "",
+        f"Date: {now_iso()}",
+        f"Action: {action}",
+        "",
+        "## Item",
+        "",
+        f"- id: {item.get('id', '')}",
+        f"- title: {item.get('title', '')}",
+        f"- source_branch: {item.get('source_branch', '')}",
+        f"- before_source_head: {result.get('before_source_head', '')}",
+        f"- before_product_head: {result.get('before_product_head', '')}",
+        f"- after_source_head: {result.get('after_source_head', '')}",
+        f"- after_product_head: {result.get('after_product_head', '')}",
+        "",
+        "## Git Output",
+        "",
+        f"- rebase: {result.get('rebase_output') or '-'}",
+        f"- merge: {result.get('merge_output') or '-'}",
+    ]
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
 def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, action: str, notes: list[str]) -> dict[str, Any]:
     """Write a workorder, dispatch it to a worker, update queue state, and notify."""
 
@@ -1593,6 +2159,7 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     if item.get("kind") == "staging_release":
         timeout_seconds = max(timeout_seconds, 7200)
     dispatch_args = argparse.Namespace(
+        allow_product_commit=item.get("kind") == "legacy_finding_fix",
         allow_staging_release=item.get("kind") == "staging_release",
         approval_policy=args.approval_policy,
         display_name=item.get("display_name") or display_name_for_item(item),
@@ -1679,6 +2246,8 @@ def default_next_action(status: str, recommendation: str) -> str:
 
     if status == "safe_fix_candidate" or recommendation in {"fix_with_worker", "safe_fix_candidate"}:
         return "fix_with_worker"
+    if status == "fix_committed" or recommendation in {"fixed", "merge_to_develop"}:
+        return "merge_to_develop"
     if status == "approval_required" or recommendation in {"approval_required", "ask_user"}:
         return "ask_user"
     if status == "stale_or_invalid" or recommendation == "close_candidate":
@@ -1782,6 +2351,9 @@ def normalize_worker_result(payload: dict[str, Any], *, expected_workorder_id: s
         },
         "workorder_id": workorder_id,
     }
+    commit_sha = str(payload.get("commit_sha") or "").strip()
+    if commit_sha:
+        normalized["commit_sha"] = commit_sha
     if not normalized["summary"]:
         raise SystemExit("worker result field `summary` is required")
     return normalized
@@ -1918,6 +2490,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 "needs_user": result["needs_user"],
                 "next_action": result["next_action"],
                 "recommendation": result["recommendation"],
+                "result_commit_sha": result.get("commit_sha", ""),
                 "result_digest": digest,
                 "result_path": workspace_relative(path),
                 "result_status": result["status"],
@@ -1941,6 +2514,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 "next_action": result["next_action"],
                 "queue_status": queue_status,
                 "recommendation": result["recommendation"],
+                "commit_sha": result.get("commit_sha", ""),
                 "result_path": workspace_relative(path),
                 "result_status": result["status"],
                 "result_summary": result["summary"],
@@ -2072,6 +2646,10 @@ def approval_needed_count() -> int:
 def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a phone-friendly Gmail subject."""
 
+    if action == "canonical_auto_commit" and item:
+        return f"[route2048自動化] auto-commit完了: {item.get('commit_count', 0)}件"
+    if action == "product_worktree_integrate" and item:
+        return f"[route2048自動化] develop統合完了: {str(item.get('source_head', ''))[:12]}"
     if action == "product_worktree_sync" and item:
         return f"[route2048自動化] worktree更新: {str(item.get('source_head', ''))[:12]}"
     if action == "product_worktree_sync_blocked":
@@ -2104,6 +2682,34 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
 def notification_body(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, report: Path) -> str:
     """Return the Japanese notification body."""
 
+    if action == "canonical_auto_commit" and item:
+        commits = item.get("commits") or []
+        commit_lines = "\n".join(f"- {commit.get('group', '-')}: {str(commit.get('commit', ''))[:12]}" for commit in commits) or "- none"
+        blocked_count = item.get("blocked_count", 0)
+        return "\n\n".join(
+            [
+                "route2048 自動化が canonical checkout の安全な未コミット変更を auto-commit しました。",
+                commit_lines,
+                f"保留された高リスク/要判断の dirty entry: {blocked_count}",
+                "未コミットを直接 deploy せず、次回以降の heartbeat で worktree sync / integration / staging release を進めます。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
+    if action == "product_worktree_integrate" and item:
+        return "\n\n".join(
+            [
+                "route2048 自動化が worker の product worktree commit を develop に統合しました。",
+                "\n".join(
+                    [
+                        f"before product: {str(item.get('product_head', '-'))[:12]}",
+                        f"after develop: {str(item.get('source_head', '-'))[:12]}",
+                        f"product_ahead: {item.get('product_ahead', '-')}",
+                    ]
+                ),
+                "次回以降の heartbeat は staging release 候補を評価します。",
+                f"Report: {workspace_relative(report)}",
+            ]
+        )
     if action == "product_worktree_sync" and item:
         return "\n\n".join(
             [
@@ -2194,7 +2800,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
             [
                 "route2048 自動化は staging deploy 候補を検出しましたが、release gate で停止しました。",
                 blocker_lines,
-                "canonical checkout を clean な develop に戻すか、staging の先行 commit を整理してください。",
+                "staging の先行 commit、release target checkout、または deployctl gate を整理してください。未コミットだけなら isolated release からは除外されます。",
                 f"Report: {workspace_relative(report)}",
             ]
         )
@@ -2363,6 +2969,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
                 "worker_prompt_sha256_16": compact_digest(prompt),
             }
         dispatch_args = argparse.Namespace(
+            allow_product_commit=item.get("kind") == "legacy_finding_fix",
             allow_staging_release=item.get("kind") == "staging_release",
             approval_policy=args.approval_policy,
             display_name=item.get("display_name") or display_name_for_item(item),
@@ -2407,6 +3014,55 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             "workorder_path": workspace_relative(workorder_path),
         }
 
+    auto_status = auto_commit_status()
+    if auto_status.get("committable") and not getattr(args, "disable_auto_commit", False):
+        auto_item = {
+            "id": f"canonical-auto-commit-{compact_digest(json.dumps(auto_status.get('dirty_files', []), ensure_ascii=False, sort_keys=True))}",
+            "kind": "canonical_auto_commit",
+            "status": "pending",
+            "display_name": display_name_for_owner("control-plane", "canonical checkout auto-commit"),
+            "owner_area": "control-plane",
+            "title": "Auto-commit safe canonical checkout changes",
+            "commit_count": 0,
+            "blocked_count": len(auto_status.get("blocked_entries") or []),
+        }
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "canonical_auto_commit",
+                "auto_commit": auto_status,
+                "selected_item": auto_item,
+            }
+        auto_report = report_path("canonical-auto-commit.md")
+        auto_result = execute_auto_commit(auto_status, workspace_relative(auto_report))
+        auto_item["status"] = "committed"
+        auto_item["commits"] = auto_result["commits"]
+        auto_item["commit_count"] = len(auto_result["commits"])
+        auto_item["blocked_count"] = len(auto_status.get("blocked_entries") or [])
+        record_auto_commit("canonical_auto_commit", auto_status, auto_result)
+        write_auto_commit_report(auto_report, auto_status, auto_result)
+        notification = notify_gmail(
+            action="canonical_auto_commit",
+            item=auto_item,
+            dispatch_result=None,
+            report=auto_report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": "canonical_auto_commit",
+            "auto_commit": auto_result,
+            "notification": notification,
+            "report_path": workspace_relative(auto_report),
+            "selected_item": auto_item,
+        }
+    if auto_status.get("blocked"):
+        record_auto_commit("canonical_auto_commit_blocked_entries", auto_status)
+
     source_branch = release_config(args.deploy_env)["source_branch"]
     sync_status = product_worktree_status(source_branch)
     sync_action = product_sync_action(sync_status)
@@ -2418,6 +3074,55 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
                 "mutated": False,
                 "action": sync_action,
                 "product_worktree": sync_status,
+                "selected_item": sync_item,
+            }
+        if sync_action == "product_worktree_integrate":
+            try:
+                integration_payload = execute_product_worktree_integration(sync_status)
+            except SystemExit as exc:
+                sync_item["status"] = "blocked"
+                sync_item["blockers"] = [str(exc)]
+                record_product_worktree_sync("product_worktree_integrate_blocked", sync_status, {"blockers": sync_item["blockers"]})
+                report = write_run_report("product_worktree_integrate_blocked", sync_item, None, sync_item["blockers"])
+                notification = notify_gmail(
+                    action="product_worktree_sync_blocked",
+                    item=sync_item,
+                    dispatch_result=None,
+                    report=report,
+                    send=args.send_gmail,
+                    force=args.force_notify,
+                    to_address=args.to,
+                )
+                return {
+                    "ok": True,
+                    "mutated": True,
+                    "action": "product_worktree_integrate_blocked",
+                    "notification": notification,
+                    "product_worktree": sync_status,
+                    "report_path": workspace_relative(report),
+                    "selected_item": sync_item,
+                }
+            sync_item["status"] = "integrated"
+            sync_item["source_head"] = integration_payload["after_source_head"]
+            sync_item["product_head"] = integration_payload["after_product_head"]
+            report = write_product_integration_report(sync_action, sync_item, integration_payload)
+            notification = notify_gmail(
+                action=sync_action,
+                item=sync_item,
+                dispatch_result=None,
+                report=report,
+                send=args.send_gmail,
+                force=args.force_notify,
+                to_address=args.to,
+            )
+            return {
+                "ok": True,
+                "mutated": True,
+                "action": sync_action,
+                "integration": integration_payload,
+                "notification": notification,
+                "product_worktree": integration_payload["after"],
+                "report_path": workspace_relative(report),
                 "selected_item": sync_item,
             }
         if sync_action == "product_worktree_sync_blocked":
@@ -2556,6 +3261,17 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     notes: list[str] = []
     action = "dispatch_pending"
     if not item:
+        fix_candidate = next_fix_candidate(queue)
+        if fix_candidate:
+            item = queue_item_from_fix_candidate(fix_candidate)
+            action = "queue_and_dispatch_fix"
+            notes.append(f"Queued autonomous fix workorder from reviewed finding {fix_candidate['id']}.")
+            if not args.dry_run:
+                queue.append(item)
+                write_queue(queue)
+        else:
+            item = None
+    if not item:
         proposal = next_dispatchable_proposal(queue)
         if not proposal:
             action = "approval_needed" if approval_needed_count() else "no_op"
@@ -2607,6 +3323,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     write_json(workorder_path, workorder)
     dispatch_args = argparse.Namespace(
+        allow_product_commit=item.get("kind") == "legacy_finding_fix",
         allow_staging_release=item.get("kind") == "staging_release",
         approval_policy=args.approval_policy,
         display_name=item.get("display_name") or display_name_for_item(item),
@@ -2722,6 +3439,56 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
             "selected_item": item,
         }
 
+    if action == "product_worktree_integrate":
+        try:
+            integration_payload = execute_product_worktree_integration(status)
+        except SystemExit as exc:
+            item["status"] = "blocked"
+            item["blockers"] = [str(exc)]
+            record_product_worktree_sync("product_worktree_integrate_blocked", status, {"blockers": item["blockers"]})
+            report = write_run_report("product_worktree_integrate_blocked", item, None, item["blockers"])
+            notification = notify_gmail(
+                action="product_worktree_sync_blocked",
+                item=item,
+                dispatch_result=None,
+                report=report,
+                send=args.send_gmail,
+                force=args.force_notify,
+                to_address=args.to,
+            )
+            return {
+                "ok": True,
+                "mutated": True,
+                "action": "product_worktree_integrate_blocked",
+                "notification": notification,
+                "product_worktree": status,
+                "report_path": workspace_relative(report),
+                "selected_item": item,
+            }
+        item["status"] = "integrated"
+        item["source_head"] = integration_payload["after_source_head"]
+        item["product_head"] = integration_payload["after_product_head"]
+        report = write_product_integration_report(action, item, integration_payload)
+        notification = notify_gmail(
+            action=action,
+            item=item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": action,
+            "integration": integration_payload,
+            "notification": notification,
+            "product_worktree": integration_payload["after"],
+            "report_path": workspace_relative(report),
+            "selected_item": item,
+        }
+
     sync_payload = execute_product_worktree_sync(status)
     item["status"] = "synced"
     item["synced_product_head"] = sync_payload["after_product_head"]
@@ -2755,11 +3522,61 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
+    """Run only the canonical checkout auto-commit lane."""
+
+    status = auto_commit_status()
+    item = {
+        "id": f"canonical-auto-commit-{compact_digest(json.dumps(status.get('dirty_files', []), ensure_ascii=False, sort_keys=True))}",
+        "kind": "canonical_auto_commit",
+        "status": "pending" if status.get("committable") else "current",
+        "display_name": display_name_for_owner("control-plane", "canonical checkout auto-commit"),
+        "owner_area": "control-plane",
+        "title": "Auto-commit safe canonical checkout changes",
+        "commit_count": 0,
+        "blocked_count": len(status.get("blocked_entries") or []),
+    }
+    if args.dry_run or not status.get("committable"):
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "canonical_auto_commit" if status.get("committable") else "canonical_auto_commit_current",
+            "auto_commit": status,
+            "selected_item": item,
+        }
+    auto_report = report_path("canonical-auto-commit.md")
+    result = execute_auto_commit(status, workspace_relative(auto_report))
+    item["status"] = "committed"
+    item["commits"] = result["commits"]
+    item["commit_count"] = len(result["commits"])
+    item["blocked_count"] = len(status.get("blocked_entries") or [])
+    record_auto_commit("canonical_auto_commit", status, result)
+    write_auto_commit_report(auto_report, status, result)
+    notification = notify_gmail(
+        action="canonical_auto_commit",
+        item=item,
+        dispatch_result=None,
+        report=auto_report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
+    return {
+        "ok": True,
+        "mutated": True,
+        "action": "canonical_auto_commit",
+        "auto_commit": result,
+        "notification": notification,
+        "report_path": workspace_relative(auto_report),
+        "selected_item": item,
+    }
+
+
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with legacy-import, product-sync, release-status, run-once, worker-dispatch, or worker-sync")
+    if args.command not in {"auto-commit", "legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-sync, release-status, run-once, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -2802,7 +3619,14 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     requested_display_name = str(args.display_name or "").strip()
     display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(owner_area)
     allow_staging_release = bool(getattr(args, "allow_staging_release", False))
-    prompt = build_worker_prompt(args.prompt, done_token, display_name=display_name, allow_staging_release=allow_staging_release)
+    allow_product_commit = bool(getattr(args, "allow_product_commit", False))
+    prompt = build_worker_prompt(
+        args.prompt,
+        done_token,
+        display_name=display_name,
+        allow_staging_release=allow_staging_release,
+        allow_product_commit=allow_product_commit,
+    )
     argv = build_codex_argv(
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
         sandbox=args.sandbox,
@@ -2822,6 +3646,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "codex_cd": codex_cd_arg(),
         "dry_run": args.dry_run,
         "allow_staging_release": allow_staging_release,
+        "allow_product_commit": allow_product_commit,
     }
     if args.dry_run:
         return {"ok": True, "mutated": False, "dispatch": dispatch}
@@ -2919,6 +3744,7 @@ def validate() -> dict[str, Any]:
     active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
     release_payload = release_status("staging") if CANONICAL_PRODUCT_ROOT.exists() else {}
     product_sync_payload = product_worktree_status("develop") if CANONICAL_PRODUCT_ROOT.exists() and PRODUCT_ROOT.exists() else {}
+    auto_commit_payload = auto_commit_status() if CANONICAL_PRODUCT_ROOT.exists() else {}
     return {
         "ok": not missing,
         "control_root": str(CONTROL_ROOT),
@@ -2932,6 +3758,7 @@ def validate() -> dict[str, Any]:
         "workers": len(workers.get("workers", [])),
         "active_workers": len(active_workers),
         "product_worktree": product_sync_payload,
+        "auto_commit": auto_commit_payload,
         "release": release_payload,
     }
 
@@ -2940,7 +3767,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "auto-commit", "legacy-import", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -2960,9 +3787,13 @@ def main() -> int:
     parser.add_argument("--to", default="")
     parser.add_argument("--deploy-env", choices=sorted(RELEASE_ENV_CONFIG), default="staging")
     parser.add_argument("--allow-staging-deploy", action="store_true")
+    parser.add_argument("--disable-auto-commit", action="store_true")
+    parser.add_argument("--allow-product-commit", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
-    if args.command == "legacy-import":
+    if args.command == "auto-commit":
+        payload = auto_commit_command(args)
+    elif args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
     elif args.command == "product-sync":
         payload = product_sync_command(args)

@@ -215,11 +215,36 @@
             "state_db_updated": true
           },
           "workorder_id": "legacy-import-worker_revalidate_low-20260521-project-plan-recompute-failures-silent"
+        },
+        {
+          "allow_product_commit": false,
+          "allow_staging_release": false,
+          "codex_cd": "codex-automation",
+          "command": "codex -C codex-automation -s workspace-write -a never --no-alt-screen resume 019e55ab-1985-74b2-be72-809bba58dd31 <tui-paste sha256_16=baa8ac53f2898b9b>",
+          "cwd": ".",
+          "dispatched_at": "2026-05-24T15:05:05+09:00",
+          "display_name": "route2048 / worker: main / artifact enrichment uses direct unmetered Ope...",
+          "done_token": "CODEX_WORKER_TURN_COMPLETE:legacy-import-worker_revalidate_medium-20260521-artifact-enrichment-direct-openai-unmetered",
+          "dry_run": false,
+          "duration_seconds": 263.121,
+          "mode": "resume",
+          "output_bytes": 1056337,
+          "owner_area": "main",
+          "prompt_sha256_16": "baa8ac53f2898b9b",
+          "session_id": "019e55ab-1985-74b2-be72-809bba58dd31",
+          "thread_registration": {
+            "display_name": "route2048 / worker: main / artifact enrichment uses direct unmetered Ope...",
+            "ok": true,
+            "session_id": "019e55ab-1985-74b2-be72-809bba58dd31",
+            "session_index_appended": true,
+            "state_db_updated": true
+          },
+          "workorder_id": "legacy-import-worker_revalidate_medium-20260521-artifact-enrichment-direct-openai-unmetered"
         }
       ],
-      "display_name": "route2048 / worker: main / project plan recompute failures are silently...",
-      "last_dispatch_at": "2026-05-24T01:33:53+09:00",
-      "last_workorder_id": "legacy-import-worker_revalidate_low-20260521-project-plan-recompute-failures-silent",
+      "display_name": "route2048 / worker: main / artifact enrichment uses direct unmetered Ope...",
+      "last_dispatch_at": "2026-05-24T15:05:05+09:00",
+      "last_workorder_id": "legacy-import-worker_revalidate_medium-20260521-artifact-enrichment-direct-openai-unmetered",
       "owner_area": "main",
       "session_id": "019e55ab-1985-74b2-be72-809bba58dd31",
       "source": "cli",

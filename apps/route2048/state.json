@@ -14,7 +14,7 @@
   "last_gmail_notification_at": "2026-05-23T17:27:53+09:00",
   "last_manual_run_at": "2026-05-23T17:27:53+09:00",
   "last_operational_e2e_at": "2026-05-23T17:04:49+09:00",
-  "last_product_worktree_sync_at": "2026-05-24T01:37:34+09:00",
+  "last_product_worktree_sync_at": "2026-05-24T15:09:39+09:00",
   "last_release_lane_update_at": "2026-05-24T01:08:11+09:00",
   "last_reset_archive": "codex-automation/.archive/20260522-180432",
   "last_runtime_thread_retarget_at": "2026-05-23T17:13:55+09:00",
@@ -23,18 +23,16 @@
   "legacy_policy": "retired_heartbeats_deleted_gmail_approval_retired",
   "product_root": "codex-automation/.worktrees/route2048",
   "product_worktree_sync": {
-    "action": "product_worktree_sync",
-    "after_product_head": "52526c409961408e50f680ed995cb9fa7f4deea2",
-    "at": "2026-05-24T01:37:34+09:00",
-    "before_product_head": "f7db7e8219819107357c1896bfa19904c5cb283d",
+    "action": "product_worktree_current",
+    "at": "2026-05-24T15:09:39+09:00",
     "blocked": false,
     "blockers": [],
-    "canonical_head": "52526c409961408e50f680ed995cb9fa7f4deea2",
+    "canonical_head": "b15db319069fe1a2a397f466417f28e3bfbe5935",
     "product_ahead": 0,
-    "product_head": "52526c409961408e50f680ed995cb9fa7f4deea2",
+    "product_head": "b15db319069fe1a2a397f466417f28e3bfbe5935",
     "source_ahead": 0,
     "source_branch": "develop",
-    "source_head": "52526c409961408e50f680ed995cb9fa7f4deea2"
+    "source_head": "b15db319069fe1a2a397f466417f28e3bfbe5935"
   },
   "release_lane": {
     "canonical_branch": "develop",
@@ -44,6 +42,6 @@
     "staging_release_ref": "staging"
   },
   "status": "active_control_plane_heartbeat",
-  "updated_at": "2026-05-24T01:37:34+09:00",
+  "updated_at": "2026-05-24T15:09:39+09:00",
   "worker_dispatch_mode": "manual_tui_paste_with_title_registration"
 }
