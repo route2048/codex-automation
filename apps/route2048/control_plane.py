@@ -120,6 +120,9 @@ RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
+RETENTION_REPORT_KEEP_DAYS = 14
+RETENTION_WORKER_RUN_KEEP_DAYS = 7
+RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
 RISK_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
 EFFORT_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
 DEFAULT_WORKER_LANE_BY_OWNER = {
@@ -2510,7 +2513,7 @@ def reviewed_fix_candidates(queue: list[dict[str, Any]], excluded_routing_keys: 
     candidates = [
         enrich_item_worker_routing(dict(item))
         for item in queue
-        if item.get("kind") == "legacy_finding_import"
+        if item.get("kind") in {"legacy_finding_import", "discovery_scan"}
         and item.get("status") == "reviewed"
         and item.get("next_action") == "fix_with_worker"
         and str(item.get("id")) not in existing_fix_sources
@@ -3100,7 +3103,8 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 "- Read the workorder JSON first, then inspect only source, tests, docs, and reports needed for this owner area.",
                 "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
                 "- Your only allowed write is exactly one result JSON file at the Result file path.",
-                "- If you find a new problem, explain it naturally for the operator and use status `discovery_findings`, recommendation `ask_user`, next_action `ask_user`, needs_user true.",
+                "- If you find a new problem that is small, local, low/medium risk, has focused verification, and does not require a product/security/auth/payments/deploy/DB/provider/dependency/secret/UX decision, use status `safe_fix_candidate`, recommendation `safe_fix_candidate`, next_action `fix_with_worker`, needs_user false.",
+                "- If the new problem needs human judgment, explain it naturally for the operator and use status `discovery_findings`, recommendation `ask_user`, next_action `ask_user`, needs_user true.",
                 "- If no new credible issue is found, use status `discovery_no_findings`, recommendation `no_action`, next_action `no_action`, needs_user false.",
                 "- If more focused investigation is needed before a claim is credible, use status `needs_more_investigation`, recommendation `more_investigation`, next_action `requeue_investigation`.",
                 "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
@@ -3770,6 +3774,9 @@ def normalize_worker_result(payload: dict[str, Any], *, expected_workorder_id: s
 def result_paths_for_sync(args: argparse.Namespace) -> list[Path]:
     """Resolve result files selected by worker-sync."""
 
+    result_files = getattr(args, "result_files", None)
+    if result_files:
+        return [resolve_control_path(str(result_file)) for result_file in result_files]
     if args.result_file:
         return [resolve_control_path(args.result_file)]
     if args.workorder_id:
@@ -3786,17 +3793,26 @@ def find_queue_item_index(queue: list[dict[str, Any]], workorder_id: str) -> int
     return None
 
 
-def next_unsynced_result_path(queue: list[dict[str, Any]]) -> Path | None:
-    """Return the first worker result path that still needs state sync."""
+def unsynced_result_paths(queue: list[dict[str, Any]]) -> list[Path]:
+    """Return worker result paths that still need state sync."""
 
+    paths: list[Path] = []
     for path in sorted(WORKORDERS_ROOT.glob("*.result.json")):
         result = normalize_worker_result(read_json(path))
         item_index = find_queue_item_index(queue, result["workorder_id"])
         if item_index is None:
-            return path
+            paths.append(path)
+            continue
         if queue[item_index].get("result_digest") != result_digest(result):
-            return path
-    return None
+            paths.append(path)
+    return paths
+
+
+def next_unsynced_result_path(queue: list[dict[str, Any]]) -> Path | None:
+    """Return the first worker result path that still needs state sync."""
+
+    paths = unsynced_result_paths(queue)
+    return paths[0] if paths else None
 
 
 def validate_sync_result_path(path: Path, workorder_id: str, *, dry_run: bool) -> None:
@@ -3868,6 +3884,44 @@ def write_worker_sync_report(synced: list[dict[str, Any]], skipped: list[dict[st
         lines.append("- none")
     write_text(path, "\n".join(lines) + "\n")
     return path
+
+
+def worker_sync_notification_item(sync_payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a human-facing notification item for one or many synced results."""
+
+    synced = sync_payload.get("synced") or []
+    if not synced:
+        return None
+    if len(synced) == 1:
+        return synced[0]
+
+    needs_user_count = len([item for item in synced if item.get("queue_status") == "needs_user"])
+    committed_count = len([item for item in synced if item.get("queue_status") == "commit_ready"])
+    close_count = len([item for item in synced if item.get("queue_status") == "close_candidate"])
+    reviewed_count = len([item for item in synced if item.get("queue_status") == "reviewed"])
+    digest = compact_digest("|".join(str(item.get("result_digest") or item.get("workorder_id") or "") for item in synced))
+    lines = [
+        f"worker result を {len(synced)} 件まとめて取り込みました。",
+    ]
+    if needs_user_count:
+        lines.append(f"人間の判断が必要なものが {needs_user_count} 件あります。")
+    if committed_count:
+        lines.append(f"worktree 統合待ちの修正結果が {committed_count} 件あります。")
+    if reviewed_count:
+        lines.append(f"自動修正候補として扱えるものが {reviewed_count} 件あります。")
+    if close_count:
+        lines.append(f"閉じられそうな候補が {close_count} 件あります。")
+    lines.append("詳細は control-plane の判断 digest に反映しています。")
+    return {
+        "display_name": "route2048 / control-plane / worker result sync",
+        "id": f"worker-sync-batch-{digest}",
+        "kind": "worker_sync_batch",
+        "queue_status": "needs_user" if needs_user_count else "synced",
+        "result_digest": digest,
+        "result_user_message_ja": "\n".join(lines),
+        "synced_count": len(synced),
+        "title": f"Worker result sync batch ({len(synced)})",
+    }
 
 
 def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
@@ -4114,6 +4168,11 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
     if action == "product_worktree_sync_blocked":
         return "[route2048自動化] worktree更新保留: 要確認"
     if action == "worker_sync" and item:
+        if item.get("kind") == "worker_sync_batch":
+            count = int(item.get("synced_count") or 0)
+            if item.get("queue_status") == "needs_user":
+                return f"[route2048自動化] worker結果 {count}件: 判断あり"
+            return f"[route2048自動化] worker結果 {count}件取り込み"
         display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
         if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
             if item.get("queue_status") == "deployed":
@@ -4209,6 +4268,7 @@ def build_control_plane_digest() -> dict[str, Any]:
     excluded_routing_keys = unavailable_worker_routing_keys(workers)
     proposals = build_legacy_import_proposals(read_legacy_findings())
     queued_ids = {str(item.get("id")) for item in queue}
+    pending_result_paths = unsynced_result_paths(queue)
     waiting_queue_items = [item for item in queue if item.get("status") == "needs_user"]
     close_candidates = [item for item in queue if item.get("status") == "close_candidate"]
     active_discoveries = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") in {"pending", "dispatched", "result_requested"}]
@@ -4227,12 +4287,15 @@ def build_control_plane_digest() -> dict[str, Any]:
         for proposal in dispatchable_proposals
         if item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
     ]
+    fix_candidates = reviewed_fix_candidates(queue, excluded_routing_keys)
     next_discovery = next_discovery_candidate(queue, excluded_routing_keys)
     return {
         "counts": {
             "queue_items": len(queue),
+            "unsynced_worker_results": len(pending_result_paths),
             "waiting_queue_items": len(waiting_queue_items),
             "close_candidates": len(close_candidates),
+            "safe_fix_candidates_unblocked": len(fix_candidates),
             "approval_needed_legacy": len(approval_proposals),
             "dispatchable_legacy_unqueued": len(dispatchable_proposals),
             "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
@@ -4241,6 +4304,7 @@ def build_control_plane_digest() -> dict[str, Any]:
             "waiting_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]),
             "running_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == "running"]),
         },
+        "unsynced_worker_results": [workspace_relative(path) for path in pending_result_paths],
         "excluded_routing_keys": sorted(excluded_routing_keys),
         "excluded_owner_areas": sorted(excluded_routing_keys),
         "waiting_queue_items": [
@@ -4280,6 +4344,16 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "summary": proposal_issue_summary(proposal),
             }
             for proposal in dispatchable_proposals
+        ],
+        "safe_fix_candidates": [
+            {
+                "id": item.get("id"),
+                "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "worker_lane": item.get("dispatch_worker_lane"),
+                "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "summary": queue_issue_summary(item),
+            }
+            for item in fix_candidates
         ],
         "close_candidates": [
             {
@@ -4325,6 +4399,8 @@ def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
     next_discovery = digest.get("next_discovery") or {}
     return [
         str(counts.get("waiting_queue_items", 0)),
+        str(counts.get("unsynced_worker_results", 0)),
+        str(counts.get("safe_fix_candidates_unblocked", 0)),
         str(counts.get("approval_needed_legacy", 0)),
         str(counts.get("dispatchable_legacy_unqueued", 0)),
         str(counts.get("active_discoveries", 0)),
@@ -4342,10 +4418,14 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
         "## Current Digest",
         "",
         (
+            f"- 未同期worker結果: {counts.get('unsynced_worker_results', 0)}件"
+            f" / 自動修正候補: {counts.get('safe_fix_candidates_unblocked', 0)}件"
+            f" / 実行中worker: {counts.get('running_workers', 0)}件"
+        ),
+        (
             f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
             f" / legacy承認待ち: {counts.get('approval_needed_legacy', 0)}件"
             f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
-            f" / 実行中worker: {counts.get('running_workers', 0)}件"
         ),
         f"- 新規探索の次候補: {(digest.get('next_discovery') or {}).get('title') or 'なし'}",
         "",
@@ -4358,6 +4438,15 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
             lines.append(f"- {item['summary']}")
         if len(waiting_items) > item_limit:
             lines.append(f"- ...他 {len(waiting_items) - item_limit} 件")
+    else:
+        lines.append("- なし")
+    fix_items = digest.get("safe_fix_candidates", [])
+    lines.extend(["", "### 自動修正に回せる候補", ""])
+    if fix_items:
+        for item in fix_items[:item_limit]:
+            lines.append(f"- {item['summary']}")
+        if len(fix_items) > item_limit:
+            lines.append(f"- ...他 {len(fix_items) - item_limit} 件")
     else:
         lines.append("- なし")
     lines.extend(["", "### まだ調査前または承認なしでは触れない候補", ""])
@@ -4397,11 +4486,19 @@ def control_plane_digest_text(*, item_limit: int = 5) -> str:
     counts = digest.get("counts") or {}
     lines = [
         (
-            f"現在の見取り図: worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
+            f"現在の見取り図: 未同期worker結果 {counts.get('unsynced_worker_results', 0)}件、"
+            f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
+            f"worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
         )
     ]
+    if counts.get("unsynced_worker_results", 0):
+        lines.append("次回最優先: 完了済み worker result をまとめて queue に取り込みます。")
+    fix_items = digest.get("safe_fix_candidates", [])
+    if fix_items:
+        lines.append("自動修正に回せる主な候補:")
+        lines.extend(f"- {item['summary']}" for item in fix_items[:item_limit])
     waiting_items = digest.get("waiting_queue_items", [])
     if waiting_items:
         lines.append("worker確認済みの主な問題:")
@@ -4445,7 +4542,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 sync_count += 1
         parts: list[str] = []
         if result_count:
-            parts.append(f"worker result を {result_count} 件取り込み")
+            parts.append(f"worker result {result_count} 件の取り込み")
         if result_request_count:
             parts.append(f"不足している result JSON を {result_request_count} 件依頼")
         if commit_count:
@@ -4792,22 +4889,24 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         write_queue(queue)
     if workers_changed and not args.dry_run:
         write_json(WORKERS_PATH, refresh_payload["workers"])
-    unsynced_result_path = next_unsynced_result_path(queue)
-    if unsynced_result_path:
+    unsynced_paths = unsynced_result_paths(queue)
+    if unsynced_paths:
         sync_args = argparse.Namespace(
             dry_run=args.dry_run,
             force_sync=False,
-            result_file=str(unsynced_result_path),
+            result_file=None,
+            result_files=[str(path) for path in unsynced_paths],
             workorder_id=None,
             write_report=not args.dry_run,
         )
         sync_payload = worker_sync(sync_args)
+        notification_item = worker_sync_notification_item(sync_payload)
         if args.dry_run:
             return {
                 "ok": True,
                 "mutated": False,
                 "action": "worker_sync",
-                "result_path": workspace_relative(unsynced_result_path),
+                "result_paths": [workspace_relative(path) for path in unsynced_paths],
                 "sync": sync_payload,
             }
         report = resolve_control_path(sync_payload["report_path"]) if sync_payload.get("report_path") else write_worker_sync_report(
@@ -4815,10 +4914,9 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             sync_payload["skipped"],
             sync_payload["missing"],
         )
-        item = sync_payload["synced"][0] if sync_payload["synced"] else None
         notification = notify_gmail(
             action="worker_sync",
-            item=item,
+            item=notification_item,
             dispatch_result=None,
             report=report,
             send=args.send_gmail,
@@ -5643,8 +5741,8 @@ def product_auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
 def validate_flag_combination(args: argparse.Namespace) -> None:
     """Fail fast for unsupported CLI flag combinations."""
 
-    if args.command not in {"auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
-        raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-auto-commit, product-sync, release-status, run-once, worker-dispatch, or worker-sync")
+    if args.command not in {"auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-dispatch", "worker-sync"} and args.dry_run:
+        raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-auto-commit, product-sync, release-status, retention, run-once, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
     if args.command == "legacy-import" and not args.dry_run:
@@ -5937,11 +6035,139 @@ def digest_command() -> dict[str, Any]:
     }
 
 
+def path_age_days(path: Path) -> float:
+    """Return file age in local days."""
+
+    return max(0.0, (time.time() - path.stat().st_mtime) / 86400)
+
+
+def retention_candidate(path: Path, *, kind: str, keep_days: int, reason: str) -> dict[str, Any] | None:
+    """Return a retention candidate when a file is older than its keep window."""
+
+    if not path.is_file():
+        return None
+    age_days = path_age_days(path)
+    if age_days < keep_days:
+        return None
+    return {
+        "age_days": round(age_days, 2),
+        "kind": kind,
+        "keep_days": keep_days,
+        "path": workspace_relative(path),
+        "reason": reason,
+    }
+
+
+def retention_candidates() -> list[dict[str, Any]]:
+    """Return non-destructive archive candidates for generated runtime artifacts."""
+
+    candidates: list[dict[str, Any]] = []
+    for path in sorted(REPORTS_ROOT.rglob("*.md")):
+        candidate = retention_candidate(
+            path,
+            kind="report",
+            keep_days=RETENTION_REPORT_KEEP_DAYS,
+            reason="old control-plane report; keep recent reports in place and archive historical noise",
+        )
+        if candidate:
+            candidates.append(candidate)
+    for path in sorted(WORKER_RUNS_ROOT.glob("*")):
+        candidate = retention_candidate(
+            path,
+            kind="worker_run",
+            keep_days=RETENTION_WORKER_RUN_KEEP_DAYS,
+            reason="old detached worker runner metadata/log/result file",
+        )
+        if candidate:
+            candidates.append(candidate)
+    return candidates
+
+
+def write_retention_report(candidates: list[dict[str, Any]], archived: list[dict[str, Any]], *, applied: bool) -> Path:
+    """Write a report for runtime retention inspection or archive application."""
+
+    path = report_path("runtime-retention.md")
+    lines = [
+        "# Runtime Retention",
+        "",
+        f"Date: {now_iso()}",
+        f"Applied: {applied}",
+        "",
+        "## Summary",
+        "",
+        f"- candidates: {len(candidates)}",
+        f"- archived: {len(archived)}",
+        f"- archive_root: {workspace_relative(RETENTION_ARCHIVE_ROOT)}",
+        "",
+        "## Candidates",
+        "",
+    ]
+    if candidates:
+        for item in candidates:
+            lines.append(f"- {item['path']} ({item['kind']}, age {item['age_days']}d, keep {item['keep_days']}d): {item['reason']}")
+    else:
+        lines.append("- none")
+    lines.extend(["", "## Archived", ""])
+    if archived:
+        for item in archived:
+            lines.append(f"- {item['source']} -> {item['destination']}")
+    else:
+        lines.append("- none")
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
+def archive_retention_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Move retention candidates into the codex-automation archive tree."""
+
+    batch_root = RETENTION_ARCHIVE_ROOT / dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    archived: list[dict[str, Any]] = []
+    for item in candidates:
+        source = WORKSPACE_ROOT / str(item["path"])
+        if not source.exists():
+            continue
+        try:
+            relative = source.relative_to(AUTOMATION_ROOT)
+        except ValueError:
+            relative = Path(source.name)
+        destination = batch_root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(destination))
+        archived.append(
+            {
+                "source": workspace_relative(source),
+                "destination": workspace_relative(destination),
+                "kind": item["kind"],
+            }
+        )
+    return archived
+
+
+def retention_command(args: argparse.Namespace) -> dict[str, Any]:
+    """Inspect or archive old generated control-plane artifacts."""
+
+    candidates = retention_candidates()
+    apply_retention = bool(getattr(args, "apply_retention", False)) and not args.dry_run
+    archived = archive_retention_candidates(candidates) if apply_retention and candidates else []
+    report = write_retention_report(candidates, archived, applied=apply_retention) if apply_retention else None
+    return {
+        "ok": True,
+        "mutated": bool(archived),
+        "action": "retention_archive" if archived else "retention_status",
+        "archive_root": workspace_relative(RETENTION_ARCHIVE_ROOT),
+        "archived": archived,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+        "dry_run": args.dry_run or not bool(getattr(args, "apply_retention", False)),
+        "report_path": workspace_relative(report) if report else None,
+    }
+
+
 def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "auto-commit", "digest", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "auto-commit", "digest", "legacy-import", "product-auto-commit", "product-sync", "release-status", "retention", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -5970,6 +6196,7 @@ def main() -> int:
     parser.add_argument("--max-worker-dispatches", type=int, default=3)
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
+    parser.add_argument("--apply-retention", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":
@@ -5985,6 +6212,8 @@ def main() -> int:
     elif args.command == "release-status":
         payload = release_status(args.deploy_env)
         payload["mutated"] = False
+    elif args.command == "retention":
+        payload = retention_command(args)
     elif args.command == "run-once":
         payload = control_run_once(args)
     elif args.command == "worker-dispatch":

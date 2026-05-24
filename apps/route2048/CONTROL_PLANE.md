@@ -52,9 +52,10 @@ not in the first human-facing paragraph.
 
 1. Read this file, `state.json`, `queue.jsonl`, and `workers/registry.json`.
 2. Inspect legacy findings and reports only as input data.
-3. Refresh detached worker runner state from `workers/runs/`, then sync pending
-   worker results. A heartbeat may take several short state-management steps in
-   sequence instead of stopping after the first one.
+3. Refresh detached worker runner state from `workers/runs/`, then sync all
+   pending worker result JSON files in one short step. A heartbeat may take
+   several short state-management steps in sequence instead of stopping after
+   the first one.
 4. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
@@ -70,7 +71,10 @@ not in the first human-facing paragraph.
 12. If no legacy revalidation or safe fix candidate can run, dispatch a
    read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
-   files.
+   files. If a discovery result is clearly small, local, low/medium risk, and
+   has focused verification without product/security/auth/payments/deploy/DB/
+   provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
+   so the control plane can schedule an autonomous fix worker.
 13. Reuse an existing idle worker session when the validated conflict key
    matches.
 14. Create a new worker session only when there is no matching idle worker for
@@ -95,6 +99,18 @@ Manual digest preview:
 ```bash
 python3 apps/route2048/control_plane.py digest --json
 ```
+
+Manual runtime-retention preview:
+
+```bash
+python3 apps/route2048/control_plane.py retention --json
+python3 apps/route2048/control_plane.py retention --apply-retention --json
+```
+
+Retention is non-destructive by design: applying it moves old generated reports
+and detached worker runner artifacts under `codex-automation/.archive/` instead
+of deleting them. The normal heartbeat surfaces retention pressure through
+reports and self-review, but broad cleanup still stays explicit.
 
 By default, worker dispatch is asynchronous and a run may take up to eight short
 management actions before stopping. It may also start up to three independent
@@ -156,7 +172,9 @@ legacy revalidation or discovery.
 Safe fix batching is lane-aware. Different `conflict_key` values may run in
 parallel. The same lane remains serialized, but multiple lightweight findings
 may be put into one fix workorder when they share the same worker lane and
-focused verification fingerprint.
+focused verification fingerprint. Reviewed `legacy_finding_import` items and
+read-only discovery results that explicitly return `safe_fix_candidate` can both
+feed the autonomous fix lane.
 
 Manual product worktree sync/status run:
 
