@@ -23,8 +23,8 @@ promotion or merge tasks only.
 
 One central heartbeat owns scheduling, triage, worker routing, and notification.
 Worker sessions do focused investigation or implementation in Codex CLI
-sessions. The relationship between owner areas and worker sessions is tracked
-in `workers/registry.json`.
+sessions. The relationship between owner areas, worker lanes, conflict keys,
+and worker sessions is tracked in `workers/registry.json`.
 
 Thread roles:
 
@@ -68,11 +68,13 @@ not in the first human-facing paragraph.
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
 12. If no legacy revalidation or safe fix candidate can run, dispatch a
-   read-only `discovery_scan` worker for a non-blocked owner area. Discovery
+   read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
    files.
-13. Reuse an existing idle worker session when the owner area matches.
-14. Create a new worker session only when there is no matching idle worker.
+13. Reuse an existing idle worker session when the validated conflict key
+   matches.
+14. Create a new worker session only when there is no matching idle worker for
+   that conflict key.
 15. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread.
@@ -170,12 +172,36 @@ fix candidates continue.
 
 When all safe legacy revalidation/fix lanes are exhausted or blocked by waiting
 workers, the control plane may queue a read-only `discovery_scan`. Discovery
-areas currently rotate across `runtime`, `deploy`, `main`, `client`,
-`payments`, and `docs`, skipping owner areas that already have a running or
-`waiting_for_user` worker. A discovery worker must avoid duplicating known
-problem titles, inspect only the focused owner-area paths, and write a result
-JSON. New credible problems are surfaced as natural Japanese operator messages
-instead of hidden-only files.
+lanes currently rotate across `runtime-session-orchestration`,
+`deploy-release-contract`, `main-agent-runtime`, `main-quota-usage`,
+`main-chat-artifacts`, `client-app-routes`, `client-native-shell`,
+`payments-plan-billing`, and `docs-operator-contract`. A discovery worker must
+avoid duplicating known problem titles, inspect only the focused lane paths,
+and write a result JSON. New credible problems are surfaced as natural Japanese
+operator messages instead of hidden-only files.
+
+## Worker Lanes
+
+`owner_area` is a broad product area. It is not the worker reuse key anymore.
+The scheduler derives a validated `dispatch_worker_lane` and catalog-backed
+`conflict_key` for each queue item before dispatch. Workers are reused and
+blocked by `conflict_key`, so separate `main` lanes can run in parallel while
+the same lane stays serialized.
+
+Current lane examples:
+
+- `main-agent-runtime` -> `main/agent-runtime`
+- `main-quota-usage` -> `main/quota-usage`
+- `main-chat-artifacts` -> `main/chat-artifacts`
+- `client-app-routes` -> `client/app-routes`
+- `client-native-shell` -> `client/native-shell`
+- `payments-plan-billing` -> `payments/plan-billing`
+
+The LLM may suggest a lane through queue/workorder metadata, but the
+control-plane only accepts lanes from its allowlist and only when the lane
+belongs to the item owner area. If no lane is present, the control-plane
+deterministically infers one from known path prefixes and keywords, then falls
+back to the owner area's default lane.
 
 ## Release Lane
 
@@ -222,11 +248,11 @@ This keeps worker transcripts as `source:"cli"` sessions so they can be resumed
 like hand-started CLI conversations.
 
 ```bash
-python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --prompt <prompt>
-python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --prompt <prompt>
+python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --worker-lane <lane> --prompt <prompt>
+python3 apps/route2048/control_plane.py worker-dispatch --owner-area <area> --worker-lane <lane> --prompt <prompt>
 ```
 
-The second dispatch reuses an idle worker when the owner area matches. The
+The second dispatch reuses an idle worker when the lane conflict key matches. The
 control-plane helper wraps the worker prompt with safety boundaries and a
 completion sentinel, starts a detached runner under `workers/runs/`, and then
 stops without waiting for worker completion. The runner starts

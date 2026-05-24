@@ -119,9 +119,171 @@ RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
+DEFAULT_WORKER_LANE_BY_OWNER = {
+    "client": "client-app-routes",
+    "control-plane": "control-plane",
+    "deploy": "deploy-release-contract",
+    "docs": "docs-operator-contract",
+    "git": "git-hygiene",
+    "main": "main-api-contracts",
+    "payments": "payments-plan-billing",
+    "release": "release-staging",
+    "runtime": "runtime-session-orchestration",
+}
+WORKER_LANES = (
+    {
+        "id": "runtime-session-orchestration",
+        "owner_area": "runtime",
+        "conflict_key": "runtime/session-orchestration",
+        "label": "runtime session orchestration",
+        "paths": ["container/session-orchestrator", "container/session-runtime", "container/main/api/v1/app/src/app/services/agent_runtime"],
+        "keywords": ["runtime", "session", "orchestrator", "job state", "agent runtime"],
+    },
+    {
+        "id": "deploy-release-contract",
+        "owner_area": "deploy",
+        "conflict_key": "deploy/release-contract",
+        "label": "deploy release contract",
+        "paths": ["deploy", "reports", "container"],
+        "keywords": ["deploy", "release", "staging", "provider", "manifest", "fly", "cloudfront", "api gateway"],
+    },
+    {
+        "id": "main-agent-runtime",
+        "owner_area": "main",
+        "conflict_key": "main/agent-runtime",
+        "label": "main agent runtime",
+        "paths": [
+            "container/main/api/v1/app/src/app/routers/agent_runtime",
+            "container/main/api/v1/app/src/app/services/agent_runtime",
+            "container/main/api/v1/app/src/app/services/worker_dispatch",
+            "container/main/api/v1/app/tests/contract/runtime",
+        ],
+        "keywords": ["agent runtime", "runtime", "session", "worker_dispatch", "copilot", "launch"],
+    },
+    {
+        "id": "main-chat-artifacts",
+        "owner_area": "main",
+        "conflict_key": "main/chat-artifacts",
+        "label": "main chat and artifacts",
+        "paths": [
+            "container/main/api/v1/app/src/app/routers/chat",
+            "container/main/api/v1/app/src/app/routers/chat_api",
+            "container/main/api/v1/app/src/app/routers/artifacts",
+            "container/main/api/v1/app/src/app/services/chat_api",
+            "container/main/api/v1/app/src/app/services/artifacts",
+            "container/main/api/v1/app/src/app/services/llm",
+            "container/main/api/v1/app/tests/contract/chat",
+        ],
+        "keywords": ["chat", "artifact", "llm", "stream", "message", "conversation"],
+    },
+    {
+        "id": "main-quota-usage",
+        "owner_area": "main",
+        "conflict_key": "main/quota-usage",
+        "label": "main quota and usage",
+        "paths": [
+            "container/main/api/v1/app/src/app/routers/usage",
+            "container/main/api/v1/app/src/app/routers/plan",
+            "container/main/api/v1/app/src/app/routers/user",
+            "container/main/api/v1/app/src/app/services/projects",
+            "container/main/api/v1/app/src/shared",
+        ],
+        "keywords": ["quota", "usage", "limit", "plan", "entitlement", "subscription"],
+    },
+    {
+        "id": "main-projects-sources",
+        "owner_area": "main",
+        "conflict_key": "main/projects-sources",
+        "label": "main projects and sources",
+        "paths": [
+            "container/main/api/v1/app/src/app/routers/projects",
+            "container/main/api/v1/app/src/app/routers/sources",
+            "container/main/api/v1/app/src/app/routers/discover",
+            "container/main/api/v1/app/src/app/services/projects",
+            "container/main/api/v1/app/src/app/services/sources",
+            "container/main/api/v1/app/src/app/services/discover",
+            "container/main/api/v1/app/src/app/services/planning",
+        ],
+        "keywords": ["project", "source", "discover", "planning", "snapshot", "skill"],
+    },
+    {
+        "id": "main-api-contracts",
+        "owner_area": "main",
+        "conflict_key": "main/api-contracts",
+        "label": "main API contracts",
+        "paths": ["container/main/api/v1/app/src/app/routers", "container/main/api/v1/app/src/app/services", "container/shared"],
+        "keywords": ["main", "api", "contract", "router", "schema", "response"],
+    },
+    {
+        "id": "client-native-shell",
+        "owner_area": "client",
+        "conflict_key": "client/native-shell",
+        "label": "client native shell",
+        "paths": ["client/src-tauri"],
+        "keywords": ["tauri", "desktop", "native", "ios", "android", "icon", "updater"],
+    },
+    {
+        "id": "client-public-site",
+        "owner_area": "client",
+        "conflict_key": "client/public-site",
+        "label": "client public site",
+        "paths": ["client/src/app/(public)", "client/src/public"],
+        "keywords": ["public", "landing", "legal", "marketing", "localized"],
+    },
+    {
+        "id": "client-app-routes",
+        "owner_area": "client",
+        "conflict_key": "client/app-routes",
+        "label": "client app routes",
+        "paths": ["client/src/app/(app)", "client/src/components", "client/src/lib", "client/src/services", "client/src/shared"],
+        "keywords": ["client", "ui", "route", "component", "reader", "settings", "search"],
+    },
+    {
+        "id": "payments-plan-billing",
+        "owner_area": "payments",
+        "conflict_key": "payments/plan-billing",
+        "label": "payments plan and billing",
+        "paths": ["container/payments", "container/main/api/v1/app/src/app/routers/plan", "container/main/api/v1/app/src/app/routers/usage"],
+        "keywords": ["payments", "billing", "stripe", "portal", "plan catalog", "webhook", "quota"],
+    },
+    {
+        "id": "docs-operator-contract",
+        "owner_area": "docs",
+        "conflict_key": "docs/operator-contract",
+        "label": "docs operator contract",
+        "paths": ["deploy", "reports", "specs", "tasks"],
+        "keywords": ["docs", "operator", "handoff", "report", "spec", "task"],
+    },
+    {
+        "id": "git-hygiene",
+        "owner_area": "git",
+        "conflict_key": "git/hygiene",
+        "label": "git hygiene",
+        "paths": [".gitignore", "client/.gitignore", "reports", "output", ".playwright-cli", "client/src-tauri/gen"],
+        "keywords": ["git", "tracked", "untracked", "ignored", "generated", "playwright", "hygiene"],
+    },
+    {
+        "id": "release-staging",
+        "owner_area": RELEASE_OWNER_AREA,
+        "conflict_key": "release/staging",
+        "label": "release staging",
+        "paths": ["deploy", "reports"],
+        "keywords": ["release", "staging", "deploy"],
+    },
+    {
+        "id": "control-plane",
+        "owner_area": "control-plane",
+        "conflict_key": "control-plane",
+        "label": "control plane",
+        "paths": ["codex-automation/apps/route2048"],
+        "keywords": ["control-plane", "automation"],
+    },
+)
+WORKER_LANES_BY_ID = {str(lane["id"]): lane for lane in WORKER_LANES}
 DISCOVERY_AREAS = (
     {
         "owner_area": "runtime",
+        "worker_lane": "runtime-session-orchestration",
         "title": "runtime と session orchestration の新規問題探索",
         "focus": [
             "session-orchestrator and session-runtime contract drift",
@@ -132,6 +294,7 @@ DISCOVERY_AREAS = (
     },
     {
         "owner_area": "deploy",
+        "worker_lane": "deploy-release-contract",
         "title": "deploy contract と release lane の新規問題探索",
         "focus": [
             "manifest/docs/provider drift",
@@ -142,26 +305,62 @@ DISCOVERY_AREAS = (
     },
     {
         "owner_area": "main",
-        "title": "main API の correctness / quota 新規問題探索",
+        "worker_lane": "main-agent-runtime",
+        "title": "main agent-runtime の新規問題探索",
         "focus": [
-            "unbounded inputs or responses",
-            "usage/quota bypasses and swallowed background failures",
-            "API route contracts that accept unsupported modes or return partial schemas",
+            "agent runtime route/service contract drift",
+            "server-managed runtime state loss and retry gaps",
+            "worker dispatch paths that swallow or misreport failures",
         ],
-        "paths": ["container/main/api/v1/app", "container/shared"],
+        "paths": WORKER_LANES_BY_ID["main-agent-runtime"]["paths"],
+    },
+    {
+        "owner_area": "main",
+        "worker_lane": "main-quota-usage",
+        "title": "main quota / usage contract の新規問題探索",
+        "focus": [
+            "usage/quota bypasses and swallowed background failures",
+            "plan or entitlement semantics that silently fall back",
+            "API route contracts that accept unsupported quota modes",
+        ],
+        "paths": WORKER_LANES_BY_ID["main-quota-usage"]["paths"],
+    },
+    {
+        "owner_area": "main",
+        "worker_lane": "main-chat-artifacts",
+        "title": "main chat / artifacts contract の新規問題探索",
+        "focus": [
+            "chat and LLM streaming paths that buffer or lose state",
+            "artifact generation contracts that return partial schemas",
+            "conversation and artifact ownership drift",
+        ],
+        "paths": WORKER_LANES_BY_ID["main-chat-artifacts"]["paths"],
     },
     {
         "owner_area": "client",
-        "title": "client route と native shell contract の新規問題探索",
+        "worker_lane": "client-app-routes",
+        "title": "client app route contract の新規問題探索",
         "focus": [
             "client API helpers that do not match backend contracts",
-            "generated/native source-of-truth drift",
-            "unwired UI surfaces and missing focused tests",
+            "protected app routes and shared UI surfaces that are unwired",
+            "missing focused tests for client route contracts",
         ],
-        "paths": ["client/src", "client/src-tauri"],
+        "paths": WORKER_LANES_BY_ID["client-app-routes"]["paths"],
+    },
+    {
+        "owner_area": "client",
+        "worker_lane": "client-native-shell",
+        "title": "client native shell contract の新規問題探索",
+        "focus": [
+            "Tauri/native source-of-truth drift",
+            "generated native resources that diverge from tracked source assets",
+            "desktop/mobile release-channel wiring gaps",
+        ],
+        "paths": WORKER_LANES_BY_ID["client-native-shell"]["paths"],
     },
     {
         "owner_area": "payments",
+        "worker_lane": "payments-plan-billing",
         "title": "payments と plan catalog contract の新規問題探索",
         "focus": [
             "plan catalog drift between payments and main",
@@ -172,6 +371,7 @@ DISCOVERY_AREAS = (
     },
     {
         "owner_area": "docs",
+        "worker_lane": "docs-operator-contract",
         "title": "documentation と operator contract drift の新規問題探索",
         "focus": [
             "docs that contradict active manifests or scripts",
@@ -368,6 +568,163 @@ def compact_display_fragment(value: str, *, limit: int = 48) -> str:
     return text[: limit - 3].rstrip() + "..."
 
 
+def lane_by_id(lane_id: str) -> dict[str, Any] | None:
+    """Return a configured worker lane by id."""
+
+    return WORKER_LANES_BY_ID.get(str(lane_id or "").strip())
+
+
+def default_worker_lane(owner_area: str) -> str:
+    """Return the default lane for an owner area."""
+
+    owner = normalized_owner_area(owner_area) if owner_area else "unknown"
+    return DEFAULT_WORKER_LANE_BY_OWNER.get(owner, owner)
+
+
+def validate_worker_lane(owner_area: str, lane_id: str) -> dict[str, Any]:
+    """Validate that a lane is known and belongs to the requested owner area."""
+
+    owner = normalized_owner_area(owner_area)
+    lane = lane_by_id(lane_id)
+    if not lane:
+        raise SystemExit(f"unknown worker lane `{lane_id}`")
+    if lane.get("owner_area") != owner:
+        raise SystemExit(f"worker lane `{lane_id}` belongs to `{lane.get('owner_area')}`, not `{owner}`")
+    return lane
+
+
+def item_search_text(item: dict[str, Any]) -> str:
+    """Return text used to infer a worker lane from a queue/proposal item."""
+
+    values: list[str] = []
+    for key in ("id", "title", "summary", "source_path", "owner_area", "dispatch_owner_area"):
+        value = item.get(key)
+        if value:
+            values.append(str(value))
+    for key in ("paths", "focus", "known_problem_titles"):
+        value = item.get(key)
+        if isinstance(value, list):
+            values.extend(str(entry) for entry in value)
+    return " ".join(values).lower()
+
+
+def item_paths(item: dict[str, Any]) -> list[str]:
+    """Return product-ish paths carried by a queue/proposal item."""
+
+    paths: list[str] = []
+    for key in ("paths", "changed_files"):
+        value = item.get(key)
+        if isinstance(value, list):
+            paths.extend(str(entry) for entry in value if entry)
+    for key in ("source_path", "result_path", "workorder_path"):
+        value = item.get(key)
+        if value:
+            paths.append(str(value))
+    return paths
+
+
+def path_is_under(path: str, prefix: str) -> bool:
+    """Return whether a workspace-relative path is inside a configured prefix."""
+
+    normalized_path = path.strip().lstrip("./")
+    normalized_prefix = prefix.strip().lstrip("./")
+    return normalized_path == normalized_prefix or normalized_path.startswith(f"{normalized_prefix}/")
+
+
+def lane_match_score(lane: dict[str, Any], item: dict[str, Any]) -> int:
+    """Score how well a lane matches a queue/proposal item."""
+
+    score = 0
+    paths = item_paths(item)
+    for path in paths:
+        for prefix in lane.get("paths", []):
+            if path_is_under(path, str(prefix)):
+                score += 8 + len(str(prefix)) // 8
+    text = item_search_text(item)
+    for keyword in lane.get("keywords", []):
+        if str(keyword).lower() in text:
+            score += 3
+    return score
+
+
+def select_worker_lane(owner_area: str, item: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Select a validated lane for a queue/proposal item."""
+
+    item = item or {}
+    owner = normalized_owner_area(owner_area)
+    explicit = str(item.get("dispatch_worker_lane") or item.get("worker_lane") or item.get("lane") or "").strip()
+    if explicit:
+        return validate_worker_lane(owner, explicit)
+
+    owner_lanes = [lane for lane in WORKER_LANES if lane.get("owner_area") == owner]
+    if item and owner_lanes:
+        scored = [(lane_match_score(lane, item), lane) for lane in owner_lanes]
+        scored.sort(key=lambda pair: (-pair[0], str(pair[1]["id"])))
+        if scored and scored[0][0] > 0:
+            return scored[0][1]
+
+    return validate_worker_lane(owner, default_worker_lane(owner))
+
+
+def enrich_item_worker_routing(item: dict[str, Any]) -> dict[str, Any]:
+    """Attach owner-area lane routing fields to a queue item."""
+
+    owner_area = normalized_owner_area(str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown"))
+    lane = select_worker_lane(owner_area, item)
+    item["dispatch_owner_area"] = owner_area
+    item["dispatch_worker_lane"] = str(lane["id"])
+    item["conflict_key"] = str(lane.get("conflict_key") or lane["id"])
+    item["lane_label"] = str(lane.get("label") or lane["id"])
+    if not item.get("allowed_paths"):
+        item["allowed_paths"] = list(lane.get("paths") or [])
+    return item
+
+
+def item_routing_key(item: dict[str, Any]) -> str:
+    """Return the conflict key used for worker reuse and exclusion."""
+
+    return str(item.get("conflict_key") or item.get("dispatch_worker_lane") or item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+
+
+def worker_routing_key(worker: dict[str, Any]) -> str:
+    """Return the conflict key used for a worker registry entry."""
+
+    return str(worker.get("conflict_key") or worker.get("worker_lane") or worker.get("owner_area") or "unknown")
+
+
+def validate_worker_lane_catalog() -> list[str]:
+    """Return lane catalog validation errors."""
+
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+    seen_conflict_keys: set[str] = set()
+    for lane in WORKER_LANES:
+        lane_id = str(lane.get("id") or "")
+        owner_area = str(lane.get("owner_area") or "")
+        conflict_key = str(lane.get("conflict_key") or "")
+        if not lane_id:
+            errors.append("worker lane missing id")
+        if lane_id in seen_ids:
+            errors.append(f"duplicate worker lane id: {lane_id}")
+        seen_ids.add(lane_id)
+        if not owner_area:
+            errors.append(f"worker lane {lane_id} missing owner_area")
+        if not conflict_key:
+            errors.append(f"worker lane {lane_id} missing conflict_key")
+        if conflict_key in seen_conflict_keys:
+            errors.append(f"duplicate worker lane conflict_key: {conflict_key}")
+        seen_conflict_keys.add(conflict_key)
+        if not lane.get("paths"):
+            errors.append(f"worker lane {lane_id} missing paths")
+    for owner_area, lane_id in DEFAULT_WORKER_LANE_BY_OWNER.items():
+        lane = WORKER_LANES_BY_ID.get(lane_id)
+        if not lane:
+            errors.append(f"default lane for {owner_area} is unknown: {lane_id}")
+        elif lane.get("owner_area") != owner_area:
+            errors.append(f"default lane {lane_id} does not belong to {owner_area}")
+    return errors
+
+
 def display_name_for_owner(owner_area: str, title: str = "") -> str:
     """Return a stable human-readable worker display name."""
 
@@ -381,7 +738,7 @@ def display_name_for_owner(owner_area: str, title: str = "") -> str:
 def display_name_for_item(item: dict[str, Any]) -> str:
     """Return the display name for a queue item or workorder."""
 
-    owner_area = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+    owner_area = str(item.get("dispatch_worker_lane") or item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
     title = str(item.get("title") or item.get("id") or "")
     return display_name_for_owner(owner_area, title)
 
@@ -412,11 +769,12 @@ def load_workers() -> dict[str, Any]:
     return workers
 
 
-def find_active_worker(workers: dict[str, Any], owner_area: str) -> dict[str, Any] | None:
-    """Find an active worker for an owner area."""
+def find_active_worker(workers: dict[str, Any], owner_area: str, *, conflict_key: str | None = None) -> dict[str, Any] | None:
+    """Find an active worker for an owner area and lane conflict key."""
 
+    expected_key = conflict_key or default_worker_lane(owner_area)
     for worker in workers["workers"]:
-        if worker.get("status") == "active" and worker.get("owner_area") == owner_area:
+        if worker.get("status") == "active" and worker.get("owner_area") == owner_area and worker_routing_key(worker) == expected_key:
             return worker
     return None
 
@@ -581,6 +939,12 @@ def refresh_worker_runs() -> dict[str, Any]:
                 if result.get("session_id"):
                     dispatch["session_id"] = result["session_id"]
                     worker["session_id"] = result["session_id"]
+                if result.get("worker_lane"):
+                    dispatch["worker_lane"] = result["worker_lane"]
+                    worker["worker_lane"] = result["worker_lane"]
+                if result.get("conflict_key"):
+                    dispatch["conflict_key"] = result["conflict_key"]
+                    worker["conflict_key"] = result["conflict_key"]
                 if result.get("thread_registration"):
                     dispatch["thread_registration"] = result["thread_registration"]
                 if result.get("error"):
@@ -594,6 +958,8 @@ def refresh_worker_runs() -> dict[str, Any]:
                     {
                         "ok": bool(result.get("ok")),
                         "owner_area": worker.get("owner_area", ""),
+                        "worker_lane": worker.get("worker_lane", ""),
+                        "conflict_key": worker.get("conflict_key", ""),
                         "session_id": worker.get("session_id", ""),
                         "status": status,
                         "workorder_id": dispatch.get("workorder_id", ""),
@@ -610,6 +976,8 @@ def refresh_worker_runs() -> dict[str, Any]:
                     {
                         "ok": False,
                         "owner_area": worker.get("owner_area", ""),
+                        "worker_lane": worker.get("worker_lane", ""),
+                        "conflict_key": worker.get("conflict_key", ""),
                         "session_id": worker.get("session_id", ""),
                         "status": "lost",
                         "workorder_id": dispatch.get("workorder_id", ""),
@@ -638,6 +1006,12 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
         if dispatch.get("session_id") and item.get("session_id") != dispatch["session_id"]:
             item["session_id"] = dispatch["session_id"]
             changed = True
+        if dispatch.get("worker_lane") and item.get("dispatch_worker_lane") != dispatch["worker_lane"]:
+            item["dispatch_worker_lane"] = dispatch["worker_lane"]
+            changed = True
+        if dispatch.get("conflict_key") and item.get("conflict_key") != dispatch["conflict_key"]:
+            item["conflict_key"] = dispatch["conflict_key"]
+            changed = True
         runner_status = dispatch.get("runner_status")
         if runner_status and item.get("worker_run_status") != runner_status:
             item["worker_run_status"] = runner_status
@@ -649,14 +1023,21 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
     return changed
 
 
-def unavailable_worker_owner_areas(workers: dict[str, Any]) -> set[str]:
-    """Return owner areas that already have an in-flight or attention-needed worker."""
+def unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
+    """Return lane conflict keys that already have an in-flight or attention-needed worker."""
 
-    return {
-        str(worker.get("owner_area"))
-        for worker in workers.get("workers", [])
-        if worker.get("status") in UNAVAILABLE_WORKER_STATUSES and worker.get("owner_area")
-    }
+    keys: set[str] = set()
+    for worker in workers.get("workers", []):
+        if worker.get("status") not in UNAVAILABLE_WORKER_STATUSES or not worker.get("owner_area"):
+            continue
+        keys.add(worker_routing_key(worker))
+        if not worker.get("worker_lane") and not worker.get("conflict_key"):
+            owner_area = str(worker.get("owner_area") or "")
+            lane_id = DEFAULT_WORKER_LANE_BY_OWNER.get(owner_area)
+            lane = WORKER_LANES_BY_ID.get(lane_id or "")
+            if lane:
+                keys.add(str(lane.get("conflict_key") or lane["id"]))
+    return keys
 
 
 def command_display(argv: list[str]) -> str:
@@ -1694,11 +2075,14 @@ def worker_runner(args: argparse.Namespace) -> dict[str, Any]:
             "duration_seconds": result["duration_seconds"],
             "exit_code": result["exit_code"],
             "finished_at": now_iso(),
+            "conflict_key": payload.get("conflict_key", ""),
             "output_bytes": result["output_bytes"],
+            "owner_area": payload.get("owner_area", ""),
             "run_id": payload["run_id"],
             "session_id": result["session_id"],
             "started_at": started_at,
             "thread_registration": thread_registration,
+            "worker_lane": payload.get("worker_lane", ""),
             "workorder_id": payload["workorder_id"],
         }
         write_json(result_path, output)
@@ -1708,9 +2092,12 @@ def worker_runner(args: argparse.Namespace) -> dict[str, Any]:
             "ok": False,
             "error": str(exc),
             "finished_at": now_iso(),
+            "conflict_key": payload.get("conflict_key", ""),
+            "owner_area": payload.get("owner_area", ""),
             "run_id": payload.get("run_id", ""),
             "session_id": payload.get("resume_session_id", ""),
             "started_at": started_at,
+            "worker_lane": payload.get("worker_lane", ""),
             "workorder_id": payload.get("workorder_id", ""),
         }
         write_json(result_path, output)
@@ -1933,10 +2320,10 @@ def legacy_import_dry_run(compact: bool = False) -> dict[str, Any]:
     return payload
 
 
-def next_dispatchable_proposal(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
+def next_dispatchable_proposal(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
     """Select the next safe legacy finding proposal that is not already queued."""
 
-    excluded_owner_areas = excluded_owner_areas or set()
+    excluded_routing_keys = excluded_routing_keys or set()
     queued_ids = {str(item.get("id")) for item in queue}
     proposals = build_legacy_import_proposals(read_legacy_findings())
     dispatchable = [
@@ -1945,7 +2332,7 @@ def next_dispatchable_proposal(queue: list[dict[str, Any]], excluded_owner_areas
         if proposal["bucket"] in DISPATCHABLE_BUCKETS
         and proposal["status"] == "pending"
         and proposal["id"] not in queued_ids
-        and normalized_owner_area(proposal["owner_area"]) not in excluded_owner_areas
+        and item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
     ]
     dispatchable.sort(key=lambda proposal: (DISPATCHABLE_BUCKETS.index(proposal["bucket"]), proposal["id"]))
     return dispatchable[0] if dispatchable else None
@@ -1961,11 +2348,12 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
             "attempts": 0,
             "created_at": timestamp,
             "dispatch_owner_area": normalized_owner_area(proposal["owner_area"]),
-            "display_name": display_name_for_item(proposal),
             "status": "pending",
             "updated_at": timestamp,
         }
     )
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
     return item
 
 
@@ -1976,36 +2364,38 @@ def local_date_key() -> str:
 
 
 def discovery_item_id(area: dict[str, Any], date_key: str | None = None) -> str:
-    """Return the deterministic daily discovery queue id for an owner area."""
+    """Return the deterministic daily discovery queue id for a worker lane."""
 
     date_part = date_key or local_date_key()
-    owner_area = str(area["owner_area"])
-    return f"discovery-{date_part}-{owner_area}"
+    lane_id = str(area.get("worker_lane") or default_worker_lane(str(area["owner_area"])))
+    return f"discovery-{date_part}-{lane_id}"
 
 
-def discovery_area_has_recent_queue_item(queue: list[dict[str, Any]], owner_area: str, date_key: str) -> bool:
-    """Return whether today's queue already covers a discovery owner area."""
+def discovery_area_has_recent_queue_item(queue: list[dict[str, Any]], owner_area: str, worker_lane: str, date_key: str) -> bool:
+    """Return whether today's queue already covers a discovery lane."""
 
-    expected_id = f"discovery-{date_key}-{owner_area}"
+    expected_id = f"discovery-{date_key}-{worker_lane}"
     for item in queue:
         if item.get("kind") != "discovery_scan":
             continue
-        if item.get("id") == expected_id:
+        routed_item = enrich_item_worker_routing(dict(item))
+        if routed_item.get("id") == expected_id:
             return True
-        created_at = str(item.get("created_at") or "")
-        if item.get("dispatch_owner_area") == owner_area and created_at.startswith(f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"):
+        created_at = str(routed_item.get("created_at") or "")
+        if routed_item.get("dispatch_owner_area") == owner_area and routed_item.get("dispatch_worker_lane") == worker_lane and created_at.startswith(f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"):
             return True
     return False
 
 
-def known_problem_titles_for_owner(queue: list[dict[str, Any]], owner_area: str, limit: int = 8) -> list[str]:
+def known_problem_titles_for_lane(queue: list[dict[str, Any]], worker_lane: str, limit: int = 8) -> list[str]:
     """Return short known-problem titles for a discovery worker to avoid duplicates."""
 
     titles: list[str] = []
     for item in queue:
-        if item.get("dispatch_owner_area") != owner_area:
+        routed_item = enrich_item_worker_routing(dict(item))
+        if routed_item.get("dispatch_worker_lane") != worker_lane:
             continue
-        title = str(item.get("title") or item.get("display_name") or item.get("id") or "").strip()
+        title = str(routed_item.get("title") or routed_item.get("display_name") or routed_item.get("id") or "").strip()
         if title and title not in titles:
             titles.append(title)
         if len(titles) >= limit:
@@ -2018,18 +2408,19 @@ def queue_item_from_discovery_area(area: dict[str, Any], queue: list[dict[str, A
 
     timestamp = now_iso()
     owner_area = str(area["owner_area"])
+    worker_lane = str(area.get("worker_lane") or default_worker_lane(owner_area))
     item_id = discovery_item_id(area)
     title = str(area["title"])
-    return {
+    item = {
         "attempts": 0,
         "bucket": "new_discovery",
         "created_at": timestamp,
         "dispatch_owner_area": owner_area,
-        "display_name": display_name_for_owner(owner_area, title),
+        "dispatch_worker_lane": worker_lane,
         "focus": list(area.get("focus") or []),
         "id": item_id,
         "kind": "discovery_scan",
-        "known_problem_titles": known_problem_titles_for_owner(queue, owner_area),
+        "known_problem_titles": known_problem_titles_for_lane(queue, worker_lane),
         "owner_area": owner_area,
         "paths": list(area.get("paths") or []),
         "priority": "P3",
@@ -2040,27 +2431,33 @@ def queue_item_from_discovery_area(area: dict[str, Any], queue: list[dict[str, A
         "title": title,
         "updated_at": timestamp,
     }
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
 
 
-def next_discovery_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
+def next_discovery_candidate(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
     """Return the next owner-area discovery scan that can run today."""
 
-    excluded_owner_areas = excluded_owner_areas or set()
+    excluded_routing_keys = excluded_routing_keys or set()
     date_key = local_date_key()
     for area in DISCOVERY_AREAS:
         owner_area = str(area["owner_area"])
-        if owner_area in excluded_owner_areas:
+        worker_lane = str(area.get("worker_lane") or default_worker_lane(owner_area))
+        lane = validate_worker_lane(owner_area, worker_lane)
+        routing_key = str(lane.get("conflict_key") or worker_lane)
+        if routing_key in excluded_routing_keys:
             continue
-        if discovery_area_has_recent_queue_item(queue, owner_area, date_key):
+        if discovery_area_has_recent_queue_item(queue, owner_area, worker_lane, date_key):
             continue
         return queue_item_from_discovery_area(area, queue)
     return None
 
 
-def next_fix_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
+def next_fix_candidate(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
     """Return the oldest reviewed finding that is ready for a fix worker."""
 
-    excluded_owner_areas = excluded_owner_areas or set()
+    excluded_routing_keys = excluded_routing_keys or set()
     existing_fix_sources = {str(item.get("source_queue_id")) for item in queue if item.get("kind") == "legacy_finding_fix"}
     candidates = [
         item
@@ -2070,7 +2467,7 @@ def next_fix_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[st
         and item.get("next_action") == "fix_with_worker"
         and str(item.get("id")) not in existing_fix_sources
         and not item.get("needs_user")
-        and item.get("dispatch_owner_area") not in excluded_owner_areas
+        and item_routing_key(enrich_item_worker_routing(dict(item))) not in excluded_routing_keys
     ]
     candidates.sort(key=lambda item: (str(item.get("risk") or "unknown"), str(item.get("id") or "")))
     return candidates[0] if candidates else None
@@ -2082,11 +2479,10 @@ def queue_item_from_fix_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
     timestamp = now_iso()
     item_id = f"fix-{candidate['id']}"
     title = f"Fix {candidate.get('title') or candidate['id']}"
-    return {
+    item = {
         "attempts": 0,
         "created_at": timestamp,
         "dispatch_owner_area": candidate["dispatch_owner_area"],
-        "display_name": display_name_for_owner(candidate["dispatch_owner_area"], title),
         "effort": candidate.get("effort", ""),
         "id": item_id,
         "kind": "legacy_finding_fix",
@@ -2104,15 +2500,18 @@ def queue_item_from_fix_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
         "updated_at": timestamp,
         "verification": candidate.get("verification", {}),
     }
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
 
 
-def pending_queue_item(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
+def pending_queue_item(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
     """Return the oldest pending legacy finding queue item."""
 
-    excluded_owner_areas = excluded_owner_areas or set()
+    excluded_routing_keys = excluded_routing_keys or set()
     for item in queue:
         if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix", "discovery_scan"} and item.get("status") == "pending":
-            if item.get("dispatch_owner_area") in excluded_owner_areas:
+            if item_routing_key(enrich_item_worker_routing(dict(item))) in excluded_routing_keys:
                 continue
             return item
     return None
@@ -2247,13 +2646,12 @@ def queue_item_from_release_status(status: dict[str, Any]) -> dict[str, Any]:
     source_head = str(status["source_head"])
     item_id = release_id_for_status(status)
     title = f"Deploy {env} from {source_branch} {source_head[:12]}"
-    return {
+    item = {
         "attempts": 0,
         "created_at": timestamp,
         "current_branch": status.get("current_branch", ""),
         "dirty_files": status.get("dirty_files", []),
         "dispatch_owner_area": RELEASE_OWNER_AREA,
-        "display_name": display_name_for_owner(RELEASE_OWNER_AREA, title),
         "env": env,
         "id": item_id,
         "kind": "staging_release",
@@ -2270,6 +2668,9 @@ def queue_item_from_release_status(status: dict[str, Any]) -> dict[str, Any]:
         "updated_at": timestamp,
         "warnings": status.get("warnings", []),
     }
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
 
 
 def next_release_candidate(queue: list[dict[str, Any]], *, env: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -2311,6 +2712,9 @@ def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
         "display_name": item.get("display_name") or display_name_for_item(item),
         "env": env,
         "owner_area": RELEASE_OWNER_AREA,
+        "worker_lane": item.get("dispatch_worker_lane", default_worker_lane(RELEASE_OWNER_AREA)),
+        "conflict_key": item.get("conflict_key", WORKER_LANES_BY_ID[default_worker_lane(RELEASE_OWNER_AREA)]["conflict_key"]),
+        "allowed_paths": item.get("allowed_paths", WORKER_LANES_BY_ID[default_worker_lane(RELEASE_OWNER_AREA)]["paths"]),
         "queue_item": item,
         "release": {
             "api_url": config["api_url"],
@@ -2377,6 +2781,9 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "kind": "discovery_scan",
             "display_name": item.get("display_name") or display_name_for_item(item),
             "owner_area": item["dispatch_owner_area"],
+            "worker_lane": item.get("dispatch_worker_lane", ""),
+            "conflict_key": item.get("conflict_key", ""),
+            "allowed_paths": item.get("allowed_paths", []),
             "queue_item": item,
             "result_path": workspace_relative(result_path),
             "result_schema": {
@@ -2415,6 +2822,9 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "kind": "legacy_finding_fix",
             "display_name": item.get("display_name") or display_name_for_item(item),
             "owner_area": item["dispatch_owner_area"],
+            "worker_lane": item.get("dispatch_worker_lane", ""),
+            "conflict_key": item.get("conflict_key", ""),
+            "allowed_paths": item.get("allowed_paths", []),
             "queue_item": item,
             "result_path": workspace_relative(result_path),
             "result_schema": {
@@ -2456,6 +2866,9 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
         "kind": "legacy_finding_revalidation",
         "display_name": item.get("display_name") or display_name_for_item(item),
         "owner_area": item["dispatch_owner_area"],
+        "worker_lane": item.get("dispatch_worker_lane", ""),
+        "conflict_key": item.get("conflict_key", ""),
+        "allowed_paths": item.get("allowed_paths", []),
         "queue_item": item,
         "result_path": workspace_relative(result_path),
         "result_schema": {
@@ -2509,6 +2922,8 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
             f"Workorder: {workspace_relative(workorder_path)}",
             f"Result file: {workspace_relative(result_path)}",
             f"Environment: {env}",
+            f"Worker lane: {item.get('dispatch_worker_lane', default_worker_lane(RELEASE_OWNER_AREA))}",
+            f"Conflict key: {item.get('conflict_key', WORKER_LANES_BY_ID[default_worker_lane(RELEASE_OWNER_AREA)]['conflict_key'])}",
             f"Source branch: {config['source_branch']}",
             f"Target branch / release ref: {config['target_branch']}",
             f"Expected source head: {item['source_head']}",
@@ -2559,6 +2974,8 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 f"Workorder: {workspace_relative(workorder_path)}",
                 f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
                 f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
                 f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
                 "",
                 "Discovery goal:",
@@ -2599,6 +3016,8 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 f"Finding: {item['source_path']}",
                 f"Title: {item['title']}",
                 f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
                 f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
                 f"Commit branch: {PRODUCT_WORKTREE_BRANCH}",
                 "",
@@ -2630,6 +3049,8 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
             f"Finding: {item['source_path']}",
             f"Title: {item['title']}",
             f"Owner area: {item['dispatch_owner_area']}",
+            f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+            f"Conflict key: {item.get('conflict_key', '')}",
             "",
             "Instructions:",
             "- Read the workorder JSON and the finding file.",
@@ -2656,6 +3077,8 @@ def release_result_request_prompt(item: dict[str, Any], workorder_path: Path) ->
             f"Workorder: {workspace_relative(workorder_path)}",
             f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
             f"Environment: {item.get('env', 'staging')}",
+            f"Worker lane: {item.get('dispatch_worker_lane', default_worker_lane(RELEASE_OWNER_AREA))}",
+            f"Conflict key: {item.get('conflict_key', WORKER_LANES_BY_ID[default_worker_lane(RELEASE_OWNER_AREA)]['conflict_key'])}",
             f"Source branch: {item.get('source_branch', 'develop')}",
             f"Target branch / release ref: {item.get('target_branch', 'staging')}",
             "",
@@ -2686,6 +3109,8 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
                 f"Workorder: {workspace_relative(workorder_path)}",
                 f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
                 f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
                 "",
                 "Instructions:",
                 "- Reuse prior context from this same worker thread.",
@@ -2710,6 +3135,8 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
                 f"Finding: {item['source_path']}",
                 f"Title: {item['title']}",
                 f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
                 "",
                 "Instructions:",
                 "- Reuse prior context from this same worker thread.",
@@ -2733,6 +3160,8 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
             f"Finding: {item['source_path']}",
             f"Title: {item['title']}",
             f"Owner area: {item['dispatch_owner_area']}",
+            f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+            f"Conflict key: {item.get('conflict_key', '')}",
             "",
             "Instructions:",
             "- Read the workorder JSON and the finding file.",
@@ -2978,6 +3407,7 @@ def write_product_integration_report(action: str, item: dict[str, Any], result: 
 def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, action: str, notes: list[str]) -> dict[str, Any]:
     """Write a workorder, dispatch it to a worker, update queue state, and notify."""
 
+    item = enrich_item_worker_routing(dict(item))
     queue = read_queue()
     item_index = find_queue_item_index(queue, str(item["id"]))
     workorder_path = workorder_path_for(item)
@@ -2995,6 +3425,19 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     if item_index is None:
         raise SystemExit(f"queue item not found for dispatch: {item['id']}")
 
+    queue[item_index].update(
+        {
+            "allowed_paths": item.get("allowed_paths", []),
+            "conflict_key": item["conflict_key"],
+            "dispatch_owner_area": item["dispatch_owner_area"],
+            "dispatch_worker_lane": item["dispatch_worker_lane"],
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "lane_label": item.get("lane_label", ""),
+        }
+    )
+    item = queue[item_index]
+    workorder = build_workorder(item)
+    prompt = worker_prompt_for_workorder(item, workorder_path)
     write_json(workorder_path, workorder)
     timeout_seconds = args.timeout_seconds
     if item.get("kind") == "staging_release":
@@ -3006,11 +3449,13 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
         display_name=item.get("display_name") or display_name_for_item(item),
         dry_run=False,
         no_reuse=False,
+        conflict_key=item["conflict_key"],
         owner_area=item["dispatch_owner_area"],
         prompt=prompt,
         sandbox=args.sandbox,
         timeout_seconds=timeout_seconds,
         wait_workers=args.wait_workers,
+        worker_lane=item["dispatch_worker_lane"],
         workorder_id=item["id"],
     )
     try:
@@ -3025,7 +3470,9 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
 
     updated_item = queue[item_index]
     updated_item["attempts"] = int(updated_item.get("attempts", 0)) + 1
+    updated_item["conflict_key"] = item["conflict_key"]
     updated_item["dispatched_at"] = now_iso()
+    updated_item["dispatch_worker_lane"] = item["dispatch_worker_lane"]
     updated_item["display_name"] = dispatch_result["display_name"]
     updated_item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
     updated_item["session_id"] = dispatch_result["session_id"]
@@ -3645,13 +4092,16 @@ def build_control_plane_digest() -> dict[str, Any]:
 
     queue = read_queue()
     workers = load_workers()
-    excluded_owner_areas = unavailable_worker_owner_areas(workers)
+    excluded_routing_keys = unavailable_worker_routing_keys(workers)
     proposals = build_legacy_import_proposals(read_legacy_findings())
     queued_ids = {str(item.get("id")) for item in queue}
     waiting_queue_items = [item for item in queue if item.get("status") == "needs_user"]
     close_candidates = [item for item in queue if item.get("status") == "close_candidate"]
     active_discoveries = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") in {"pending", "dispatched", "result_requested"}]
     discovery_results = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") not in {"pending", "dispatched", "result_requested"}]
+    routed_waiting_queue_items = [enrich_item_worker_routing(dict(item)) for item in waiting_queue_items]
+    routed_close_candidates = [enrich_item_worker_routing(dict(item)) for item in close_candidates]
+    routed_active_discoveries = [enrich_item_worker_routing(dict(item)) for item in active_discoveries]
     approval_proposals = [proposal for proposal in proposals if proposal.get("bucket") == "approval_needed"]
     dispatchable_proposals = [
         proposal
@@ -3661,9 +4111,9 @@ def build_control_plane_digest() -> dict[str, Any]:
     unblocked_dispatchable = [
         proposal
         for proposal in dispatchable_proposals
-        if normalized_owner_area(str(proposal.get("owner_area") or "")) not in excluded_owner_areas
+        if item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
     ]
-    next_discovery = next_discovery_candidate(queue, excluded_owner_areas)
+    next_discovery = next_discovery_candidate(queue, excluded_routing_keys)
     return {
         "counts": {
             "queue_items": len(queue),
@@ -3677,23 +4127,27 @@ def build_control_plane_digest() -> dict[str, Any]:
             "waiting_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]),
             "running_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == "running"]),
         },
-        "excluded_owner_areas": sorted(excluded_owner_areas),
+        "excluded_routing_keys": sorted(excluded_routing_keys),
+        "excluded_owner_areas": sorted(excluded_routing_keys),
         "waiting_queue_items": [
             {
                 "id": item.get("id"),
                 "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "worker_lane": item.get("dispatch_worker_lane"),
+                "conflict_key": item.get("conflict_key"),
                 "session_id": item.get("session_id", ""),
                 "status": item.get("result_status") or item.get("status"),
                 "title": item.get("title") or item.get("display_name") or item.get("id"),
                 "message": worker_result_user_message(item),
                 "summary": queue_issue_summary(item),
             }
-            for item in waiting_queue_items
+            for item in routed_waiting_queue_items
         ],
         "approval_needed_proposals": [
             {
                 "id": proposal.get("id"),
-                "owner_area": normalized_owner_area(str(proposal.get("owner_area") or "")),
+                "owner_area": enrich_item_worker_routing(dict(proposal)).get("dispatch_owner_area"),
+                "worker_lane": enrich_item_worker_routing(dict(proposal)).get("dispatch_worker_lane"),
                 "title": proposal.get("title"),
                 "priority": proposal.get("priority"),
                 "severity": proposal.get("severity"),
@@ -3704,8 +4158,9 @@ def build_control_plane_digest() -> dict[str, Any]:
         "dispatchable_legacy_unqueued": [
             {
                 "id": proposal.get("id"),
-                "owner_area": normalized_owner_area(str(proposal.get("owner_area") or "")),
-                "owner_blocked": normalized_owner_area(str(proposal.get("owner_area") or "")) in excluded_owner_areas,
+                "owner_area": enrich_item_worker_routing(dict(proposal)).get("dispatch_owner_area"),
+                "worker_lane": enrich_item_worker_routing(dict(proposal)).get("dispatch_worker_lane"),
+                "owner_blocked": item_routing_key(enrich_item_worker_routing(dict(proposal))) in excluded_routing_keys,
                 "title": proposal.get("title"),
                 "bucket": proposal.get("bucket"),
                 "summary": proposal_issue_summary(proposal),
@@ -3716,24 +4171,28 @@ def build_control_plane_digest() -> dict[str, Any]:
             {
                 "id": item.get("id"),
                 "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "worker_lane": item.get("dispatch_worker_lane"),
                 "title": item.get("title") or item.get("display_name") or item.get("id"),
                 "summary": queue_issue_summary(item),
             }
-            for item in close_candidates
+            for item in routed_close_candidates
         ],
         "active_discoveries": [
             {
                 "id": item.get("id"),
                 "owner_area": item.get("dispatch_owner_area"),
+                "worker_lane": item.get("dispatch_worker_lane"),
                 "title": item.get("title"),
                 "status": item.get("status"),
             }
-            for item in active_discoveries
+            for item in routed_active_discoveries
         ],
         "next_discovery": (
             {
                 "id": next_discovery.get("id"),
                 "owner_area": next_discovery.get("dispatch_owner_area"),
+                "worker_lane": next_discovery.get("dispatch_worker_lane"),
+                "conflict_key": next_discovery.get("conflict_key"),
                 "title": next_discovery.get("title"),
                 "focus": next_discovery.get("focus", []),
             }
@@ -4262,6 +4721,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         }
     item = dispatched_without_result_item(queue)
     if item:
+        item = enrich_item_worker_routing(item)
         workorder_path = workorder_path_for(item)
         if not workorder_path.exists() and not args.dry_run:
             write_json(workorder_path, build_workorder(item))
@@ -4282,15 +4742,19 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             display_name=item.get("display_name") or display_name_for_item(item),
             dry_run=False,
             no_reuse=False,
+            conflict_key=item["conflict_key"],
             owner_area=item["dispatch_owner_area"],
             prompt=prompt,
             sandbox=args.sandbox,
             timeout_seconds=args.timeout_seconds,
             wait_workers=args.wait_workers,
+            worker_lane=item["dispatch_worker_lane"],
             workorder_id=item["id"],
         )
         dispatch_result = worker_dispatch(dispatch_args)
         item["attempts"] = int(item.get("attempts", 0)) + 1
+        item["conflict_key"] = item["conflict_key"]
+        item["dispatch_worker_lane"] = item["dispatch_worker_lane"]
         item["display_name"] = dispatch_result["display_name"]
         item["result_request_attempts"] = int(item.get("result_request_attempts", 0)) + 1
         item["result_requested_at"] = now_iso()
@@ -4706,28 +5170,28 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 def next_worker_batch_item(
     queue: list[dict[str, Any]],
     *,
-    excluded_owner_areas: set[str],
+    excluded_routing_keys: set[str],
     fix_dispatches: int,
     max_fix_dispatches: int,
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, excluded_owner_areas)
+    item = pending_queue_item(queue, excluded_routing_keys)
     if item:
         return item, "dispatch_pending", ["Dispatched one pending queue item."], False
 
     if fix_dispatches < max_fix_dispatches:
-        fix_candidate = next_fix_candidate(queue, excluded_owner_areas)
+        fix_candidate = next_fix_candidate(queue, excluded_routing_keys)
         if fix_candidate:
             item = queue_item_from_fix_candidate(fix_candidate)
             return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding {fix_candidate['id']}."], True
 
-    proposal = next_dispatchable_proposal(queue, excluded_owner_areas)
+    proposal = next_dispatchable_proposal(queue, excluded_routing_keys)
     if proposal:
         item = queue_item_from_proposal(proposal)
         return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
 
-    discovery_item = next_discovery_candidate(queue, excluded_owner_areas)
+    discovery_item = next_discovery_candidate(queue, excluded_routing_keys)
     if discovery_item:
         return discovery_item, "queue_and_dispatch_discovery", ["Queued one read-only new-discovery scan."], True
 
@@ -4739,20 +5203,21 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
 
     queue = read_queue()
     workers = load_workers()
-    excluded_owner_areas = unavailable_worker_owner_areas(workers)
+    excluded_routing_keys = unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
     fix_dispatches = 0
     local_queue = [dict(item) for item in queue]
     for _ in range(args.max_worker_dispatches):
         item, action, notes, should_append = next_worker_batch_item(
             local_queue if args.dry_run else read_queue(),
-            excluded_owner_areas=excluded_owner_areas,
+            excluded_routing_keys=excluded_routing_keys,
             fix_dispatches=fix_dispatches,
             max_fix_dispatches=args.max_fix_dispatches,
         )
         if not item:
             break
-        owner_area = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+        item = enrich_item_worker_routing(item)
+        routing_key = item_routing_key(item)
         if should_append:
             local_queue.append(item)
             if not args.dry_run:
@@ -4761,7 +5226,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
                 write_queue(current_queue)
         result = dispatch_queue_item(item, args, action=action, notes=notes)
         dispatched.append(result)
-        excluded_owner_areas.add(owner_area)
+        excluded_routing_keys.add(routing_key)
         if item.get("kind") == "legacy_finding_fix":
             fix_dispatches += 1
     if dispatched:
@@ -5100,12 +5565,19 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
 
     refresh_payload = {"workers": load_workers()} if args.dry_run else refresh_worker_runs()
     workers = refresh_payload["workers"]
-    owner_area = args.owner_area.strip()
-    existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area)
-    workorder_id = args.workorder_id or f"manual-{owner_area}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
+    owner_area = normalized_owner_area(args.owner_area.strip())
+    requested_lane = str(getattr(args, "worker_lane", "") or "").strip()
+    lane = select_worker_lane(owner_area, {"worker_lane": requested_lane} if requested_lane else {})
+    worker_lane = str(lane["id"])
+    requested_conflict_key = str(getattr(args, "conflict_key", "") or "").strip()
+    conflict_key = str(lane.get("conflict_key") or worker_lane)
+    if requested_conflict_key and requested_conflict_key != conflict_key:
+        raise SystemExit(f"conflict key `{requested_conflict_key}` does not match worker lane `{worker_lane}`")
+    existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area, conflict_key=conflict_key)
+    workorder_id = args.workorder_id or f"manual-{worker_lane}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
     requested_display_name = str(args.display_name or "").strip()
-    display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(owner_area)
+    display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(worker_lane)
     allow_staging_release = bool(getattr(args, "allow_staging_release", False))
     allow_product_commit = bool(getattr(args, "allow_product_commit", False))
     prompt = build_worker_prompt(
@@ -5127,6 +5599,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     dispatch = {
         "mode": mode,
         "owner_area": owner_area,
+        "worker_lane": worker_lane,
+        "conflict_key": conflict_key,
         "display_name": display_name,
         "workorder_id": workorder_id,
         "done_token": done_token,
@@ -5174,6 +5648,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "display_name": display_name,
                 "done_token": done_token,
                 "owner_area": owner_area,
+                "worker_lane": worker_lane,
+                "conflict_key": conflict_key,
                 "prompt": prompt,
                 "prompt_sha256_16": prompt_digest,
                 "resume_session_id": resume_session_id or "",
@@ -5196,6 +5672,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if existing_worker:
         clear_worker_waiting_state(existing_worker)
         existing_worker["display_name"] = display_name
+        existing_worker["worker_lane"] = worker_lane
+        existing_worker["conflict_key"] = conflict_key
         existing_worker["last_dispatch_at"] = timestamp
         existing_worker["last_workorder_id"] = workorder_id
         existing_worker["status"] = "active" if wait_for_worker else "running"
@@ -5215,6 +5693,8 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "last_dispatch_at": timestamp,
                 "last_workorder_id": workorder_id,
                 "owner_area": owner_area,
+                "worker_lane": worker_lane,
+                "conflict_key": conflict_key,
                 "session_id": session_id,
                 "source": "cli",
                 "status": "active" if wait_for_worker else "running",
@@ -5283,6 +5763,9 @@ def validate() -> dict[str, Any]:
         raise SystemExit("state.json must be a JSON object")
     if not isinstance(workers, dict):
         raise SystemExit("workers/registry.json must be a JSON object")
+    lane_errors = validate_worker_lane_catalog()
+    if lane_errors:
+        raise SystemExit("; ".join(lane_errors))
     pending = [item for item in queue if item.get("status") == "pending"]
     active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
     waiting_workers = [item for item in workers.get("workers", []) if item.get("status") == WORKER_WAITING_STATUS]
@@ -5301,6 +5784,7 @@ def validate() -> dict[str, Any]:
         "legacy_policy": state.get("legacy_policy"),
         "queue_items": len(queue),
         "pending_items": len(pending),
+        "worker_lanes": len(WORKER_LANES),
         "workers": len(workers.get("workers", [])),
         "active_workers": len(active_workers),
         "waiting_workers": len(waiting_workers),
@@ -5333,6 +5817,8 @@ def main() -> int:
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--owner-area")
+    parser.add_argument("--worker-lane")
+    parser.add_argument("--conflict-key")
     parser.add_argument("--prompt")
     parser.add_argument("--workorder-id")
     parser.add_argument("--run-file")
