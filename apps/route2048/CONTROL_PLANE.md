@@ -100,9 +100,10 @@ By default, worker dispatch is asynchronous and a run may take up to eight short
 management actions before stopping. It may also start up to three independent
 workers after management lanes are clear. Use `--max-management-actions <n>` to
 tune short control-plane progress, `--max-worker-dispatches <n>` to tune worker
-batch size, `--max-fix-dispatches <n>` to limit product-editing fix workers, and
-`--wait-workers` only for manual debugging where blocking until the sentinel is
-desired.
+batch size, and `--wait-workers` only for manual debugging where blocking until
+the sentinel is desired. Autonomous fix dispatch defaults to all available
+worker slots; use `--max-fix-dispatches <n>` only to deliberately reduce the
+product-editing fix lane for a run.
 
 Manual canonical auto-commit status/run:
 
@@ -148,8 +149,14 @@ staging --isolated` and excludes uncommitted files. The release worker
 fast-forwards the `staging` ref from `develop`, deploys `--ref staging`, runs
 smoke checks, and writes a structured result JSON under
 `codex-automation/apps/route2048/workorders/`. If no release is pending, the
-control plane dispatches a fix worker for a reviewed safe candidate, or picks at
-most one safe legacy finding candidate for read-only revalidation.
+control plane dispatches as many reviewed safe fix candidates as the worker
+batch and lane-conflict gates allow, then uses remaining slots for read-only
+legacy revalidation or discovery.
+
+Safe fix batching is lane-aware. Different `conflict_key` values may run in
+parallel. The same lane remains serialized, but multiple lightweight findings
+may be put into one fix workorder when they share the same worker lane and
+focused verification fingerprint.
 
 Manual product worktree sync/status run:
 

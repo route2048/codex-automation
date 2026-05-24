@@ -119,6 +119,9 @@ RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
+MAX_FINDINGS_PER_FIX_WORKORDER = 3
+RISK_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
+EFFORT_SORT_ORDER = {"low": 0, "medium": 1, "unknown": 2, "high": 3}
 DEFAULT_WORKER_LANE_BY_OWNER = {
     "client": "client-app-routes",
     "control-plane": "control-plane",
@@ -639,7 +642,7 @@ def lane_match_score(lane: dict[str, Any], item: dict[str, Any]) -> int:
     for path in paths:
         for prefix in lane.get("paths", []):
             if path_is_under(path, str(prefix)):
-                score += 8 + len(str(prefix)) // 8
+                score += 50 + len(str(prefix))
     text = item_search_text(item)
     for keyword in lane.get("keywords", []):
         if str(keyword).lower() in text:
@@ -2454,13 +2457,58 @@ def next_discovery_candidate(queue: list[dict[str, Any]], excluded_routing_keys:
     return None
 
 
-def next_fix_candidate(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
-    """Return the oldest reviewed finding that is ready for a fix worker."""
+def existing_fix_source_ids(queue: list[dict[str, Any]]) -> set[str]:
+    """Return source queue ids already covered by queued fix workorders."""
+
+    source_ids: set[str] = set()
+    for item in queue:
+        if item.get("kind") != "legacy_finding_fix":
+            continue
+        if item.get("source_queue_id"):
+            source_ids.add(str(item["source_queue_id"]))
+        if isinstance(item.get("source_queue_ids"), list):
+            source_ids.update(str(source_id) for source_id in item["source_queue_ids"] if source_id)
+    return source_ids
+
+
+def worker_result_command_fingerprint(candidate: dict[str, Any]) -> str:
+    """Return a grouping fingerprint for reviewed fix verification commands."""
+
+    verification = candidate.get("verification") if isinstance(candidate.get("verification"), dict) else {}
+    commands: list[str] = []
+    for key in ("suggested_commands", "already_run"):
+        values = verification.get(key) if isinstance(verification, dict) else None
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if isinstance(value, dict) and value.get("command"):
+                commands.append(str(value["command"]))
+            elif isinstance(value, str):
+                commands.append(value)
+    if not commands:
+        return f"single:{candidate.get('id', '')}"
+    return compact_digest(json.dumps(sorted(dict.fromkeys(commands)), ensure_ascii=False))
+
+
+def fix_group_key(candidate: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return the conservative grouping key for lightweight fix batching."""
+
+    routed = enrich_item_worker_routing(dict(candidate))
+    return (
+        item_routing_key(routed),
+        str(routed.get("risk") or "unknown"),
+        str(routed.get("effort") or "unknown"),
+        worker_result_command_fingerprint(routed),
+    )
+
+
+def reviewed_fix_candidates(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> list[dict[str, Any]]:
+    """Return reviewed findings that are ready for autonomous fix workers."""
 
     excluded_routing_keys = excluded_routing_keys or set()
-    existing_fix_sources = {str(item.get("source_queue_id")) for item in queue if item.get("kind") == "legacy_finding_fix"}
+    existing_fix_sources = existing_fix_source_ids(queue)
     candidates = [
-        item
+        enrich_item_worker_routing(dict(item))
         for item in queue
         if item.get("kind") == "legacy_finding_import"
         and item.get("status") == "reviewed"
@@ -2469,48 +2517,101 @@ def next_fix_candidate(queue: list[dict[str, Any]], excluded_routing_keys: set[s
         and not item.get("needs_user")
         and item_routing_key(enrich_item_worker_routing(dict(item))) not in excluded_routing_keys
     ]
-    candidates.sort(key=lambda item: (str(item.get("risk") or "unknown"), str(item.get("id") or "")))
-    return candidates[0] if candidates else None
+    candidates.sort(
+        key=lambda item: (
+            RISK_SORT_ORDER.get(str(item.get("risk") or "unknown"), RISK_SORT_ORDER["unknown"]),
+            EFFORT_SORT_ORDER.get(str(item.get("effort") or "unknown"), EFFORT_SORT_ORDER["unknown"]),
+            str(item.get("id") or ""),
+        )
+    )
+    return candidates
 
 
-def queue_item_from_fix_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
-    """Create a fix-worker queue item from a reviewed finding candidate."""
+def next_fix_candidate_group(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> list[dict[str, Any]]:
+    """Return the next same-lane reviewed finding group for a fix worker."""
 
+    candidates = reviewed_fix_candidates(queue, excluded_routing_keys)
+    if not candidates:
+        return []
+    first = candidates[0]
+    group_key = fix_group_key(first)
+    return [candidate for candidate in candidates if fix_group_key(candidate) == group_key][:MAX_FINDINGS_PER_FIX_WORKORDER]
+
+
+def queue_item_from_fix_candidates(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create a fix-worker queue item from reviewed finding candidates."""
+
+    if not candidates:
+        raise SystemExit("fix candidate group must not be empty")
     timestamp = now_iso()
-    item_id = f"fix-{candidate['id']}"
-    title = f"Fix {candidate.get('title') or candidate['id']}"
+    candidates = [enrich_item_worker_routing(dict(candidate)) for candidate in candidates]
+    first = candidates[0]
+    source_queue_ids = [str(candidate["id"]) for candidate in candidates]
+    source_paths = [str(candidate.get("source_path") or "") for candidate in candidates if candidate.get("source_path")]
+    item_id = f"fix-{source_queue_ids[0]}" if len(candidates) == 1 else f"fix-batch-{compact_digest('|'.join(source_queue_ids))}"
+    title = (
+        f"Fix {first.get('title') or source_queue_ids[0]}"
+        if len(candidates) == 1
+        else f"Fix {len(candidates)} {first.get('lane_label') or first['dispatch_worker_lane']} findings"
+    )
+    findings = [
+        {
+            "id": candidate["id"],
+            "source_path": candidate.get("source_path", ""),
+            "summary": candidate.get("result_summary") or candidate.get("summary", ""),
+            "title": candidate.get("title") or candidate["id"],
+            "verification": candidate.get("verification", {}),
+        }
+        for candidate in candidates
+    ]
     item = {
         "attempts": 0,
         "created_at": timestamp,
-        "dispatch_owner_area": candidate["dispatch_owner_area"],
-        "effort": candidate.get("effort", ""),
+        "dispatch_owner_area": first["dispatch_owner_area"],
+        "dispatch_worker_lane": first["dispatch_worker_lane"],
+        "conflict_key": first["conflict_key"],
+        "effort": first.get("effort", ""),
+        "findings": findings,
         "id": item_id,
         "kind": "legacy_finding_fix",
-        "legacy_status": candidate.get("legacy_status", ""),
-        "owner_area": candidate.get("owner_area", ""),
-        "priority": candidate.get("priority", ""),
-        "risk": candidate.get("risk", ""),
-        "severity": candidate.get("severity", ""),
-        "source_path": candidate.get("source_path", ""),
-        "source_queue_id": candidate["id"],
-        "source_result_summary": candidate.get("result_summary", ""),
+        "legacy_status": first.get("legacy_status", ""),
+        "owner_area": first.get("owner_area", ""),
+        "priority": first.get("priority", ""),
+        "risk": first.get("risk", ""),
+        "severity": first.get("severity", ""),
+        "source_path": source_paths[0] if source_paths else "",
+        "source_paths": source_paths,
+        "source_queue_id": source_queue_ids[0],
+        "source_queue_ids": source_queue_ids,
+        "source_result_summaries": [candidate.get("result_summary", "") for candidate in candidates],
+        "source_result_summary": first.get("result_summary", ""),
         "status": "pending",
-        "summary": f"Autonomously fix reviewed finding `{candidate.get('title') or candidate['id']}`.",
+        "summary": (
+            f"Autonomously fix reviewed finding `{first.get('title') or source_queue_ids[0]}`."
+            if len(candidates) == 1
+            else f"Autonomously fix {len(candidates)} reviewed findings in `{first['dispatch_worker_lane']}`."
+        ),
         "title": title,
         "updated_at": timestamp,
-        "verification": candidate.get("verification", {}),
+        "verification": first.get("verification", {}),
     }
     enrich_item_worker_routing(item)
     item["display_name"] = display_name_for_item(item)
     return item
 
 
-def pending_queue_item(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
+def pending_queue_item(
+    queue: list[dict[str, Any]],
+    excluded_routing_keys: set[str] | None = None,
+    *,
+    kinds: set[str] | None = None,
+) -> dict[str, Any] | None:
     """Return the oldest pending legacy finding queue item."""
 
     excluded_routing_keys = excluded_routing_keys or set()
+    allowed_kinds = kinds or {"legacy_finding_import", "legacy_finding_fix", "discovery_scan"}
     for item in queue:
-        if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix", "discovery_scan"} and item.get("status") == "pending":
+        if item.get("kind") in allowed_kinds and item.get("status") == "pending":
             if item_routing_key(enrich_item_worker_routing(dict(item))) in excluded_routing_keys:
                 continue
             return item
@@ -2825,11 +2926,14 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "worker_lane": item.get("dispatch_worker_lane", ""),
             "conflict_key": item.get("conflict_key", ""),
             "allowed_paths": item.get("allowed_paths", []),
+            "findings": item.get("findings", []),
             "queue_item": item,
             "result_path": workspace_relative(result_path),
             "result_schema": {
                 "changed_files": "array of workspace-relative product paths changed by the fix",
                 "commit_sha": "commit created on codex/automation-route2048; empty only when blocked/failed",
+                "fixed_source_queue_ids": "optional array of source queue ids fixed by this workorder",
+                "blocked_source_queue_ids": "optional array of source queue ids intentionally left blocked",
                 "needs_user": "boolean",
                 "next_action": "merge_to_develop | ask_user | requeue_investigation | no_action",
                 "recommendation": "fixed | ask_user | approval_required | more_investigation | no_action",
@@ -3005,6 +3109,13 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
             ]
         )
     if item.get("kind") == "legacy_finding_fix":
+        findings = item.get("findings") if isinstance(item.get("findings"), list) else []
+        if not findings:
+            findings = [{"id": item.get("source_queue_id", ""), "source_path": item.get("source_path", ""), "title": item.get("title", "")}]
+        finding_lines = [
+            f"- {finding.get('id', '')}: {finding.get('title', '')} ({finding.get('source_path', '')})"
+            for finding in findings
+        ]
         return "\n".join(
             [
                 f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
@@ -3013,7 +3124,6 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 "",
                 f"Workorder: {workspace_relative(workorder_path)}",
                 f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
-                f"Finding: {item['source_path']}",
                 f"Title: {item['title']}",
                 f"Owner area: {item['dispatch_owner_area']}",
                 f"Worker lane: {item.get('dispatch_worker_lane', '')}",
@@ -3021,9 +3131,13 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
                 f"Commit branch: {PRODUCT_WORKTREE_BRANCH}",
                 "",
+                "Findings in this workorder:",
+                *finding_lines,
+                "",
                 "Instructions:",
-                "- Read the workorder JSON, the finding file, and the synced review summary.",
+                "- Read the workorder JSON, every listed finding file, and the synced review summaries.",
                 "- Implement the smallest root-cause fix inside codex-automation/.worktrees/route2048 only.",
+                "- If the workorder contains multiple findings, fix them in one commit only when they truly share the same lane, root cause, and focused verification. Otherwise fix the safe subset and report the rest as blocked.",
                 "- Stay within the owner-area boundary. If the fix touches auth, security, payments, billing, deploy/provider state, DB schema/migration, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specification, stop and write a blocked result.",
                 "- Run focused verification for the changed area. Broaden only when shared behavior changed.",
                 "- Stage only explicit changed paths with git -C codex-automation/.worktrees/route2048 add -- <paths>; never use git add .",
@@ -5176,15 +5290,20 @@ def next_worker_batch_item(
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, excluded_routing_keys)
+    item = pending_queue_item(queue, excluded_routing_keys, kinds={"legacy_finding_fix"})
     if item:
-        return item, "dispatch_pending", ["Dispatched one pending queue item."], False
+        return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
 
     if fix_dispatches < max_fix_dispatches:
-        fix_candidate = next_fix_candidate(queue, excluded_routing_keys)
-        if fix_candidate:
-            item = queue_item_from_fix_candidate(fix_candidate)
-            return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding {fix_candidate['id']}."], True
+        fix_candidates = next_fix_candidate_group(queue, excluded_routing_keys)
+        if fix_candidates:
+            item = queue_item_from_fix_candidates(fix_candidates)
+            source_ids = ", ".join(str(candidate["id"]) for candidate in fix_candidates)
+            return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding(s): {source_ids}."], True
+
+    item = pending_queue_item(queue, excluded_routing_keys, kinds={"legacy_finding_import", "discovery_scan"})
+    if item:
+        return item, "dispatch_pending", ["Dispatched one pending investigation queue item."], False
 
     proposal = next_dispatchable_proposal(queue, excluded_routing_keys)
     if proposal:
@@ -5198,6 +5317,15 @@ def next_worker_batch_item(
     return None, "approval_needed" if approval_needed_count() else "no_op", [], False
 
 
+def effective_max_fix_dispatches(args: argparse.Namespace) -> int:
+    """Return the effective autonomous fix dispatch cap for this run."""
+
+    configured = getattr(args, "max_fix_dispatches", None)
+    if configured is None:
+        return int(args.max_worker_dispatches)
+    return int(configured)
+
+
 def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch multiple independent worker items without waiting for completion."""
 
@@ -5206,13 +5334,14 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     excluded_routing_keys = unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
     fix_dispatches = 0
+    max_fix_dispatches = effective_max_fix_dispatches(args)
     local_queue = [dict(item) for item in queue]
     for _ in range(args.max_worker_dispatches):
         item, action, notes, should_append = next_worker_batch_item(
             local_queue if args.dry_run else read_queue(),
             excluded_routing_keys=excluded_routing_keys,
             fix_dispatches=fix_dispatches,
-            max_fix_dispatches=args.max_fix_dispatches,
+            max_fix_dispatches=max_fix_dispatches,
         )
         if not item:
             break
@@ -5537,7 +5666,7 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--allow-staging-deploy is only valid with --deploy-env staging")
     if args.max_worker_dispatches < 1:
         raise SystemExit("--max-worker-dispatches must be at least 1")
-    if args.max_fix_dispatches < 0:
+    if args.max_fix_dispatches is not None and args.max_fix_dispatches < 0:
         raise SystemExit("--max-fix-dispatches must be at least 0")
 
 
@@ -5839,7 +5968,7 @@ def main() -> int:
     parser.add_argument("--allow-product-commit", action="store_true")
     parser.add_argument("--wait-workers", action="store_true")
     parser.add_argument("--max-worker-dispatches", type=int, default=3)
-    parser.add_argument("--max-fix-dispatches", type=int, default=1)
+    parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
     args = parser.parse_args()
     validate_flag_combination(args)
