@@ -137,7 +137,16 @@ RUNTIME_STATE_REFERENCE = (
     "codex-automation/apps/route2048/workorders/, "
     "codex-automation/apps/route2048/workers/registry.json"
 )
-MAX_WORKER_ARCHIVES_PER_RUN = 8
+MAX_WORKER_ARCHIVES_PER_RUN = 24
+PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER = "automation product worktree has uncommitted changes"
+PRODUCT_WORKTREE_RELEASE_NON_BLOCKING_BLOCKERS = {PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER}
+CLOSED_QUEUE_STATUSES = {
+    "closed",
+    "closed_by_cleanup",
+    "closed_by_user",
+    "completed",
+    "done",
+}
 PROTECTED_THREAD_IDS = {
     "019e49f1-d13d-72e0-93f7-2eda2e345376",
     "019e53e5-688b-7003-8da3-5eee69a056bc",
@@ -1486,6 +1495,16 @@ def classify_worker_lifecycle(
             "reason": "worker is already retired",
             "retire_status": str(worker.get("status") or "retired"),
         }
+    if queue_status in CLOSED_QUEUE_STATUSES:
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": f"queue item is already closed as {queue_status}",
+            "retire_status": "retired_after_queue_closed",
+            "queue_close_status": queue_status,
+        }
     if queue_status == "close_candidate":
         return {
             **base,
@@ -2349,6 +2368,17 @@ def deploy_runner_command(env: str, *deploy_args: str) -> str:
     )
 
 
+def product_worktree_control_blockers(status: dict[str, Any]) -> list[str]:
+    """Return product-worktree blockers that must stop sync/integration scheduling."""
+
+    blockers = [str(blocker) for blocker in status.get("blockers", []) if blocker]
+    if not blockers:
+        return []
+    if int(status.get("source_ahead") or 0) > 0 or int(status.get("product_ahead") or 0) > 0:
+        return blockers
+    return [blocker for blocker in blockers if blocker not in PRODUCT_WORKTREE_RELEASE_NON_BLOCKING_BLOCKERS]
+
+
 def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     """Return whether the automation product worktree is current and syncable."""
 
@@ -2415,7 +2445,7 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
         status["blockers"].append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
         integration_blockers.append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
     if product_dirty:
-        status["blockers"].append("automation product worktree has uncommitted changes")
+        status["blockers"].append(PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER)
     if canonical_source_head != product_source_head:
         status["blockers"].append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
         integration_blockers.append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
@@ -2430,6 +2460,12 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
 
     status["candidate"] = bool(source_ahead > 0)
     status["blocked"] = bool(status["blockers"])
+    control_blockers = product_worktree_control_blockers(status)
+    status["control_blockers"] = control_blockers
+    status["release_non_blocking_blockers"] = [
+        blocker for blocker in status["blockers"] if blocker not in set(control_blockers)
+    ]
+    status["release_lane_can_continue"] = bool(status["blocked"] and not control_blockers)
     status["integration_blockers"] = integration_blockers
     status["integration_candidate"] = bool(product_ahead > 0 and not integration_blockers)
     status["integration_blocked"] = bool(product_ahead > 0 and integration_blockers)
@@ -2448,7 +2484,10 @@ def product_sync_action(status: dict[str, Any]) -> str | None:
         return "product_worktree_merge_resolution"
     if status.get("syncable"):
         return "product_worktree_sync"
-    if status.get("blocked") and status.get("needs_attention"):
+    control_blockers = status.get("control_blockers")
+    if control_blockers is None:
+        control_blockers = product_worktree_control_blockers(status)
+    if status.get("blocked") and status.get("needs_attention") and control_blockers:
         return "product_worktree_sync_blocked"
     return None
 
@@ -2465,12 +2504,14 @@ def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
     }
     blocker_digest = compact_digest(json.dumps(blocker_payload, ensure_ascii=False, sort_keys=True))
     product_head = str(status.get("product_head") or "unknown")
-    suffix = product_head[:12] if action == "product_worktree_integrate" else source_head[:12] if action == "product_worktree_sync" else blocker_digest
-    state = "pending" if action in {"product_worktree_sync", "product_worktree_integrate", "product_worktree_merge_resolution"} else "blocked"
+    suffix = product_head[:12] if action == "product_worktree_integrate" else source_head[:12] if action in {"product_worktree_sync", "product_worktree_current"} else blocker_digest
+    state = "pending" if action in {"product_worktree_sync", "product_worktree_integrate", "product_worktree_merge_resolution"} else "current" if action == "product_worktree_current" else "blocked"
     if action == "product_worktree_integrate":
         title = f"Integrate automation product commits into {status.get('source_branch', 'develop')} {product_head[:12]}"
     elif action == "product_worktree_sync":
         title = f"Sync automation product worktree to {status.get('source_branch', 'develop')} {source_head[:12]}"
+    elif action == "product_worktree_current":
+        title = f"Automation product worktree refs are current at {source_head[:12]}"
     elif action == "product_worktree_merge_resolution":
         title = f"Resolve automation worktree integration conflict for {status.get('source_branch', 'develop')} {product_head[:12]}"
     else:
@@ -2490,10 +2531,13 @@ def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
         "blockers": status.get("blockers", []),
         "canonical_dirty_files": status.get("canonical_dirty_files", []),
         "canonical_dirty_overlap": status.get("canonical_dirty_overlap", []),
+        "control_blockers": status.get("control_blockers", []),
         "integration_blockers": status.get("integration_blockers", []),
         "integration_dirty_overlap": status.get("integration_dirty_overlap", []),
         "integration_paths": status.get("integration_paths", []),
         "product_dirty_files": status.get("product_dirty_files", []),
+        "release_lane_can_continue": status.get("release_lane_can_continue", False),
+        "release_non_blocking_blockers": status.get("release_non_blocking_blockers", []),
     }
 
 
@@ -7272,8 +7316,7 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
     source_branch = release_config(args.deploy_env)["source_branch"]
     status = product_worktree_status(source_branch)
     action = product_sync_action(status) or "product_worktree_current"
-    item = product_sync_item(status, action if action != "product_worktree_current" else "product_worktree_sync")
-    item["status"] = "current" if action == "product_worktree_current" else item["status"]
+    item = product_sync_item(status, action)
     if args.dry_run:
         return {
             "ok": True,
@@ -7285,7 +7328,10 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
 
     if action == "product_worktree_current":
         record_product_worktree_sync(action, status)
-        report = write_run_report(action, item, None, ["Automation product worktree is already current."])
+        notes = ["Automation product worktree refs are already current."]
+        if status.get("release_lane_can_continue"):
+            notes.append("Review-gated dirty leftovers remain visible but do not block ref-based staging release evaluation.")
+        report = write_run_report(action, item, None, notes)
         notification = notify_gmail(
             action=action,
             item=item,

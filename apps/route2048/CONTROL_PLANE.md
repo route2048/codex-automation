@@ -64,15 +64,16 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    the first one.
 5. Run worker lifecycle cleanup after result sync. The control plane may retire
    and archive high-confidence finished worker threads when the worker is
-   already retired, the queue item is a close candidate, or a user explicitly
-   said in a Codex thread that the worker/session/workorder is done. It must not
-   archive running, needs-attention, protected control-plane, or unresolved
-   judgment-waiting threads.
+   already retired, the queue item is closed or a close candidate, or a user
+   explicitly said in a Codex thread that the worker/session/workorder is done.
+   It should archive these clear cases aggressively within the per-run cap, but
+   must not archive running, needs-attention, protected control-plane, or
+   unresolved judgment-waiting threads.
 6. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
 7. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it.
+8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it. If the automation product worktree is already at the canonical `develop` ref and has no committed worker changes to integrate, review-gated dirty leftovers do not globally stop the ref-based release lane.
 9. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
 10. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
 11. If no product sync or integration action is pending, evaluate the staging release lane.
@@ -272,7 +273,10 @@ python3 apps/route2048/control_plane.py product-auto-commit --json
 behind `develop`, or integrates committed worker changes from
 `codex/automation-route2048` into canonical `develop` when the automation
 worktree is ahead. Canonical dirty files are handled by the auto-commit lane and
-are not used as the sync source unless committed.
+are not used as the sync source unless committed. If the automation product
+worktree only has review-gated dirty leftovers while both refs are already
+aligned, that state remains visible in status but does not block staging release
+evaluation.
 
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
