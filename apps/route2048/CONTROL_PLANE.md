@@ -198,9 +198,14 @@ product dirty paths overlap the integration paths. A
 `package.json` change is safe only when JSON comparison proves the top-level
 `scripts` object is the only changed dependency-manifest field; dependency,
 package manager, workspace, engine, or lockfile changes remain blocked.
-When a blocked entry exists in an owner group, the rest of that owner group is
-held back too, so the control plane does not commit half of a DB/auth/deploy
-change while leaving the approval-gated part behind.
+Auto-commit classification uses inferred change-sets, not only file owner
+groups. The control plane extracts bounded path/diff terms such as
+`llm-accounting-outbox`, `shared-engine`, `native-shell`, `search`, and
+`copilot`; when a blocked anchor such as a DB migration, secret/runtime-looking
+file, dependency manifest, or approval-gated path exists, directly related
+files in the same inferred change-set are held back with it. Unrelated safe
+change-sets may still be committed so one blocked decision does not stop the
+whole automation loop.
 High-risk paths remain review-gated. Overlapping dirty paths no longer remain a
 silent dead end: the control plane creates a `git-merge-resolution` workorder
 that asks a dedicated worker to read both `apps/route2048` and

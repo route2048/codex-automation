@@ -534,6 +534,105 @@ AUTO_COMMIT_SECRET_PATTERNS = (
     re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{12,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
 )
+AUTO_COMMIT_INTENT_TEXT_LIMIT = 200_000
+AUTO_COMMIT_INTENT_STOPWORDS = {
+    "000",
+    "2048",
+    "add",
+    "api",
+    "app",
+    "build",
+    "client",
+    "conf",
+    "config",
+    "container",
+    "contract",
+    "core",
+    "data",
+    "file",
+    "from",
+    "gen",
+    "index",
+    "init",
+    "json",
+    "main",
+    "model",
+    "models",
+    "module",
+    "page",
+    "py",
+    "route2048",
+    "router",
+    "routers",
+    "schema",
+    "schemas",
+    "service",
+    "services",
+    "src",
+    "style",
+    "test",
+    "tests",
+    "tsx",
+    "type",
+    "types",
+    "value",
+    "yaml",
+    "yml",
+}
+AUTO_COMMIT_STRONG_INTENT_TERMS = {
+    "accounting",
+    "agent",
+    "alembic",
+    "android",
+    "artifact",
+    "auth",
+    "billing",
+    "chat",
+    "copilot",
+    "deploy",
+    "dispatch",
+    "engine",
+    "fly",
+    "inventory",
+    "ios",
+    "llm",
+    "migration",
+    "native",
+    "outbox",
+    "payments",
+    "plan",
+    "project",
+    "provider",
+    "quota",
+    "runtime",
+    "search",
+    "shared",
+    "skill",
+    "source",
+    "staging",
+    "sync",
+    "tauri",
+    "usage",
+    "worker",
+}
+AUTO_COMMIT_BROAD_INTENT_TERMS = {"agent", "artifact", "deploy", "project", "provider", "runtime", "shared", "source", "sync"}
+AUTO_COMMIT_NARROW_INTENT_TERMS = AUTO_COMMIT_STRONG_INTENT_TERMS - AUTO_COMMIT_BROAD_INTENT_TERMS
+AUTO_COMMIT_CROSS_OWNER_SINGLE_INTENT_TERMS = {
+    "auth",
+    "billing",
+    "copilot",
+    "dispatch",
+    "payments",
+    "quota",
+    "search",
+    "tauri",
+}
+AUTO_COMMIT_COMPOUND_INTENT_PRIORITY = (
+    "llm-accounting-outbox",
+    "shared-engine",
+    "native-shell",
+    "deploy-inventory",
+)
 
 
 def read_json(path: Path) -> Any:
@@ -1794,19 +1893,157 @@ def running_product_writer_dispatches(workers: dict[str, Any] | None = None) -> 
 def auto_commit_group_for_path(path: str) -> str:
     """Classify a path into a small auto-commit owner group."""
 
-    if path.startswith(("reports/", "specs/", "tasks/", "reference/")) or Path(path).name in {"README.md", "AGENTS.md"}:
-        return "docs"
-    if "/tests/" in path or path.startswith(("tests/", "client/tests/")) or Path(path).name.startswith("test_"):
-        return "tests"
+    if path.startswith("deploy/") or path.startswith(".github/workflows/"):
+        return "deploy"
     if path.startswith("client/"):
         return "client"
     if path.startswith(("container/main/", "container/shared/")):
         return "main"
     if path.startswith(("container/session-orchestrator/", "container/session-runtime/")):
         return "runtime"
-    if path.startswith("deploy/"):
-        return "deploy-docs"
+    if path.startswith(("reports/", "specs/", "tasks/", "reference/")) or Path(path).name in {"README.md", "AGENTS.md"}:
+        return "docs"
+    if "/tests/" in path or path.startswith(("tests/", "client/tests/")) or Path(path).name.startswith("test_"):
+        return "tests"
     return "misc"
+
+
+def auto_commit_intent_terms_from_text(text: str) -> set[str]:
+    """Extract coarse semantic terms for auto-commit change-set grouping."""
+
+    normalized = text.lower().replace("_", " ").replace("-", " ")
+    tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", normalized)
+        if len(token) >= 3 and token not in AUTO_COMMIT_INTENT_STOPWORDS
+    }
+    relevant = {token for token in tokens if token in AUTO_COMMIT_STRONG_INTENT_TERMS}
+    if {"llm", "accounting", "outbox"}.issubset(tokens):
+        relevant.add("llm-accounting-outbox")
+    if {"native", "shell"}.issubset(tokens) or {"tauri", "android"}.issubset(tokens) or {"tauri", "ios"}.issubset(tokens):
+        relevant.add("native-shell")
+    if {"deploy", "inventory"}.issubset(tokens):
+        relevant.add("deploy-inventory")
+    if {"shared", "engine"}.issubset(tokens):
+        relevant.add("shared-engine")
+    return relevant
+
+
+def auto_commit_entry_text(entry: dict[str, Any], *, cwd: Path, block_reason: str | None) -> str:
+    """Return bounded non-secret text used only for local change-set classification."""
+
+    path_values = [str(path) for path in entry.get("paths", []) if path]
+    text_parts = list(path_values)
+    if block_reason == "secret/runtime-looking path":
+        return "\n".join(text_parts)
+    cached_diff_result = git_run(["diff", "--cached", "--", *path_values], cwd=cwd) if path_values else None
+    if cached_diff_result and cached_diff_result.returncode == 0 and cached_diff_result.stdout:
+        text_parts.append(cached_diff_result.stdout[:AUTO_COMMIT_INTENT_TEXT_LIMIT])
+    diff_result = git_run(["diff", "--", *path_values], cwd=cwd) if path_values else None
+    if diff_result and diff_result.returncode == 0 and diff_result.stdout:
+        text_parts.append(diff_result.stdout[:AUTO_COMMIT_INTENT_TEXT_LIMIT])
+    status = str(entry.get("status") or "")
+    if "?" in status:
+        for path in path_values:
+            candidate = cwd / path
+            try:
+                if candidate.is_file() and candidate.stat().st_size <= AUTO_COMMIT_INTENT_TEXT_LIMIT:
+                    text_parts.append(candidate.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
+    return "\n".join(text_parts)
+
+
+def auto_commit_change_set_payload(entry: dict[str, Any], *, cwd: Path) -> dict[str, Any]:
+    """Build the internal payload used to group dirty paths by intent."""
+
+    owner_group = auto_commit_group_for_path(str(entry["path"]))
+    reason = auto_commit_block_reason(entry, cwd=cwd)
+    text = auto_commit_entry_text(entry, cwd=cwd, block_reason=reason)
+    intent_terms = auto_commit_intent_terms_from_text(text)
+    return {
+        "status": entry["status"],
+        "path": entry["path"],
+        "paths": entry["paths"],
+        "owner_group": owner_group,
+        "intent_terms": sorted(intent_terms),
+        "reason": reason,
+    }
+
+
+def auto_commit_payloads_related(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Return whether two dirty entries appear to belong to the same change-set."""
+
+    left_terms = set(left.get("intent_terms") or [])
+    right_terms = set(right.get("intent_terms") or [])
+    shared = left_terms & right_terms
+    if not shared:
+        return False
+    compound_shared = {term for term in shared if "-" in term}
+    if compound_shared:
+        return True
+    narrow_shared = shared & AUTO_COMMIT_NARROW_INTENT_TERMS
+    if left.get("owner_group") == right.get("owner_group") and left.get("owner_group") not in {"docs", "misc", "tests"}:
+        return bool(narrow_shared)
+    if narrow_shared & AUTO_COMMIT_CROSS_OWNER_SINGLE_INTENT_TERMS:
+        return True
+    return len(narrow_shared) >= 2
+
+
+def auto_commit_change_set_name(payloads: list[dict[str, Any]]) -> str:
+    """Return a stable human-readable group name for an inferred change-set."""
+
+    owner_order = ["auth", "payments", "deploy", "main", "runtime", "client", "docs", "tests", "misc"]
+    owners = {str(payload.get("owner_group") or "misc") for payload in payloads}
+    owner = next((candidate for candidate in owner_order if candidate in owners), sorted(owners)[0] if owners else "misc")
+    term_counts: dict[str, int] = {}
+    for payload in payloads:
+        for term in payload.get("intent_terms") or []:
+            if term in AUTO_COMMIT_INTENT_STOPWORDS:
+                continue
+            term_counts[term] = term_counts.get(term, 0) + 1
+    compound_terms = {term for term in term_counts if "-" in term}
+    for term in AUTO_COMMIT_COMPOUND_INTENT_PRIORITY:
+        if term in compound_terms:
+            return f"{owner}/{term}"
+    if compound_terms:
+        return f"{owner}/{sorted(compound_terms)[0]}"
+    strong_terms = [
+        term
+        for term, _count in sorted(term_counts.items(), key=lambda item: (-item[1], item[0]))
+        if term in AUTO_COMMIT_STRONG_INTENT_TERMS or "-" in term
+    ]
+    if strong_terms:
+        suffix = "-".join(strong_terms[:3])
+        return f"{owner}/{suffix}"
+    return owner
+
+
+def auto_commit_public_payload(payload: dict[str, Any], *, group: str) -> dict[str, Any]:
+    """Return the JSON-safe public view of one dirty entry classification."""
+
+    return {
+        "status": payload["status"],
+        "path": payload["path"],
+        "paths": payload["paths"],
+        "group": group,
+        "owner_group": payload.get("owner_group") or "misc",
+        "change_set_terms": payload.get("intent_terms") or [],
+    }
+
+
+def auto_commit_block_priority(reason: str | None) -> int:
+    """Return deterministic ordering for blocked anchors."""
+
+    if reason == "DB migration path":
+        return 0
+    if reason == "dependency manifest or lockfile":
+        return 1
+    if reason == "approval-gated path":
+        return 2
+    if reason == "secret/runtime-looking path":
+        return 3
+    return 4
 
 
 def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, required_branch: str | None = None) -> dict[str, Any]:
@@ -1847,25 +2084,33 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
                 "reason": f"{root_label} auto-commit requires branch {required_branch}, got {current_branch or '(detached)'}",
             }
         )
-    for entry in entries:
-        group = auto_commit_group_for_path(str(entry["path"]))
-        reason = auto_commit_block_reason(entry, cwd=cwd)
-        entry_payload = {
-            "status": entry["status"],
-            "path": entry["path"],
-            "paths": entry["paths"],
-            "group": group,
-        }
-        if reason:
-            blocked.append({**entry_payload, "reason": reason})
+    payloads = [auto_commit_change_set_payload(entry, cwd=cwd) for entry in entries]
+    assigned_indexes: set[int] = set()
+    blocked_anchor_indexes = sorted(
+        [index for index, payload in enumerate(payloads) if payload.get("reason")],
+        key=lambda index: (auto_commit_block_priority(str(payloads[index].get("reason") or "")), index),
+    )
+    for anchor_index in blocked_anchor_indexes:
+        if anchor_index in assigned_indexes:
             continue
-        groups.setdefault(group, []).append(entry_payload)
-    blocked_groups = {str(entry.get("group") or "") for entry in blocked if entry.get("group")}
-    for group in sorted(blocked_groups):
-        if group not in groups:
+        anchor = payloads[anchor_index]
+        component_indexes = [
+            index
+            for index, payload in enumerate(payloads)
+            if index not in assigned_indexes and (index == anchor_index or auto_commit_payloads_related(anchor, payload))
+        ]
+        group = auto_commit_change_set_name([anchor])
+        for index in component_indexes:
+            payload = payloads[index]
+            public_payload = auto_commit_public_payload(payload, group=group)
+            reason = str(payload.get("reason") or "same change-set has blocked entries")
+            blocked.append({**public_payload, "reason": reason})
+            assigned_indexes.add(index)
+    for index, payload in enumerate(payloads):
+        if index in assigned_indexes:
             continue
-        for entry_payload in groups.pop(group):
-            blocked.append({**entry_payload, "reason": "same owner group has blocked entries"})
+        group = auto_commit_change_set_name([payload])
+        groups.setdefault(group, []).append(auto_commit_public_payload(payload, group=group))
 
     status.update(
         {
