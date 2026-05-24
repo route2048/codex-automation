@@ -217,6 +217,12 @@ Paths matched by gitignore rules are also blocked from autonomous commit even
 when they are already tracked. The control plane must not use `git add -f` for
 generated or ignored paths such as `client/src-tauri/gen/`; those
 source-of-truth decisions stay review-gated.
+Each auto-commit group runs `git diff --cached --check` before commit. Harmless
+extra blank lines at EOF may be normalized deterministically for the selected
+paths and rechecked. Other whitespace, secret-scan, add, or commit failures are
+recorded as skipped groups, the selected paths are unstaged back to the working
+tree, and `run-once` must still return JSON/report state instead of crashing
+before notification.
 Auto-commit classification uses inferred change-sets, not only file owner
 groups. The control plane extracts bounded path/diff terms such as
 `llm-accounting-outbox`, `shared-engine`, `native-shell`, `search`, and

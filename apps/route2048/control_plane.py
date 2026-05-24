@@ -2269,6 +2269,62 @@ def ensure_no_secret_like_staged_diff(paths: list[str], *, cwd: Path) -> None:
                 raise SystemExit(f"auto-commit secret scan blocked selected paths on pattern {pattern.pattern!r}")
 
 
+def unstage_auto_commit_paths(paths: list[str], *, cwd: Path) -> str:
+    """Return selected auto-commit paths to the working tree after a group failure."""
+
+    if not paths:
+        return ""
+    result = git_run(["reset", "-q", "HEAD", "--", *paths], cwd=cwd)
+    return result.stderr.strip() or result.stdout.strip()
+
+
+def diff_check_eof_blank_paths(output: str, paths: list[str]) -> list[str]:
+    """Return selected paths that only need extra EOF blank lines removed."""
+
+    selected = set(paths)
+    matched: list[str] = []
+    for line in output.splitlines():
+        match = re.match(r"^(.*?):\d+: new blank line at EOF\.$", line.strip())
+        if not match:
+            continue
+        path = match.group(1)
+        if path in selected and path not in matched:
+            matched.append(path)
+    return matched
+
+
+def strip_extra_eof_blank_lines(path: Path) -> bool:
+    """Remove extra blank lines at EOF from a text file, preserving one final newline."""
+
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not raw or b"\x00" in raw:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    fixed = re.sub(r"(\r?\n)[ \t]*(\r?\n)+\Z", r"\1", text)
+    if fixed == text:
+        return False
+    path.write_text(fixed, encoding="utf-8")
+    return True
+
+
+def auto_fix_diff_check(paths: list[str], *, cwd: Path, output: str) -> list[str]:
+    """Apply deterministic whitespace fixes for selected auto-commit paths."""
+
+    fixed: list[str] = []
+    for relative_path in diff_check_eof_blank_paths(output, paths):
+        if strip_extra_eof_blank_lines(cwd / relative_path):
+            fixed.append(relative_path)
+    if fixed:
+        git_run(["add", "-A", "--", *fixed], cwd=cwd)
+    return fixed
+
+
 def auto_commit_message(group: str, report_path_value: str, *, root_label: str) -> str:
     """Return an autonomous product commit message for one owner group."""
 
@@ -2293,6 +2349,7 @@ def execute_auto_commit_for(status: dict[str, Any], report_path_value: str, *, c
         raise SystemExit(f"auto-commit for {root_label} requires branch {required_branch}")
 
     commits: list[dict[str, Any]] = []
+    skipped_groups: list[dict[str, Any]] = []
     for group in sorted(groups):
         entries = groups[group]
         paths = sorted({path for entry in entries for path in entry.get("paths", []) if path})
@@ -2301,16 +2358,40 @@ def execute_auto_commit_for(status: dict[str, Any], report_path_value: str, *, c
         add_result = git_run(["add", "-A", "--", *paths], cwd=cwd)
         if add_result.returncode != 0:
             message = add_result.stderr.strip() or add_result.stdout.strip() or f"exit status {add_result.returncode}"
-            raise SystemExit(f"git add failed for auto-commit group {group}: {message}")
+            unstage_auto_commit_paths(paths, cwd=cwd)
+            skipped_groups.append({"group": group, "paths": paths, "reason": "git add failed", "message": message})
+            continue
         check_result = git_run(["diff", "--cached", "--check", "--", *paths], cwd=cwd)
         if check_result.returncode != 0:
             message = check_result.stderr.strip() or check_result.stdout.strip() or f"exit status {check_result.returncode}"
-            raise SystemExit(f"git diff --check failed for auto-commit group {group}: {message}")
-        ensure_no_secret_like_staged_diff(paths, cwd=cwd)
+            fixed_paths = auto_fix_diff_check(paths, cwd=cwd, output=message)
+            if fixed_paths:
+                check_result = git_run(["diff", "--cached", "--check", "--", *paths], cwd=cwd)
+                message = check_result.stderr.strip() or check_result.stdout.strip() or f"exit status {check_result.returncode}"
+            if check_result.returncode != 0:
+                unstage_auto_commit_paths(paths, cwd=cwd)
+                skipped_groups.append(
+                    {
+                        "group": group,
+                        "paths": paths,
+                        "reason": "git diff --check failed",
+                        "message": message,
+                        "auto_fixed_paths": fixed_paths,
+                    }
+                )
+                continue
+        try:
+            ensure_no_secret_like_staged_diff(paths, cwd=cwd)
+        except SystemExit as exc:
+            unstage_auto_commit_paths(paths, cwd=cwd)
+            skipped_groups.append({"group": group, "paths": paths, "reason": "secret scan failed", "message": str(exc)})
+            continue
         commit_result = git_run(["commit", "--only", "-m", auto_commit_message(group, report_path_value, root_label=root_label), "--", *paths], cwd=cwd)
         if commit_result.returncode != 0:
             message = commit_result.stderr.strip() or commit_result.stdout.strip() or f"exit status {commit_result.returncode}"
-            raise SystemExit(f"git commit failed for auto-commit group {group}: {message}")
+            unstage_auto_commit_paths(paths, cwd=cwd)
+            skipped_groups.append({"group": group, "paths": paths, "reason": "git commit failed", "message": message})
+            continue
         commit_sha = git_rev("HEAD", cwd=cwd)
         commits.append(
             {
@@ -2323,6 +2404,7 @@ def execute_auto_commit_for(status: dict[str, Any], report_path_value: str, *, c
     return {
         "ok": True,
         "commits": commits,
+        "skipped_groups": skipped_groups,
         "after": dirty_commit_status_for(
             cwd,
             root_field="canonical_product_root" if status.get("canonical_product_root") else "product_root" if status.get("product_root") else "repo_root",
@@ -2372,6 +2454,7 @@ def record_auto_commit(action: str, status: dict[str, Any], result: dict[str, An
         "committable_groups": sorted((status.get("committable_groups") or {}).keys()),
         "blocked_count": len(status.get("blocked_entries") or []),
         "commits": (result or {}).get("commits", []),
+        "skipped_groups": (result or {}).get("skipped_groups", []),
     }
     state["last_canonical_auto_commit_at"] = timestamp
     state["updated_at"] = timestamp
@@ -2394,6 +2477,7 @@ def record_product_worktree_auto_commit(action: str, status: dict[str, Any], res
         "committable_groups": sorted((status.get("committable_groups") or {}).keys()),
         "blocked_count": len(status.get("blocked_entries") or []),
         "commits": (result or {}).get("commits", []),
+        "skipped_groups": (result or {}).get("skipped_groups", []),
     }
     state["last_product_worktree_auto_commit_at"] = timestamp
     state["updated_at"] = timestamp
@@ -4926,6 +5010,15 @@ def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[st
             )
     else:
         lines.append("- none")
+    skipped_groups = result.get("skipped_groups") or []
+    lines.extend(["", "## Skipped Groups", ""])
+    if skipped_groups:
+        for item in skipped_groups:
+            lines.append(f"- {item.get('group', '')}: {item.get('reason', '')}: {item.get('message', '')}")
+            if item.get("auto_fixed_paths"):
+                lines.append(f"  auto_fixed_paths: {', '.join(item.get('auto_fixed_paths') or [])}")
+    else:
+        lines.append("- none")
     blocked_entries = status.get("blocked_entries") or []
     lines.extend(["", "## Blocked Entries", ""])
     if blocked_entries:
@@ -6881,10 +6974,12 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             }
         auto_report = report_path("canonical-auto-commit.md")
         auto_result = execute_auto_commit(auto_status, workspace_relative(auto_report))
-        auto_item["status"] = "committed"
+        skipped_count = len(auto_result.get("skipped_groups") or [])
+        auto_item["status"] = "committed" if auto_result["commits"] and not skipped_count else "partial" if auto_result["commits"] else "blocked"
         auto_item["commits"] = auto_result["commits"]
         auto_item["commit_count"] = len(auto_result["commits"])
-        auto_item["blocked_count"] = len(auto_status.get("blocked_entries") or [])
+        auto_item["blocked_count"] = len(auto_status.get("blocked_entries") or []) + skipped_count
+        auto_item["skipped_count"] = skipped_count
         record_auto_commit("canonical_auto_commit", auto_status, auto_result)
         write_auto_commit_report(auto_report, auto_status, auto_result)
         notification = notify_gmail(
@@ -6898,7 +6993,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         )
         return {
             "ok": True,
-            "mutated": True,
+            "mutated": bool(auto_result["commits"]),
             "action": "canonical_auto_commit",
             "auto_commit": auto_result,
             "notification": notification,
@@ -6930,10 +7025,12 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             }
         product_auto_report = report_path("product-worktree-auto-commit.md")
         product_auto_result = execute_product_worktree_auto_commit(product_auto_status, workspace_relative(product_auto_report))
-        product_auto_item["status"] = "committed"
+        skipped_count = len(product_auto_result.get("skipped_groups") or [])
+        product_auto_item["status"] = "committed" if product_auto_result["commits"] and not skipped_count else "partial" if product_auto_result["commits"] else "blocked"
         product_auto_item["commits"] = product_auto_result["commits"]
         product_auto_item["commit_count"] = len(product_auto_result["commits"])
-        product_auto_item["blocked_count"] = len(product_auto_status.get("blocked_entries") or [])
+        product_auto_item["blocked_count"] = len(product_auto_status.get("blocked_entries") or []) + skipped_count
+        product_auto_item["skipped_count"] = skipped_count
         record_product_worktree_auto_commit("product_worktree_auto_commit", product_auto_status, product_auto_result)
         write_auto_commit_report(product_auto_report, product_auto_status, product_auto_result)
         notification = notify_gmail(
@@ -6947,7 +7044,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         )
         return {
             "ok": True,
-            "mutated": True,
+            "mutated": bool(product_auto_result["commits"]),
             "action": "product_worktree_auto_commit",
             "auto_commit": product_auto_result,
             "notification": notification,
@@ -7522,10 +7619,12 @@ def auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
         }
     auto_report = report_path("canonical-auto-commit.md")
     result = execute_auto_commit(status, workspace_relative(auto_report))
-    item["status"] = "committed"
+    skipped_count = len(result.get("skipped_groups") or [])
+    item["status"] = "committed" if result["commits"] and not skipped_count else "partial" if result["commits"] else "blocked"
     item["commits"] = result["commits"]
     item["commit_count"] = len(result["commits"])
-    item["blocked_count"] = len(status.get("blocked_entries") or [])
+    item["blocked_count"] = len(status.get("blocked_entries") or []) + skipped_count
+    item["skipped_count"] = skipped_count
     record_auto_commit("canonical_auto_commit", status, result)
     write_auto_commit_report(auto_report, status, result)
     notification = notify_gmail(
@@ -7539,7 +7638,7 @@ def auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "mutated": True,
+        "mutated": bool(result["commits"]),
         "action": "canonical_auto_commit",
         "auto_commit": result,
         "notification": notification,
@@ -7572,10 +7671,12 @@ def product_auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
         }
     auto_report = report_path("product-worktree-auto-commit.md")
     result = execute_product_worktree_auto_commit(status, workspace_relative(auto_report))
-    item["status"] = "committed"
+    skipped_count = len(result.get("skipped_groups") or [])
+    item["status"] = "committed" if result["commits"] and not skipped_count else "partial" if result["commits"] else "blocked"
     item["commits"] = result["commits"]
     item["commit_count"] = len(result["commits"])
-    item["blocked_count"] = len(status.get("blocked_entries") or [])
+    item["blocked_count"] = len(status.get("blocked_entries") or []) + skipped_count
+    item["skipped_count"] = skipped_count
     record_product_worktree_auto_commit("product_worktree_auto_commit", status, result)
     write_auto_commit_report(auto_report, status, result)
     notification = notify_gmail(
@@ -7589,7 +7690,7 @@ def product_auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "mutated": True,
+        "mutated": bool(result["commits"]),
         "action": "product_worktree_auto_commit",
         "auto_commit": result,
         "notification": notification,
