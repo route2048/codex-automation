@@ -2449,6 +2449,89 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     return path
 
 
+def action_result_summary(result: dict[str, Any]) -> str:
+    """Return a compact human-readable summary for a control-plane action result."""
+
+    action = str(result.get("action") or "unknown")
+    if action == "worker_sync":
+        sync = result.get("sync") or {}
+        return f"worker result を {len(sync.get('synced') or [])} 件取り込みました。"
+    if action == "request_worker_result":
+        item = result.get("selected_item") or {}
+        return f"worker に result JSON の書き出しを依頼しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "canonical_auto_commit":
+        commits = (result.get("auto_commit") or {}).get("commits") or []
+        return f"canonical checkout の安全な変更を {len(commits)} 件 commit しました。"
+    if action == "product_worktree_auto_commit":
+        commits = (result.get("auto_commit") or {}).get("commits") or []
+        return f"automation product worktree の安全な変更を {len(commits)} 件 commit しました。"
+    if action == "product_worktree_sync":
+        sync = result.get("sync") or {}
+        after = str(sync.get("after_product_head") or "")[:12]
+        return f"automation product worktree を develop に同期しました: {after or '-'}"
+    if action == "product_worktree_integrate":
+        item = result.get("selected_item") or {}
+        return f"worker commit を develop に統合しました: {str(item.get('source_head') or '')[:12] or '-'}"
+    if action == "dispatch_release":
+        item = result.get("selected_item") or {}
+        return f"staging release worker を起動しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "dispatch_batch":
+        return f"調査または修正 worker を {result.get('dispatch_count', 0)} 件起動しました。"
+    if action == "approval_needed":
+        return f"判断待ち item が {approval_needed_count()} 件あります。"
+    if action == "no_op":
+        return "新しく進められる作業はありませんでした。"
+    item = result.get("selected_item") or {}
+    title = item.get("title") or item.get("id") or "-"
+    return f"{action}: {title}"
+
+
+def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -> Path:
+    """Write one summary report for a multi-action heartbeat run."""
+
+    path = report_path("control-plane-multi-action-run.md")
+    lines = [
+        "# Control Plane Multi-action Run",
+        "",
+        f"Date: {now_iso()}",
+        f"Actions: {len(actions)}",
+        "",
+        "## Operator Message",
+        "",
+        control_plane_operator_message("multi_action", {"actions": actions}, None),
+        "",
+        "## Actions",
+        "",
+    ]
+    for index, result in enumerate(actions, start=1):
+        item = result.get("selected_item") or {}
+        lines.extend(
+            [
+                f"### {index}. {result.get('action', 'unknown')}",
+                "",
+                f"- summary: {action_result_summary(result)}",
+                f"- mutated: {result.get('mutated', False)}",
+                f"- report: {result.get('report_path') or '-'}",
+                f"- item: {item.get('title') or item.get('id') or '-'}",
+                f"- session_id: {result.get('session_id') or '-'}",
+                "",
+            ]
+        )
+        if result.get("dispatches"):
+            lines.extend(["Dispatches:", ""])
+            for dispatch in result["dispatches"]:
+                dispatch_item = dispatch.get("selected_item") or {}
+                lines.append(f"- {dispatch.get('action')}: {dispatch_item.get('title') or dispatch_item.get('id') or '-'} / session {dispatch.get('session_id') or '-'}")
+            lines.append("")
+    lines.extend(["## Notes", ""])
+    if notes:
+        lines.extend(f"- {note}" for note in notes)
+    else:
+        lines.append("- none")
+    write_text(path, "\n".join(lines) + "\n")
+    return path
+
+
 def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[str, Any]) -> Path:
     """Write a report for auto-commit work."""
 
@@ -3062,6 +3145,9 @@ def approval_needed_count() -> int:
 def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a phone-friendly Gmail subject."""
 
+    if action == "multi_action":
+        action_count = len((item or {}).get("actions") or [])
+        return f"[route2048自動化] まとめ: {action_count}件進行"
     if action == "canonical_auto_commit" and item:
         return f"[route2048自動化] auto-commit完了: {item.get('commit_count', 0)}件"
     if action == "product_worktree_auto_commit" and item:
@@ -3113,6 +3199,50 @@ def worker_result_user_message(item: dict[str, Any]) -> str:
 def control_plane_operator_message(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a natural Japanese explanation of what the control plane did."""
 
+    if action == "multi_action" and item:
+        actions = item.get("actions") or []
+        dispatch_count = 0
+        release_count = 0
+        sync_count = 0
+        commit_count = 0
+        result_count = 0
+        result_request_count = 0
+        for result in actions:
+            result_action = result.get("action")
+            if result_action == "dispatch_batch":
+                dispatch_count += int(result.get("dispatch_count") or 0)
+            elif result_action in {"dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix"}:
+                dispatch_count += 1
+            elif result_action == "dispatch_release":
+                release_count += 1
+            elif result_action == "worker_sync":
+                result_count += len((result.get("sync") or {}).get("synced") or [])
+            elif result_action == "request_worker_result":
+                result_request_count += 1
+            elif result_action in {"canonical_auto_commit", "product_worktree_auto_commit"}:
+                commit_count += len((result.get("auto_commit") or {}).get("commits") or [])
+            elif result_action in {"product_worktree_sync", "product_worktree_integrate"}:
+                sync_count += 1
+        parts: list[str] = []
+        if result_count:
+            parts.append(f"worker result を {result_count} 件取り込み")
+        if result_request_count:
+            parts.append(f"不足している result JSON を {result_request_count} 件依頼")
+        if commit_count:
+            parts.append(f"安全な変更を {commit_count} 件 commit")
+        if sync_count:
+            parts.append("worktree の同期または統合を実行")
+        if release_count:
+            parts.append(f"staging release worker を {release_count} 件起動")
+        if dispatch_count:
+            parts.append(f"調査/修正 worker を {dispatch_count} 件起動")
+        if not parts:
+            parts.append("状態を確認")
+        return (
+            f"今回の heartbeat では {len(actions)} 件の control-plane 処理を進めました。"
+            + "、".join(parts)
+            + "しました。長時間かかる worker は待たずに裏で進め、次回 heartbeat で結果を回収します。"
+        )
     if action == "canonical_auto_commit" and item:
         commit_count = int(item.get("commit_count") or 0)
         blocked_count = int(item.get("blocked_count") or 0)
@@ -3196,7 +3326,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
             else "詳しい実行内容はレポートに残しています。"
         )
         return "\n\n".join([operator_message, f"Report: {workspace_relative(report)}", followup])
@@ -3427,8 +3557,8 @@ def notify_gmail(
     return result
 
 
-def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
-    """Run one manual heartbeat-equivalent control-plane step."""
+def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
+    """Run one control-plane lane step."""
 
     refresh_payload = {"mutated": False, "refreshed": [], "workers": load_workers()} if args.dry_run else refresh_worker_runs()
     queue = read_queue()
@@ -3791,12 +3921,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
                 "selected_item": blocked_item,
             }
         if not release_item:
-            return {
-                "ok": True,
-                "mutated": False,
-                "action": "release_already_queued",
-                "release_status": release_status_payload,
-            }
+            return dispatch_worker_batch(args)
         if not args.allow_staging_deploy:
             if not args.dry_run:
                 report = write_run_report("release_candidate", release_item, None, ["Staging release candidate detected; --allow-staging-deploy was not set."])
@@ -3832,6 +3957,95 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     return dispatch_worker_batch(args)
+
+
+def control_step_should_continue(result: dict[str, Any]) -> bool:
+    """Return whether a multi-action heartbeat should immediately try another lane."""
+
+    action = str(result.get("action") or "")
+    if action in {"dispatch_batch", "approval_needed", "no_op"}:
+        return False
+    if action in {"product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate"}:
+        return False
+    return bool(result.get("mutated"))
+
+
+def control_step_args(args: argparse.Namespace) -> argparse.Namespace:
+    """Return args for sub-actions, suppressing per-action Gmail sends."""
+
+    payload = vars(args).copy()
+    payload["send_gmail"] = False
+    payload["force_notify"] = False
+    return argparse.Namespace(**payload)
+
+
+def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
+    """Run one heartbeat, allowing short management lanes to advance in sequence."""
+
+    if args.dry_run:
+        payload = control_run_one_step(args)
+        payload["batch_mode"] = "single_step_preview"
+        payload["max_management_actions"] = args.max_management_actions
+        return payload
+
+    step_args = control_step_args(args)
+    actions: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for _ in range(max(1, int(args.max_management_actions))):
+        result = control_run_one_step(step_args)
+        actions.append(result)
+        if not control_step_should_continue(result):
+            break
+
+    if not actions:
+        report = write_run_report("no_op", None, None, ["No control-plane action was selected."])
+        notification = notify_gmail(
+            action="no_op",
+            item=None,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "no_op",
+            "notification": notification,
+            "report_path": workspace_relative(report),
+        }
+
+    if len(actions) >= int(args.max_management_actions) and control_step_should_continue(actions[-1]):
+        notes.append(f"Stopped after max_management_actions={args.max_management_actions}; more lanes may remain for the next heartbeat.")
+
+    report = write_multi_action_report(actions, notes)
+    batch_item = {
+        "id": f"control-plane-multi-action-{run_timestamp()}",
+        "kind": "control_plane_multi_action",
+        "owner_area": "control-plane",
+        "status": "completed",
+        "title": f"{len(actions)} control-plane actions",
+        "actions": actions,
+    }
+    notification = notify_gmail(
+        action="multi_action",
+        item=batch_item,
+        dispatch_result=None,
+        report=report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
+    return {
+        "ok": True,
+        "mutated": any(bool(action.get("mutated")) for action in actions),
+        "action": "multi_action",
+        "actions": actions,
+        "action_count": len(actions),
+        "notification": notification,
+        "report_path": workspace_relative(report),
+    }
 
 
 def next_worker_batch_item(
@@ -4460,6 +4674,7 @@ def main() -> int:
     parser.add_argument("--wait-workers", action="store_true")
     parser.add_argument("--max-worker-dispatches", type=int, default=3)
     parser.add_argument("--max-fix-dispatches", type=int, default=1)
+    parser.add_argument("--max-management-actions", type=int, default=8)
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":
