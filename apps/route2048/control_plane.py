@@ -114,6 +114,17 @@ RESULT_RECOMMENDATIONS = {
 }
 RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_to_develop", "monitor", "no_action", "requeue_investigation", "retry_deploy"}
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
+USER_MESSAGE_JA_SCHEMA = (
+    "natural Japanese operator message; free prose, not a rigid template; avoid raw status names, "
+    "workorder ids, and result paths unless they genuinely help the human decision"
+)
+USER_MESSAGE_JA_PROMPT_INSTRUCTION = (
+    "- Include `user_message_ja` in the result JSON. Let the LLM write it as natural Japanese for the human operator; "
+    "do not force headings or a checklist, and keep internal ids/status words out of the prose unless they are genuinely useful."
+)
+USER_MESSAGE_JA_FINAL_INSTRUCTION = (
+    "- In the final answer before the required completion line, write the same `user_message_ja` naturally instead of an internal status dump."
+)
 APPROVAL_OWNER_TERMS = {
     "auth",
     "security",
@@ -1831,6 +1842,7 @@ def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "session_id": "Codex worker session id if known; empty string allowed",
             "status": "staging_deployed | staging_deploy_blocked | failed",
             "summary": "short deploy result summary",
+            "user_message_ja": USER_MESSAGE_JA_SCHEMA,
             "verification": {
                 "already_run": "array of strings or compact JSON command evidence objects",
                 "suggested_commands": "array of strings or compact JSON command objects",
@@ -1878,6 +1890,7 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
                 "session_id": "Codex worker session id if known; empty string allowed",
                 "status": "fix_committed | fix_blocked | approval_required | needs_more_investigation | failed",
                 "summary": "short Japanese or English summary",
+                "user_message_ja": USER_MESSAGE_JA_SCHEMA,
                 "verification": {
                     "already_run": "array of strings or compact JSON command evidence objects",
                     "suggested_commands": "array of strings or compact JSON command objects",
@@ -1917,6 +1930,7 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "session_id": "Codex worker session id if known; empty string allowed",
             "status": "still_valid | stale_or_invalid | safe_fix_candidate | approval_required | needs_more_investigation | failed",
             "summary": "short Japanese or English summary",
+            "user_message_ja": USER_MESSAGE_JA_SCHEMA,
             "verification": {
                 "already_run": "array of strings or compact JSON evidence objects",
                 "suggested_commands": "array of strings or compact JSON command objects",
@@ -1982,9 +1996,10 @@ def release_worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Pa
             f"8. Run `{deploy_runner_command(env, 'test', 'live-smoke', '--base-url', config['base_url'], '--api-url', config['api_url'], '--payments-api-url', config['payments_api_url'], '--orchestrator-url', config['orchestrator_url'])}`.",
             "9. Write exactly one result JSON at the Result file path. Include command evidence, changed_files, risk, and residual risk.",
             "",
-            "The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
+            "The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+            USER_MESSAGE_JA_PROMPT_INSTRUCTION,
             "Use status `staging_deployed`, recommendation `deployed`, needs_user false, next_action `monitor` only after the release and smoke checks pass.",
-            "End with a concise Japanese status and the result file path.",
+            USER_MESSAGE_JA_FINAL_INSTRUCTION,
         ]
     )
 
@@ -2018,9 +2033,11 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 "- Commit the fix on codex/automation-route2048 with a concise message and include the workorder id in the body.",
                 "- Do not push, deploy, run Docker, run migrations, edit apps/route2048 directly, touch secrets, or mutate provider state.",
                 "- Write exactly one result JSON file at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action, and commit_sha when committed.",
                 "- For a successful fix use status `fix_committed`, recommendation `fixed`, next_action `merge_to_develop`, needs_user false, and include commit_sha plus changed_files.",
                 "- If blocked, use status `fix_blocked` or `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
-                "- End with a concise Japanese status and the result file path.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
 
@@ -2042,8 +2059,9 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
             "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
             "- Write exactly one result JSON file at the Result file path. That control-plane result file is the only allowed write.",
             "- If the finding looks approval-gated or ambiguous, stop and say what approval or decision is needed.",
-            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
-            "- End with a concise Japanese status: still valid or stale, likely fix boundary, focused verification command, recommended next status, and the result file path.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+            USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+            USER_MESSAGE_JA_FINAL_INSTRUCTION,
         ]
     )
 
@@ -2068,8 +2086,9 @@ def release_result_request_prompt(item: dict[str, Any], workorder_path: Path) ->
             "- Do not retry deploy work unless the missing result requires only reading command evidence already produced.",
             "- Do not run production release apply, Docker service startup, migrations, destroy, Auth0 changes, secret changes, WAF blocking, push, or provider destructive actions.",
             "- Write exactly one result JSON at the Result file path.",
-            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
-            "- End with a concise Japanese status and the result file path.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+            USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+            USER_MESSAGE_JA_FINAL_INSTRUCTION,
         ]
     )
 
@@ -2097,8 +2116,9 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
                 "- Do not start a new fix attempt unless the result cannot be written from existing evidence.",
                 "- Do not push, deploy, run Docker, run migrations, touch secrets, mutate provider state, or edit apps/route2048 directly.",
                 "- Write exactly one result JSON at the Result file path.",
-                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
-                "- End with a concise Japanese status and the result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
 
@@ -2120,8 +2140,9 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
             "- Read only the source or test files needed to decide whether the finding is still valid.",
             "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
             "- Your only allowed write is exactly one result JSON file at the Result file path.",
-            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, changed_files, verification, needs_user, risk, next_action.",
-            "- End with a concise Japanese status and the result file path.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+            USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+            USER_MESSAGE_JA_FINAL_INSTRUCTION,
         ]
     )
 
@@ -2484,6 +2505,9 @@ def normalize_worker_result(payload: dict[str, Any], *, expected_workorder_id: s
         normalized["commit_sha"] = commit_sha
     if not normalized["summary"]:
         raise SystemExit("worker result field `summary` is required")
+    user_message_ja = str(payload.get("user_message_ja") or "").strip()
+    if user_message_ja:
+        normalized["user_message_ja"] = user_message_ja
     return normalized
 
 
@@ -2570,6 +2594,9 @@ def write_worker_sync_report(synced: list[dict[str, Any]], skipped: list[dict[st
                     f"  result_path: {item['result_path']}",
                 ]
             )
+            message = str(item.get("result_user_message_ja") or "").strip()
+            if message:
+                lines.append(f"  user_message_ja: {message}")
     else:
         lines.append("- none")
     lines.extend(["", "## Skipped", ""])
@@ -2630,6 +2657,8 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 "verification": result["verification"],
             }
         )
+        if result.get("user_message_ja"):
+            updated_item["result_user_message_ja"] = result["user_message_ja"]
         if result["session_id"]:
             updated_item["session_id"] = result["session_id"]
         if not args.dry_run:
@@ -2638,14 +2667,17 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         synced.append(
             {
                 "display_name": updated_item.get("display_name") or display_name_for_item(updated_item),
+                "kind": updated_item.get("kind", ""),
                 "needs_user": result["needs_user"],
                 "next_action": result["next_action"],
                 "queue_status": queue_status,
                 "recommendation": result["recommendation"],
                 "commit_sha": result.get("commit_sha", ""),
+                "result_digest": digest,
                 "result_path": workspace_relative(path),
                 "result_status": result["status"],
                 "result_summary": result["summary"],
+                "result_user_message_ja": result.get("user_message_ja", ""),
                 "risk": result["risk"],
                 "workorder_id": result["workorder_id"],
             }
@@ -2723,6 +2755,8 @@ def notification_fingerprint(action: str, item: dict[str, Any] | None, report: P
 
     if item:
         parts = [action, item.get("id", ""), item.get("status", ""), item.get("session_id", ""), item.get("display_name", "")]
+        if action == "worker_sync":
+            parts.append(item.get("result_digest", ""))
     else:
         parts = [action, str(approval_needed_count())]
     return hashlib.sha256("\n".join(str(part) for part in parts).encode("utf-8")).hexdigest()
@@ -2809,6 +2843,15 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
     return "[route2048自動化] 待機中: 自動対象なし"
 
 
+def worker_result_user_message(item: dict[str, Any]) -> str:
+    """Return the human-facing worker result text, preferring LLM-written prose."""
+
+    message = str(item.get("result_user_message_ja") or "").strip()
+    if message:
+        return message
+    return str(item.get("result_summary") or "worker からの自然文メッセージはまだありません。").strip()
+
+
 def notification_body(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, report: Path) -> str:
     """Return the Japanese notification body."""
 
@@ -2887,38 +2930,25 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         )
         return "\n\n".join(sections)
     if action == "worker_sync" and item:
-        display_name = item.get("display_name") or item.get("workorder_id") or "worker result"
+        message = worker_result_user_message(item)
+        decision_note = (
+            "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
+            if item.get("queue_status") == "needs_user"
+            else "詳しい検証内容はレポートに残しています。"
+        )
         if item.get("kind") == "staging_release" or str(item.get("workorder_id", "")).startswith("release-staging-"):
             return "\n\n".join(
                 [
-                    f"route2048 自動化が staging deploy worker の結果を同期しました: {display_name}",
-                    "\n".join(
-                        [
-                            f"status: {item.get('result_status', '-')}",
-                            f"queue: {item.get('queue_status', '-')}",
-                            f"next: {item.get('next_action', '-')}",
-                            f"risk: {item.get('risk', '-')}",
-                        ]
-                    ),
-                    str(item.get("result_summary") or "summary: -"),
+                    message,
                     f"Report: {workspace_relative(report)}",
-                    "このメールへの返信は処理されません。判断や承認は Codex App の control-plane スレッドで行ってください。",
+                    decision_note,
                 ]
             )
         return "\n\n".join(
             [
-                f"route2048 自動化が worker 結果を同期しました: {display_name}",
-                "\n".join(
-                    [
-                        f"status: {item.get('result_status', '-')}",
-                        f"queue: {item.get('queue_status', '-')}",
-                        f"next: {item.get('next_action', '-')}",
-                        f"risk: {item.get('risk', '-')}",
-                    ]
-                ),
-                str(item.get("result_summary") or "summary: -"),
+                message,
                 f"Report: {workspace_relative(report)}",
-                "このメールへの返信は処理されません。判断や承認は Codex App の該当スレッドで行ってください。",
+                decision_note,
             ]
         )
     if action == "release_candidate" and item:

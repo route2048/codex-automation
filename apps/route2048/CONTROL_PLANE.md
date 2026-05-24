@@ -223,6 +223,10 @@ Workers must write exactly one JSON object there. The required fields are:
 - `status`: `still_valid`, `stale_or_invalid`, `safe_fix_candidate`, `approval_required`, `needs_more_investigation`, or `failed`
 - `recommendation`: `fix_with_worker`, `safe_fix_candidate`, `ask_user`, `close_candidate`, `more_investigation`, `approval_required`, or `no_action`
 - `summary`
+- `user_message_ja`: natural Japanese prose for the operator. This is the
+  human-facing explanation used by worker-sync reports and Gmail notifications;
+  do not force headings, raw status words, workorder ids, or result paths into
+  this prose unless they genuinely help the human decision.
 - `changed_files`
 - `verification.already_run`: strings or compact JSON evidence objects
 - `verification.suggested_commands`: strings or compact JSON command objects
@@ -241,8 +245,10 @@ python3 apps/route2048/control_plane.py worker-sync --workorder-id <workorder-id
 and moves the matching queue item into `reviewed`, `close_candidate`,
 `needs_user`, `needs_more_investigation`, or `failed`. It does not move legacy
 finding files to done, accepted, or rejected; lifecycle closure remains
-human-approved. Non-dry-run syncs only accept the deterministic result path for
-the workorder; ad hoc `--result-file` paths are for dry-run validation.
+human-approved. Human-readable worker result notifications prefer
+`user_message_ja`; `summary` remains a compact machine-oriented fallback.
+Non-dry-run syncs only accept the deterministic result path for the workorder;
+ad hoc `--result-file` paths are for dry-run validation.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state and reports under
