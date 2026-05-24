@@ -89,6 +89,7 @@ IMPORT_BUCKET_ORDER = (
     "legacy_done_superseded",
 )
 DISPATCHABLE_BUCKETS = ("worker_revalidate_low", "worker_revalidate_medium")
+DECISION_WORKORDER_KIND = "legacy_finding_decision"
 RESULT_STATUS_TO_QUEUE_STATUS = {
     "approval_required": "needs_user",
     "discovery_findings": "needs_user",
@@ -125,6 +126,7 @@ UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STAT
 READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
 MERGE_RESOLUTION_KIND = "product_worktree_merge_resolution"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
+DEFAULT_MAX_DECISION_DISPATCHES = 1
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
 RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
@@ -3236,23 +3238,25 @@ def is_cross_service_owner(owner_areas: list[str]) -> bool:
     return len(service_areas) > 1
 
 
-def requires_approval(finding: dict[str, Any]) -> bool:
-    """Classify findings that must stay approval-gated."""
+def approval_gate_reasons(finding: dict[str, Any]) -> list[str]:
+    """Return the explicit reasons a finding must go through human judgment."""
 
+    reasons: list[str] = []
     categories = set(finding["categories"])
     owner_areas = set(finding["owner_areas"])
     if finding["priority"].upper() == "P1":
-        return True
+        reasons.append("P1 priority")
     if finding["severity"] == "high":
-        return True
+        reasons.append("high severity")
     if "security_or_secret" in categories:
-        return True
-    if owner_areas & APPROVAL_OWNER_TERMS:
-        return True
+        reasons.append("security_or_secret category")
+    approval_owners = sorted(owner_areas & APPROVAL_OWNER_TERMS)
+    if approval_owners:
+        reasons.append(f"approval-gated owner area: {', '.join(approval_owners)}")
     if is_cross_service_owner(finding["owner_areas"]):
-        return True
+        reasons.append("cross-service owner scope")
     if "refactor" in categories:
-        return True
+        reasons.append("refactor category")
 
     searchable = " ".join(
         [
@@ -3262,7 +3266,16 @@ def requires_approval(finding: dict[str, Any]) -> bool:
             " ".join(finding["owner_areas"]),
         ]
     ).lower()
-    return any(term in searchable for term in APPROVAL_TEXT_TERMS)
+    matched_terms = sorted({term for term in APPROVAL_TEXT_TERMS if term in searchable})
+    if matched_terms:
+        reasons.append(f"approval keyword: {', '.join(matched_terms[:6])}")
+    return reasons
+
+
+def requires_approval(finding: dict[str, Any]) -> bool:
+    """Classify findings that must stay approval-gated."""
+
+    return bool(approval_gate_reasons(finding))
 
 
 def import_bucket_for(finding: dict[str, Any]) -> str:
@@ -3311,6 +3324,7 @@ def build_legacy_import_proposals(findings: list[dict[str, Any]]) -> list[dict[s
         approval = legacy_readonly_revalidation_approval(finding)
         proposal = {
             "id": f"legacy-import-{bucket}-{finding['stem']}",
+            "approval_gate_reasons": approval_gate_reasons(finding),
             "kind": "legacy_finding_import",
             "status": proposal_status(bucket),
             "bucket": bucket,
@@ -3373,18 +3387,52 @@ def next_dispatchable_proposal(queue: list[dict[str, Any]], excluded_routing_key
     """Select the next safe legacy finding proposal that is not already queued."""
 
     excluded_routing_keys = excluded_routing_keys or set()
-    queued_ids = {str(item.get("id")) for item in queue}
     proposals = build_legacy_import_proposals(read_legacy_findings())
     dispatchable = [
         proposal
         for proposal in proposals
         if proposal["bucket"] in DISPATCHABLE_BUCKETS
         and proposal["status"] == "pending"
-        and proposal["id"] not in queued_ids
+        and not proposal_has_queue_item(queue, proposal)
         and item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
     ]
     dispatchable.sort(key=lambda proposal: (DISPATCHABLE_BUCKETS.index(proposal["bucket"]), proposal["id"]))
     return dispatchable[0] if dispatchable else None
+
+
+def proposal_has_queue_item(queue: list[dict[str, Any]], proposal: dict[str, Any]) -> bool:
+    """Return whether a legacy proposal already has a queue/workorder thread."""
+
+    proposal_id = str(proposal.get("id") or "")
+    source_path = str(proposal.get("source_path") or "")
+    for item in queue:
+        item_id = str(item.get("id") or "")
+        if item_id == proposal_id or str(item.get("source_proposal_id") or "") == proposal_id:
+            return True
+        if (
+            source_path
+            and item.get("kind") in {"legacy_finding_import", DECISION_WORKORDER_KIND, "legacy_finding_fix"}
+            and str(item.get("source_path") or "") == source_path
+        ):
+            return True
+    return False
+
+
+def next_decision_proposal(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> dict[str, Any] | None:
+    """Select the next approval-gated legacy finding that needs a visible decision thread."""
+
+    excluded_routing_keys = excluded_routing_keys or set()
+    proposals = build_legacy_import_proposals(read_legacy_findings())
+    decision_candidates = [
+        proposal
+        for proposal in proposals
+        if proposal["bucket"] == "approval_needed"
+        and proposal["status"] == "blocked"
+        and not proposal_has_queue_item(queue, proposal)
+        and item_routing_key(enrich_item_worker_routing(dict(proposal))) not in excluded_routing_keys
+    ]
+    decision_candidates.sort(key=lambda proposal: (proposal["priority"], proposal["severity"], proposal["id"]))
+    return decision_candidates[0] if decision_candidates else None
 
 
 def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
@@ -3398,6 +3446,30 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
             "created_at": timestamp,
             "dispatch_owner_area": normalized_owner_area(proposal["owner_area"]),
             "status": "pending",
+            "updated_at": timestamp,
+        }
+    )
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
+
+
+def queue_item_from_decision_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Create a read-only decision workorder from an approval-gated legacy proposal."""
+
+    timestamp = now_iso()
+    item = dict(proposal)
+    item.update(
+        {
+            "attempts": 0,
+            "created_at": timestamp,
+            "decision_required": True,
+            "dispatch_owner_area": normalized_owner_area(proposal["owner_area"]),
+            "id": proposal["id"],
+            "kind": DECISION_WORKORDER_KIND,
+            "source_proposal_id": proposal["id"],
+            "status": "pending",
+            "summary": f"Explain approval-gated legacy finding `{proposal['title']}` in a Codex App worker thread.",
             "updated_at": timestamp,
         }
     )
@@ -3655,7 +3727,7 @@ def pending_queue_item(
     """Return the oldest pending legacy finding queue item."""
 
     excluded_routing_keys = excluded_routing_keys or set()
-    allowed_kinds = kinds or {"legacy_finding_import", "legacy_finding_fix", "discovery_scan"}
+    allowed_kinds = kinds or {"legacy_finding_import", "legacy_finding_fix", DECISION_WORKORDER_KIND, "discovery_scan"}
     for item in queue:
         if item.get("kind") in allowed_kinds and item.get("status") == "pending":
             if item_routing_key(enrich_item_worker_routing(dict(item))) in excluded_routing_keys:
@@ -4070,6 +4142,48 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
                 ],
             },
         }
+    if item.get("kind") == DECISION_WORKORDER_KIND:
+        result_path = result_path_for_workorder_id(item["id"])
+        return {
+            "created_at": now_iso(),
+            "id": item["id"],
+            "kind": DECISION_WORKORDER_KIND,
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "owner_area": item["dispatch_owner_area"],
+            "worker_lane": item.get("dispatch_worker_lane", ""),
+            "conflict_key": item.get("conflict_key", ""),
+            "allowed_paths": item.get("allowed_paths", []),
+            "approval_gate_reasons": item.get("approval_gate_reasons", []),
+            "queue_item": item,
+            "result_path": workspace_relative(result_path),
+            "result_schema": {
+                "changed_files": "empty array for a decision-only explanation",
+                "needs_user": "boolean",
+                "next_action": "ask_user | close_candidate | requeue_investigation | no_action",
+                "recommendation": "ask_user | approval_required | close_candidate | more_investigation | no_action",
+                "risk": "low | medium | high | unknown",
+                "session_id": "Codex worker session id if known; empty string allowed",
+                "status": "approval_required | stale_or_invalid | needs_more_investigation | failed",
+                "summary": "short Japanese or English summary",
+                "user_message_ja": USER_MESSAGE_JA_SCHEMA,
+                "verification": {
+                    "already_run": "array of strings or compact JSON evidence objects",
+                    "suggested_commands": "array of strings or compact JSON command objects",
+                },
+                "workorder_id": item["id"],
+            },
+            "safety": {
+                "allow_control_plane_result_write": True,
+                "allow_product_edits": False,
+                "allowed_root": "codex-automation/.worktrees/route2048",
+                "result_write_path": workspace_relative(result_path),
+                "forbidden": [
+                    "product/source edits",
+                    "staging, commit, push",
+                    "deploy, Docker, migrations, provider state, Auth0, secrets, dependency updates, destructive cleanup",
+                ],
+            },
+        }
 
     result_path = result_path_for_workorder_id(item["id"])
     return {
@@ -4307,6 +4421,40 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
+    if item.get("kind") == DECISION_WORKORDER_KIND:
+        reason_lines = [f"- {reason}" for reason in item.get("approval_gate_reasons", [])] or ["- approval-gated by control-plane policy"]
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 decision workorder as a read-only operator explanation.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Finding: {item['source_path']}",
+                f"Title: {item['title']}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
+                "",
+                "Why this needs a human decision:",
+                *reason_lines,
+                "",
+                "Instructions:",
+                "- Read the workorder JSON and the finding file.",
+                "- Read only the minimal source, tests, docs, or reports needed to explain the decision clearly.",
+                "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+                "- Explain the issue in natural Japanese for the operator. Avoid rigid headings; make it easy to decide from this Codex App worker thread.",
+                "- Describe the concrete decision you need from the operator, and a recommended safe next step if one is obvious.",
+                "- If the finding is still plausible and needs judgment, use status `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
+                "- If the finding is clearly stale or invalid, use status `stale_or_invalid`, recommendation `close_candidate`, next_action `close_candidate`, needs_user false.",
+                "- If more focused investigation is needed before the operator can decide, use status `needs_more_investigation`, recommendation `more_investigation`, next_action `requeue_investigation`.",
+                "- Write exactly one result JSON file at the Result file path. That control-plane result file is the only allowed write.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
 
     return "\n".join(
         [
@@ -4440,6 +4588,31 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
                 USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
+    if item.get("kind") == DECISION_WORKORDER_KIND:
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Continue this route2048 decision workorder only far enough to write the missing result JSON.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Finding: {item['source_path']}",
+                f"Title: {item['title']}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
+                "",
+                "Instructions:",
+                "- Reuse prior context from this same worker thread.",
+                "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+                "- Write exactly one result JSON at the Result file path.",
+                "- If this still needs the operator, use status `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
 
     return "\n".join(
         [
@@ -4566,6 +4739,9 @@ def action_result_summary(result: dict[str, Any]) -> str:
     if action == "queue_and_dispatch_discovery":
         item = result.get("selected_item") or {}
         return f"新規探索 worker を起動しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "queue_and_dispatch_decision":
+        item = result.get("selected_item") or {}
+        return f"判断待ち finding を worker thread に渡しました: {item.get('title') or item.get('id') or '-'}"
     if action == "approval_needed":
         return f"判断待ち item が {approval_needed_count()} 件あります。"
     if action == "no_op":
@@ -5351,11 +5527,14 @@ def html_body_from_text(text: str, *, subject: str) -> str:
     )
 
 
-def approval_needed_count() -> int:
-    """Count current approval-gated legacy finding proposals."""
+def approval_needed_count(queue: list[dict[str, Any]] | None = None) -> int:
+    """Count approval-gated legacy finding proposals that lack a decision thread."""
 
     proposals = build_legacy_import_proposals(read_legacy_findings())
-    return len([proposal for proposal in proposals if proposal["bucket"] == "approval_needed"])
+    approval_proposals = [proposal for proposal in proposals if proposal["bucket"] == "approval_needed"]
+    if queue is None:
+        queue = read_queue() if QUEUE_PATH.exists() else []
+    return len([proposal for proposal in approval_proposals if not proposal_has_queue_item(queue, proposal)])
 
 
 def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
@@ -5410,6 +5589,8 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
             return f"[route2048自動化] 統合調査を開始: {label}"
         if action == "dispatch_release":
             return f"[route2048自動化] staging deployを依頼: {label}"
+        if action == "queue_and_dispatch_decision":
+            return f"[route2048自動化] 判断用スレッドを開始: {label}"
         if dispatch_result.get("reused_existing_worker"):
             return f"[route2048自動化] 調査を継続依頼: {label}"
         return f"[route2048自動化] 調査を開始: {label}"
@@ -5493,6 +5674,8 @@ def build_control_plane_digest() -> dict[str, Any]:
     routed_close_candidates = [enrich_item_worker_routing(dict(item)) for item in close_candidates]
     routed_active_discoveries = [enrich_item_worker_routing(dict(item)) for item in active_discoveries]
     approval_proposals = [proposal for proposal in proposals if proposal.get("bucket") == "approval_needed"]
+    unqueued_approval_proposals = [proposal for proposal in approval_proposals if not proposal_has_queue_item(queue, proposal)]
+    decision_workorders = [item for item in queue if item.get("kind") == DECISION_WORKORDER_KIND]
     dispatchable_proposals = [
         proposal
         for proposal in proposals
@@ -5522,7 +5705,9 @@ def build_control_plane_digest() -> dict[str, Any]:
             "new_discovery_findings": discovery_finding_count,
             "close_candidates": len(close_candidates),
             "safe_fix_candidates_unblocked": len(fix_candidates),
-            "approval_needed_legacy": len(approval_proposals),
+            "approval_needed_legacy": len(unqueued_approval_proposals),
+            "approval_needed_legacy_total": len(approval_proposals),
+            "decision_workorders": len(decision_workorders),
             "dispatchable_legacy_unqueued": len(dispatchable_proposals),
             "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
             "active_discoveries": len(active_discoveries),
@@ -5569,7 +5754,7 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "severity": proposal.get("severity"),
                 "summary": proposal_issue_summary(proposal),
             }
-            for proposal in approval_proposals
+            for proposal in unqueued_approval_proposals
         ],
         "dispatchable_legacy_unqueued": [
             {
@@ -5785,6 +5970,7 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
         (
             f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
             f" / legacy承認待ち: {counts.get('approval_needed_legacy', 0)}件"
+            f" / 判断用worker化済み: {counts.get('decision_workorders', 0)}件"
             f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
         ),
         f"- 新規探索の次候補: {(digest.get('next_discovery') or {}).get('title') or 'なし'}",
@@ -5853,6 +6039,7 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
             f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
             f"worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
+            f"判断用worker化済み {counts.get('decision_workorders', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
         )
     ]
@@ -5965,6 +6152,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
     if action == "multi_action" and item:
         actions = item.get("actions") or []
         dispatch_count = 0
+        decision_count = 0
         release_count = 0
         sync_count = 0
         commit_count = 0
@@ -5978,6 +6166,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 dispatch_count += int(result.get("dispatch_count") or 0)
             elif result_action in {"dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery"}:
                 dispatch_count += 1
+            elif result_action == "queue_and_dispatch_decision":
+                decision_count += 1
             elif result_action == "dispatch_merge_resolution":
                 merge_resolution_count += 1
             elif result_action == "dispatch_release":
@@ -6007,6 +6197,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             parts.append(f"重なった変更の統合調査 worker を {merge_resolution_count} 件起動")
         if release_count:
             parts.append(f"staging release worker を {release_count} 件起動")
+        if decision_count:
+            parts.append(f"判断用 worker thread を {decision_count} 件起動")
         if dispatch_count:
             parts.append(f"調査/修正 worker を {dispatch_count} 件起動")
         if not parts:
@@ -6107,7 +6299,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "queue_and_dispatch_decision", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
             else "詳しい状態は Codex App の表示と JSON 状態に残しています。"
         )
         sections = [operator_message]
@@ -6941,7 +7133,9 @@ def next_worker_batch_item(
     *,
     edit_excluded_routing_keys: set[str],
     read_excluded_routing_keys: set[str],
+    decision_dispatches: int,
     fix_dispatches: int,
+    max_decision_dispatches: int,
     max_fix_dispatches: int,
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
@@ -6957,7 +7151,7 @@ def next_worker_batch_item(
             source_ids = ", ".join(str(candidate["id"]) for candidate in fix_candidates)
             return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding(s): {source_ids}."], True
 
-    item = pending_queue_item(queue, read_excluded_routing_keys, kinds={"legacy_finding_import", "discovery_scan"})
+    item = pending_queue_item(queue, read_excluded_routing_keys, kinds={"legacy_finding_import", DECISION_WORKORDER_KIND, "discovery_scan"})
     if item:
         return item, "dispatch_pending", ["Dispatched one pending investigation queue item."], False
 
@@ -6966,11 +7160,17 @@ def next_worker_batch_item(
         item = queue_item_from_proposal(proposal)
         return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
 
+    if decision_dispatches < max_decision_dispatches:
+        decision_proposal = next_decision_proposal(queue, read_excluded_routing_keys)
+        if decision_proposal:
+            item = queue_item_from_decision_proposal(decision_proposal)
+            return item, "queue_and_dispatch_decision", ["Queued one approval-gated finding as a visible decision worker."], True
+
     discovery_item = next_discovery_candidate(queue, read_excluded_routing_keys)
     if discovery_item:
         return discovery_item, "queue_and_dispatch_discovery", ["Queued one read-only new-discovery scan."], True
 
-    return None, "approval_needed" if approval_needed_count() else "no_op", [], False
+    return None, "approval_needed" if approval_needed_count(queue) else "no_op", [], False
 
 
 def effective_max_fix_dispatches(args: argparse.Namespace) -> int:
@@ -6982,6 +7182,12 @@ def effective_max_fix_dispatches(args: argparse.Namespace) -> int:
     return int(configured)
 
 
+def effective_max_decision_dispatches(args: argparse.Namespace) -> int:
+    """Return the effective decision-thread dispatch cap for this run."""
+
+    return int(getattr(args, "max_decision_dispatches", DEFAULT_MAX_DECISION_DISPATCHES))
+
+
 def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch multiple independent worker items without waiting for completion."""
 
@@ -6990,7 +7196,9 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     edit_excluded_routing_keys = edit_unavailable_worker_routing_keys(workers)
     read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
+    decision_dispatches = 0
     fix_dispatches = 0
+    max_decision_dispatches = effective_max_decision_dispatches(args)
     max_fix_dispatches = effective_max_fix_dispatches(args)
     local_queue = [dict(item) for item in queue]
     for _ in range(args.max_worker_dispatches):
@@ -6998,7 +7206,9 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
             local_queue if args.dry_run else read_queue(),
             edit_excluded_routing_keys=edit_excluded_routing_keys,
             read_excluded_routing_keys=read_excluded_routing_keys,
+            decision_dispatches=decision_dispatches,
             fix_dispatches=fix_dispatches,
+            max_decision_dispatches=max_decision_dispatches,
             max_fix_dispatches=max_fix_dispatches,
         )
         if not item:
@@ -7017,6 +7227,8 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
         read_excluded_routing_keys.add(routing_key)
         if item.get("kind") == "legacy_finding_fix":
             fix_dispatches += 1
+        if item.get("kind") == DECISION_WORKORDER_KIND:
+            decision_dispatches += 1
     if dispatched:
         return {
             "ok": True,
@@ -7026,12 +7238,12 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
             "dispatches": dispatched,
         }
 
-    action = "approval_needed" if approval_needed_count() else "no_op"
+    action = "approval_needed" if approval_needed_count(queue) else "no_op"
     report = None
     notification = None
     if not args.dry_run:
         note = (
-            f"No dispatchable legacy finding proposals remain; {approval_needed_count()} approval-needed findings remain."
+            f"No dispatchable legacy finding proposals remain; {approval_needed_count(queue)} approval-needed findings still lack decision worker threads."
             if action == "approval_needed"
             else "No dispatchable legacy finding proposals remain."
         )
@@ -7309,6 +7521,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--allow-staging-deploy is only valid with --deploy-env staging")
     if args.max_worker_dispatches < 1:
         raise SystemExit("--max-worker-dispatches must be at least 1")
+    if args.max_decision_dispatches < 0:
+        raise SystemExit("--max-decision-dispatches must be at least 0")
     if args.max_fix_dispatches is not None and args.max_fix_dispatches < 0:
         raise SystemExit("--max-fix-dispatches must be at least 0")
     if args.max_worker_archives < 0:
@@ -7769,6 +7983,7 @@ def main() -> int:
     parser.add_argument("--allow-product-commit", action="store_true")
     parser.add_argument("--wait-workers", action="store_true")
     parser.add_argument("--max-worker-dispatches", type=int, default=3)
+    parser.add_argument("--max-decision-dispatches", type=int, default=DEFAULT_MAX_DECISION_DISPATCHES)
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
     parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)

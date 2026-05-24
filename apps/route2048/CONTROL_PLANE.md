@@ -80,32 +80,37 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
 13. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
-14. If no legacy revalidation or safe fix candidate can run, dispatch a
-   read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
+14. If an approval-gated legacy finding has no visible queue/workorder thread,
+   convert at most a small number of those items into read-only
+   `legacy_finding_decision` workorders. A decision worker explains the issue in
+   natural Japanese, writes a result JSON, and then waits in Codex App for the
+   operator. It must not edit product files or infer approval from silence.
+15. If no legacy revalidation, safe fix candidate, or decision-thread dispatch
+   can run, dispatch a read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
    files. If a discovery result is clearly small, local, low/medium risk, and
    has focused verification without product/security/auth/payments/deploy/DB/
    provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
    so the control plane can schedule an autonomous fix worker.
-15. Reuse an existing idle worker session when the validated conflict key
+16. Reuse an existing idle worker session when the validated conflict key
    matches.
-16. Create a new worker session only when there is no matching idle worker for
+17. Create a new worker session only when there is no matching idle worker for
    that conflict key.
-17. If a worker result needs human input, reserve that worker as
+18. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread. Waiting workers block
    edit/fix/release work in that lane, but they do not block unrelated
    read-only revalidation or discovery work.
-18. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-19. Include a natural-language Codex App operator view in `run-once --json`:
+19. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+20. Include a natural-language Codex App operator view in `run-once --json`:
    `codex_app_message`, `operator_message`, `operator_inbox`, and
    `digest_counts`. The heartbeat should report `codex_app_message` first.
    Paths, ids, queue states, and result paths are detail, not the primary
    operator surface.
-20. Include a natural-language digest in useful Gmail notifications:
+21. Include a natural-language digest in useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-21. Send Gmail only as a concise status notification when there is something useful for the user.
+22. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -156,7 +161,11 @@ tune short control-plane progress, `--max-worker-dispatches <n>` to tune worker
 batch size, and `--wait-workers` only for manual debugging where blocking until
 the sentinel is desired. Autonomous fix dispatch defaults to all available
 worker slots; use `--max-fix-dispatches <n>` only to deliberately reduce the
-product-editing fix lane for a run.
+product-editing fix lane for a run. Approval-gated legacy findings that have no
+visible worker thread are converted into read-only decision workorders with
+`--max-decision-dispatches <n>` controlling how many such threads may be started
+in one heartbeat. The default is one, so judgment surfaces appear steadily
+without starving discovery or safe fix work.
 
 Manual canonical auto-commit status/run:
 
