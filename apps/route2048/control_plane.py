@@ -90,6 +90,8 @@ IMPORT_BUCKET_ORDER = (
 DISPATCHABLE_BUCKETS = ("worker_revalidate_low", "worker_revalidate_medium")
 RESULT_STATUS_TO_QUEUE_STATUS = {
     "approval_required": "needs_user",
+    "discovery_findings": "needs_user",
+    "discovery_no_findings": "close_candidate",
     "failed": "failed",
     "fix_blocked": "needs_user",
     "fix_committed": "commit_ready",
@@ -117,6 +119,68 @@ RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
+DISCOVERY_AREAS = (
+    {
+        "owner_area": "runtime",
+        "title": "runtime と session orchestration の新規問題探索",
+        "focus": [
+            "session-orchestrator and session-runtime contract drift",
+            "agent runtime state loss, retry gaps, and prompt/context truncation",
+            "server-managed runtime lifecycle and job-state correctness",
+        ],
+        "paths": ["container/session-orchestrator", "container/session-runtime", "container/main/api/v1/app/services/agent_runtime"],
+    },
+    {
+        "owner_area": "deploy",
+        "title": "deploy contract と release lane の新規問題探索",
+        "focus": [
+            "manifest/docs/provider drift",
+            "release gate gaps and stale deploy state assumptions",
+            "retired provider residue that can affect staging/prod operations",
+        ],
+        "paths": ["deploy", "reports", "container"],
+    },
+    {
+        "owner_area": "main",
+        "title": "main API の correctness / quota 新規問題探索",
+        "focus": [
+            "unbounded inputs or responses",
+            "usage/quota bypasses and swallowed background failures",
+            "API route contracts that accept unsupported modes or return partial schemas",
+        ],
+        "paths": ["container/main/api/v1/app", "container/shared"],
+    },
+    {
+        "owner_area": "client",
+        "title": "client route と native shell contract の新規問題探索",
+        "focus": [
+            "client API helpers that do not match backend contracts",
+            "generated/native source-of-truth drift",
+            "unwired UI surfaces and missing focused tests",
+        ],
+        "paths": ["client/src", "client/src-tauri"],
+    },
+    {
+        "owner_area": "payments",
+        "title": "payments と plan catalog contract の新規問題探索",
+        "focus": [
+            "plan catalog drift between payments and main",
+            "billing portal, webhook, and quota sync failure paths",
+            "silent fallbacks that can change user entitlement semantics",
+        ],
+        "paths": ["container/payments", "container/main/api/v1/app"],
+    },
+    {
+        "owner_area": "docs",
+        "title": "documentation と operator contract drift の新規問題探索",
+        "focus": [
+            "docs that contradict active manifests or scripts",
+            "handoff reports that point operators to retired flows",
+            "missing operator-facing explanation for current control-plane behavior",
+        ],
+        "paths": ["deploy", "reports", "specs", "tasks"],
+    },
+)
 USER_MESSAGE_JA_SCHEMA = (
     "natural Japanese operator message; free prose, not a rigid template; avoid raw status names, "
     "workorder ids, and result paths unless they genuinely help the human decision"
@@ -1905,6 +1969,94 @@ def queue_item_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def local_date_key() -> str:
+    """Return the local date key used for daily discovery queue ids."""
+
+    return dt.datetime.now().astimezone().strftime("%Y%m%d")
+
+
+def discovery_item_id(area: dict[str, Any], date_key: str | None = None) -> str:
+    """Return the deterministic daily discovery queue id for an owner area."""
+
+    date_part = date_key or local_date_key()
+    owner_area = str(area["owner_area"])
+    return f"discovery-{date_part}-{owner_area}"
+
+
+def discovery_area_has_recent_queue_item(queue: list[dict[str, Any]], owner_area: str, date_key: str) -> bool:
+    """Return whether today's queue already covers a discovery owner area."""
+
+    expected_id = f"discovery-{date_key}-{owner_area}"
+    for item in queue:
+        if item.get("kind") != "discovery_scan":
+            continue
+        if item.get("id") == expected_id:
+            return True
+        created_at = str(item.get("created_at") or "")
+        if item.get("dispatch_owner_area") == owner_area and created_at.startswith(f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"):
+            return True
+    return False
+
+
+def known_problem_titles_for_owner(queue: list[dict[str, Any]], owner_area: str, limit: int = 8) -> list[str]:
+    """Return short known-problem titles for a discovery worker to avoid duplicates."""
+
+    titles: list[str] = []
+    for item in queue:
+        if item.get("dispatch_owner_area") != owner_area:
+            continue
+        title = str(item.get("title") or item.get("display_name") or item.get("id") or "").strip()
+        if title and title not in titles:
+            titles.append(title)
+        if len(titles) >= limit:
+            break
+    return titles
+
+
+def queue_item_from_discovery_area(area: dict[str, Any], queue: list[dict[str, Any]]) -> dict[str, Any]:
+    """Create a read-only discovery scan queue item."""
+
+    timestamp = now_iso()
+    owner_area = str(area["owner_area"])
+    item_id = discovery_item_id(area)
+    title = str(area["title"])
+    return {
+        "attempts": 0,
+        "bucket": "new_discovery",
+        "created_at": timestamp,
+        "dispatch_owner_area": owner_area,
+        "display_name": display_name_for_owner(owner_area, title),
+        "focus": list(area.get("focus") or []),
+        "id": item_id,
+        "kind": "discovery_scan",
+        "known_problem_titles": known_problem_titles_for_owner(queue, owner_area),
+        "owner_area": owner_area,
+        "paths": list(area.get("paths") or []),
+        "priority": "P3",
+        "risk": "read_only",
+        "severity": "unknown",
+        "status": "pending",
+        "summary": f"Read-only discovery scan for new route2048 issues in `{owner_area}`.",
+        "title": title,
+        "updated_at": timestamp,
+    }
+
+
+def next_discovery_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
+    """Return the next owner-area discovery scan that can run today."""
+
+    excluded_owner_areas = excluded_owner_areas or set()
+    date_key = local_date_key()
+    for area in DISCOVERY_AREAS:
+        owner_area = str(area["owner_area"])
+        if owner_area in excluded_owner_areas:
+            continue
+        if discovery_area_has_recent_queue_item(queue, owner_area, date_key):
+            continue
+        return queue_item_from_discovery_area(area, queue)
+    return None
+
+
 def next_fix_candidate(queue: list[dict[str, Any]], excluded_owner_areas: set[str] | None = None) -> dict[str, Any] | None:
     """Return the oldest reviewed finding that is ready for a fix worker."""
 
@@ -1959,7 +2111,7 @@ def pending_queue_item(queue: list[dict[str, Any]], excluded_owner_areas: set[st
 
     excluded_owner_areas = excluded_owner_areas or set()
     for item in queue:
-        if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix"} and item.get("status") == "pending":
+        if item.get("kind") in {"legacy_finding_import", "legacy_finding_fix", "discovery_scan"} and item.get("status") == "pending":
             if item.get("dispatch_owner_area") in excluded_owner_areas:
                 continue
             return item
@@ -2217,6 +2369,44 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
 
     if item.get("kind") == "staging_release":
         return build_release_workorder(item)
+    if item.get("kind") == "discovery_scan":
+        result_path = result_path_for_workorder_id(item["id"])
+        return {
+            "created_at": now_iso(),
+            "id": item["id"],
+            "kind": "discovery_scan",
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "owner_area": item["dispatch_owner_area"],
+            "queue_item": item,
+            "result_path": workspace_relative(result_path),
+            "result_schema": {
+                "changed_files": "empty array for read-only discovery",
+                "needs_user": "boolean",
+                "next_action": "ask_user | close_candidate | requeue_investigation | no_action",
+                "recommendation": "ask_user | more_investigation | no_action",
+                "risk": "low | medium | high | unknown",
+                "session_id": "Codex worker session id if known; empty string allowed",
+                "status": "discovery_findings | discovery_no_findings | approval_required | needs_more_investigation | failed",
+                "summary": "short Japanese or English summary of new issues or no-new-issue evidence",
+                "user_message_ja": USER_MESSAGE_JA_SCHEMA,
+                "verification": {
+                    "already_run": "array of strings or compact JSON evidence objects",
+                    "suggested_commands": "array of strings or compact JSON command objects",
+                },
+                "workorder_id": item["id"],
+            },
+            "safety": {
+                "allow_control_plane_result_write": True,
+                "allow_product_edits": False,
+                "allowed_root": "codex-automation/.worktrees/route2048",
+                "result_write_path": workspace_relative(result_path),
+                "forbidden": [
+                    "product/source edits",
+                    "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive changes",
+                    "Docker, migrations, deploy, provider state, stage, commit, push",
+                ],
+            },
+        }
     if item.get("kind") == "legacy_finding_fix":
         result_path = result_path_for_workorder_id(item["id"])
         return {
@@ -2356,6 +2546,47 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
 
     if item.get("kind") == "staging_release":
         return release_worker_prompt_for_workorder(item, workorder_path)
+    if item.get("kind") == "discovery_scan":
+        focus_lines = [f"- {focus}" for focus in item.get("focus", [])] or ["- current owner-area contract and likely drift points"]
+        path_lines = [f"- {path}" for path in item.get("paths", [])] or ["- inspect only the relevant owner-area files"]
+        known_lines = [f"- {title}" for title in item.get("known_problem_titles", [])] or ["- none"]
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 control-plane discovery workorder as a product-read-only investigation.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                "",
+                "Discovery goal:",
+                "- Look for new, concrete route2048 defects or contract drift that are not already represented by the known problem titles below.",
+                "- Prefer evidence-backed issues with a local owner area and focused verification path.",
+                "- Do not repeat legacy findings unless the current evidence materially changes the risk or scope.",
+                "",
+                "Focus:",
+                *focus_lines,
+                "",
+                "Suggested read scope:",
+                *path_lines,
+                "",
+                "Known problem titles to avoid duplicating:",
+                *known_lines,
+                "",
+                "Instructions:",
+                "- Read the workorder JSON first, then inspect only source, tests, docs, and reports needed for this owner area.",
+                "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+                "- Your only allowed write is exactly one result JSON file at the Result file path.",
+                "- If you find a new problem, explain it naturally for the operator and use status `discovery_findings`, recommendation `ask_user`, next_action `ask_user`, needs_user true.",
+                "- If no new credible issue is found, use status `discovery_no_findings`, recommendation `no_action`, next_action `no_action`, needs_user false.",
+                "- If more focused investigation is needed before a claim is credible, use status `needs_more_investigation`, recommendation `more_investigation`, next_action `requeue_investigation`.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == "legacy_finding_fix":
         return "\n".join(
             [
@@ -2445,6 +2676,28 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
 
     if item.get("kind") == "staging_release":
         return release_result_request_prompt(item, workorder_path)
+    if item.get("kind") == "discovery_scan":
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Continue this route2048 discovery workorder only far enough to write the missing result JSON.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                "",
+                "Instructions:",
+                "- Reuse prior context from this same worker thread.",
+                "- Do not start a broad new investigation unless the result cannot be written from existing evidence.",
+                "- Do not edit product/source files, stage, commit, push, deploy, run Docker, run migrations, touch secrets, or mutate provider state.",
+                "- Your only allowed write is exactly one result JSON file at the Result file path.",
+                "- Use status `discovery_findings` when you found new credible issues, or `discovery_no_findings` when you did not.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == "legacy_finding_fix":
         return "\n".join(
             [
@@ -2515,6 +2768,8 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     ]
     if operator_message:
         lines.extend(["## Operator Message", "", operator_message, ""])
+    lines.extend(format_digest_markdown(build_control_plane_digest()))
+    lines.append("")
     lines.extend(["## Item", ""])
     if item:
         lines.extend(
@@ -2575,6 +2830,9 @@ def action_result_summary(result: dict[str, Any]) -> str:
         return f"staging release worker を起動しました: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_batch":
         return f"調査または修正 worker を {result.get('dispatch_count', 0)} 件起動しました。"
+    if action == "queue_and_dispatch_discovery":
+        item = result.get("selected_item") or {}
+        return f"新規探索 worker を起動しました: {item.get('title') or item.get('id') or '-'}"
     if action == "approval_needed":
         return f"判断待ち item が {approval_needed_count()} 件あります。"
     if action == "no_op":
@@ -2597,6 +2855,8 @@ def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -
         "## Operator Message",
         "",
         control_plane_operator_message("multi_action", {"actions": actions}, None),
+        "",
+        *format_digest_markdown(build_control_plane_digest()),
         "",
         "## Actions",
         "",
@@ -3217,6 +3477,9 @@ def update_notification_state(fingerprint: str, payload: dict[str, Any]) -> None
 def notification_fingerprint(action: str, item: dict[str, Any] | None, report: Path) -> str:
     """Build a dedupe fingerprint for a meaningful control-plane notification."""
 
+    if multi_action_is_idle_digest(action, item):
+        parts = ["multi_action_idle_digest", *digest_fingerprint_payload(build_control_plane_digest())]
+        return hashlib.sha256("\n".join(str(part) for part in parts).encode("utf-8")).hexdigest()
     if item:
         parts = [action, item.get("id", ""), item.get("status", ""), item.get("session_id", ""), item.get("display_name", "")]
         if action == "worker_sync":
@@ -3272,6 +3535,10 @@ def approval_needed_count() -> int:
 def notification_subject(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a phone-friendly Gmail subject."""
 
+    if multi_action_is_idle_digest(action, item):
+        digest = build_control_plane_digest()
+        counts = digest.get("counts") or {}
+        return f"[route2048自動化] 判断待ち: worker {counts.get('waiting_queue_items', 0)}件 / legacy {counts.get('approval_needed_legacy', 0)}件"
     if action == "multi_action":
         action_count = len((item or {}).get("actions") or [])
         return f"[route2048自動化] まとめ: {action_count}件進行"
@@ -3323,6 +3590,259 @@ def worker_result_user_message(item: dict[str, Any]) -> str:
     return str(item.get("result_summary") or "worker からの自然文メッセージはまだありません。").strip()
 
 
+def short_human_text(value: str, *, limit: int = 180) -> str:
+    """Return compact one-line human text for digests."""
+
+    text = re.sub(r"\s+", " ", value.replace("`", "")).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + "..."
+
+
+def queue_issue_summary(item: dict[str, Any]) -> str:
+    """Return a natural digest line for a queue item."""
+
+    title = str(item.get("title") or item.get("display_name") or item.get("id") or "untitled")
+    owner = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+    status = str(item.get("result_status") or item.get("status") or "")
+    prefix = f"{title} ({owner})"
+    message = str(item.get("result_user_message_ja") or "").strip()
+    if message:
+        return f"{prefix}: {short_human_text(message)}"
+    if status in {"still_valid", "approval_required"}:
+        return f"{prefix}: workerは、この問題が現在も残っていて人間の判断が必要だと見ています。"
+    if status == "staging_deploy_blocked":
+        return f"{prefix}: staging deploy は外部状態確認または release gate で止まっています。"
+    if status in {"stale_or_invalid", "discovery_no_findings"}:
+        return f"{prefix}: workerは、現時点では閉じる候補だと見ています。"
+    message = str(item.get("result_summary") or item.get("summary") or "").strip()
+    if message:
+        return f"{prefix}: {short_human_text(message)}"
+    return f"{prefix}: {status or 'details pending'}"
+
+
+def proposal_issue_summary(proposal: dict[str, Any]) -> str:
+    """Return a natural digest line for a legacy proposal."""
+
+    title = str(proposal.get("title") or proposal.get("id") or "untitled")
+    owner = normalized_owner_area(str(proposal.get("owner_area") or "unknown"))
+    priority = str(proposal.get("priority") or "")
+    severity = str(proposal.get("severity") or "")
+    return f"{title} ({owner}, {priority}/{severity})"
+
+
+def multi_action_is_idle_digest(action: str, item: dict[str, Any] | None) -> bool:
+    """Return whether a multi-action notification is only a status/digest reminder."""
+
+    if action != "multi_action" or not item:
+        return False
+    actions = item.get("actions") or []
+    return bool(actions) and all(str(result.get("action") or "") in {"approval_needed", "no_op"} for result in actions)
+
+
+def build_control_plane_digest() -> dict[str, Any]:
+    """Build a human-oriented digest of current route2048 automation state."""
+
+    queue = read_queue()
+    workers = load_workers()
+    excluded_owner_areas = unavailable_worker_owner_areas(workers)
+    proposals = build_legacy_import_proposals(read_legacy_findings())
+    queued_ids = {str(item.get("id")) for item in queue}
+    waiting_queue_items = [item for item in queue if item.get("status") == "needs_user"]
+    close_candidates = [item for item in queue if item.get("status") == "close_candidate"]
+    active_discoveries = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") in {"pending", "dispatched", "result_requested"}]
+    discovery_results = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") not in {"pending", "dispatched", "result_requested"}]
+    approval_proposals = [proposal for proposal in proposals if proposal.get("bucket") == "approval_needed"]
+    dispatchable_proposals = [
+        proposal
+        for proposal in proposals
+        if proposal.get("bucket") in DISPATCHABLE_BUCKETS and proposal.get("id") not in queued_ids
+    ]
+    unblocked_dispatchable = [
+        proposal
+        for proposal in dispatchable_proposals
+        if normalized_owner_area(str(proposal.get("owner_area") or "")) not in excluded_owner_areas
+    ]
+    next_discovery = next_discovery_candidate(queue, excluded_owner_areas)
+    return {
+        "counts": {
+            "queue_items": len(queue),
+            "waiting_queue_items": len(waiting_queue_items),
+            "close_candidates": len(close_candidates),
+            "approval_needed_legacy": len(approval_proposals),
+            "dispatchable_legacy_unqueued": len(dispatchable_proposals),
+            "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
+            "active_discoveries": len(active_discoveries),
+            "completed_discoveries": len(discovery_results),
+            "waiting_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]),
+            "running_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == "running"]),
+        },
+        "excluded_owner_areas": sorted(excluded_owner_areas),
+        "waiting_queue_items": [
+            {
+                "id": item.get("id"),
+                "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "session_id": item.get("session_id", ""),
+                "status": item.get("result_status") or item.get("status"),
+                "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "message": worker_result_user_message(item),
+                "summary": queue_issue_summary(item),
+            }
+            for item in waiting_queue_items
+        ],
+        "approval_needed_proposals": [
+            {
+                "id": proposal.get("id"),
+                "owner_area": normalized_owner_area(str(proposal.get("owner_area") or "")),
+                "title": proposal.get("title"),
+                "priority": proposal.get("priority"),
+                "severity": proposal.get("severity"),
+                "summary": proposal_issue_summary(proposal),
+            }
+            for proposal in approval_proposals
+        ],
+        "dispatchable_legacy_unqueued": [
+            {
+                "id": proposal.get("id"),
+                "owner_area": normalized_owner_area(str(proposal.get("owner_area") or "")),
+                "owner_blocked": normalized_owner_area(str(proposal.get("owner_area") or "")) in excluded_owner_areas,
+                "title": proposal.get("title"),
+                "bucket": proposal.get("bucket"),
+                "summary": proposal_issue_summary(proposal),
+            }
+            for proposal in dispatchable_proposals
+        ],
+        "close_candidates": [
+            {
+                "id": item.get("id"),
+                "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "summary": queue_issue_summary(item),
+            }
+            for item in close_candidates
+        ],
+        "active_discoveries": [
+            {
+                "id": item.get("id"),
+                "owner_area": item.get("dispatch_owner_area"),
+                "title": item.get("title"),
+                "status": item.get("status"),
+            }
+            for item in active_discoveries
+        ],
+        "next_discovery": (
+            {
+                "id": next_discovery.get("id"),
+                "owner_area": next_discovery.get("dispatch_owner_area"),
+                "title": next_discovery.get("title"),
+                "focus": next_discovery.get("focus", []),
+            }
+            if next_discovery
+            else None
+        ),
+    }
+
+
+def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
+    """Return stable digest fields for notification dedupe."""
+
+    counts = digest.get("counts") or {}
+    waiting_ids = [str(item.get("id") or "") for item in digest.get("waiting_queue_items", [])]
+    approval_ids = [str(item.get("id") or "") for item in digest.get("approval_needed_proposals", [])[:12]]
+    next_discovery = digest.get("next_discovery") or {}
+    return [
+        str(counts.get("waiting_queue_items", 0)),
+        str(counts.get("approval_needed_legacy", 0)),
+        str(counts.get("dispatchable_legacy_unqueued", 0)),
+        str(counts.get("active_discoveries", 0)),
+        str(next_discovery.get("id", "")),
+        *waiting_ids,
+        *approval_ids,
+    ]
+
+
+def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> list[str]:
+    """Format the control-plane digest as markdown report lines."""
+
+    counts = digest.get("counts") or {}
+    lines = [
+        "## Current Digest",
+        "",
+        (
+            f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
+            f" / legacy承認待ち: {counts.get('approval_needed_legacy', 0)}件"
+            f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
+            f" / 実行中worker: {counts.get('running_workers', 0)}件"
+        ),
+        f"- 新規探索の次候補: {(digest.get('next_discovery') or {}).get('title') or 'なし'}",
+        "",
+        "### Worker確認済みの判断待ち",
+        "",
+    ]
+    waiting_items = digest.get("waiting_queue_items", [])
+    if waiting_items:
+        for item in waiting_items[:item_limit]:
+            lines.append(f"- {item['summary']}")
+        if len(waiting_items) > item_limit:
+            lines.append(f"- ...他 {len(waiting_items) - item_limit} 件")
+    else:
+        lines.append("- なし")
+    lines.extend(["", "### まだ調査前または承認なしでは触れない候補", ""])
+    approval_items = digest.get("approval_needed_proposals", [])
+    if approval_items:
+        for item in approval_items[:item_limit]:
+            lines.append(f"- {item['summary']}")
+        if len(approval_items) > item_limit:
+            lines.append(f"- ...他 {len(approval_items) - item_limit} 件")
+    else:
+        lines.append("- なし")
+    lines.extend(["", "### 新規探索", ""])
+    next_discovery = digest.get("next_discovery")
+    if next_discovery:
+        lines.append(f"- 次に起動できる探索: {next_discovery['title']} ({next_discovery['owner_area']})")
+    else:
+        excluded = ", ".join(digest.get("excluded_owner_areas") or []) or "-"
+        lines.append(f"- 今日起動できる探索候補はありません。除外中 owner: {excluded}")
+    active = digest.get("active_discoveries", [])
+    if active:
+        for item in active[:item_limit]:
+            lines.append(f"- 実行中/未回収: {item.get('title')} ({item.get('owner_area')}, {item.get('status')})")
+    close_candidates = digest.get("close_candidates", [])
+    lines.extend(["", "### 閉じられそうな候補", ""])
+    if close_candidates:
+        for item in close_candidates[:item_limit]:
+            lines.append(f"- {item['summary']}")
+    else:
+        lines.append("- なし")
+    return lines
+
+
+def control_plane_digest_text(*, item_limit: int = 5) -> str:
+    """Return a compact Japanese digest for notifications."""
+
+    digest = build_control_plane_digest()
+    counts = digest.get("counts") or {}
+    lines = [
+        (
+            f"現在の見取り図: worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
+            f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
+            f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
+        )
+    ]
+    waiting_items = digest.get("waiting_queue_items", [])
+    if waiting_items:
+        lines.append("worker確認済みの主な問題:")
+        lines.extend(f"- {item['summary']}" for item in waiting_items[:item_limit])
+    approval_items = digest.get("approval_needed_proposals", [])
+    if approval_items:
+        lines.append("まだ調査前または承認なしでは触れない候補:")
+        lines.extend(f"- {item['summary']}" for item in approval_items[: max(2, item_limit // 2)])
+    next_discovery = digest.get("next_discovery")
+    if next_discovery:
+        lines.append(f"次に起動できる新規探索: {next_discovery['title']} ({next_discovery['owner_area']})")
+    return "\n".join(lines)
+
+
 def control_plane_operator_message(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
     """Return a natural Japanese explanation of what the control plane did."""
 
@@ -3338,7 +3858,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             result_action = result.get("action")
             if result_action == "dispatch_batch":
                 dispatch_count += int(result.get("dispatch_count") or 0)
-            elif result_action in {"dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix"}:
+            elif result_action in {"dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery"}:
                 dispatch_count += 1
             elif result_action == "dispatch_release":
                 release_count += 1
@@ -3453,10 +3973,14 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
             else "詳しい実行内容はレポートに残しています。"
         )
-        return "\n\n".join([operator_message, f"Report: {workspace_relative(report)}", followup])
+        sections = [operator_message]
+        if action in {"approval_needed", "no_op"} or multi_action_is_idle_digest(action, item):
+            sections.append(control_plane_digest_text())
+        sections.extend([f"Report: {workspace_relative(report)}", followup])
+        return "\n\n".join(sections)
 
     if action == "canonical_auto_commit" and item:
         commits = item.get("commits") or []
@@ -4203,6 +4727,10 @@ def next_worker_batch_item(
         item = queue_item_from_proposal(proposal)
         return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
 
+    discovery_item = next_discovery_candidate(queue, excluded_owner_areas)
+    if discovery_item:
+        return discovery_item, "queue_and_dispatch_discovery", ["Queued one read-only new-discovery scan."], True
+
     return None, "approval_needed" if approval_needed_count() else "no_op", [], False
 
 
@@ -4762,6 +5290,7 @@ def validate() -> dict[str, Any]:
     product_sync_payload = product_worktree_status("develop") if CANONICAL_PRODUCT_ROOT.exists() and PRODUCT_ROOT.exists() else {}
     auto_commit_payload = auto_commit_status() if CANONICAL_PRODUCT_ROOT.exists() else {}
     product_auto_commit_payload = product_worktree_auto_commit_status() if PRODUCT_ROOT.exists() else {}
+    digest = build_control_plane_digest() if not missing else {"counts": {}}
     return {
         "ok": not missing,
         "control_root": str(CONTROL_ROOT),
@@ -4779,6 +5308,19 @@ def validate() -> dict[str, Any]:
         "auto_commit": auto_commit_payload,
         "product_worktree_auto_commit": product_auto_commit_payload,
         "release": release_payload,
+        "digest_counts": digest.get("counts", {}),
+    }
+
+
+def digest_command() -> dict[str, Any]:
+    """Return the current human-oriented control-plane digest."""
+
+    digest = build_control_plane_digest()
+    return {
+        "ok": True,
+        "mutated": False,
+        "digest": digest,
+        "digest_text": control_plane_digest_text(),
     }
 
 
@@ -4786,7 +5328,7 @@ def main() -> int:
     """Run the CLI."""
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["status", "validate", "auto-commit", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
+    parser.add_argument("command", choices=["status", "validate", "auto-commit", "digest", "legacy-import", "product-auto-commit", "product-sync", "release-status", "run-once", "worker-dispatch", "worker-list", "worker-retire", "worker-runner", "worker-sync"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -4817,6 +5359,8 @@ def main() -> int:
     validate_flag_combination(args)
     if args.command == "auto-commit":
         payload = auto_commit_command(args)
+    elif args.command == "digest":
+        payload = digest_command()
     elif args.command == "legacy-import":
         payload = legacy_import_dry_run(compact=args.compact)
     elif args.command == "product-auto-commit":

@@ -67,18 +67,31 @@ not in the first human-facing paragraph.
 11. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
-12. Reuse an existing idle worker session when the owner area matches.
-13. Create a new worker session only when there is no matching idle worker.
-14. If a worker result needs human input, reserve that worker as
+12. If no legacy revalidation or safe fix candidate can run, dispatch a
+   read-only `discovery_scan` worker for a non-blocked owner area. Discovery
+   workers look for new issues and write result JSON; they do not edit product
+   files.
+13. Reuse an existing idle worker session when the owner area matches.
+14. Create a new worker session only when there is no matching idle worker.
+15. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread.
-15. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-16. Send Gmail only as a concise status notification when there is something useful for the user.
+16. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+17. Include a natural-language digest in reports and useful Gmail notifications:
+   worker-confirmed decision items, approval-gated legacy candidates,
+   close-candidates, and the next discovery lane.
+18. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
 ```bash
 python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --json
+```
+
+Manual digest preview:
+
+```bash
+python3 apps/route2048/control_plane.py digest --json
 ```
 
 By default, worker dispatch is asynchronous and a run may take up to eight short
@@ -154,6 +167,15 @@ are not used as the sync source unless committed.
 Approval-needed findings are item-level blocks, not a global stop condition.
 They remain untouched while other safe result collection, investigation, and
 fix candidates continue.
+
+When all safe legacy revalidation/fix lanes are exhausted or blocked by waiting
+workers, the control plane may queue a read-only `discovery_scan`. Discovery
+areas currently rotate across `runtime`, `deploy`, `main`, `client`,
+`payments`, and `docs`, skipping owner areas that already have a running or
+`waiting_for_user` worker. A discovery worker must avoid duplicating known
+problem titles, inspect only the focused owner-area paths, and write a result
+JSON. New credible problems are surfaced as natural Japanese operator messages
+instead of hidden-only files.
 
 ## Release Lane
 
