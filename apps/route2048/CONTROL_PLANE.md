@@ -95,10 +95,15 @@ not in the first human-facing paragraph.
    edit/fix/release work in that lane, but they do not block unrelated
    read-only revalidation or discovery work.
 18. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-19. Include a natural-language digest in reports and useful Gmail notifications:
+19. Include a natural-language Codex App operator view in `run-once --json`:
+   `codex_app_message`, `operator_message`, `operator_inbox`, and
+   `digest_counts`. The heartbeat should report `codex_app_message` first.
+   Paths, ids, queue states, and result paths are detail, not the primary
+   operator surface.
+20. Include a natural-language digest in reports and useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-20. Send Gmail only as a concise status notification when there is something useful for the user.
+21. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -417,6 +422,13 @@ human-approved. Human-readable worker result notifications prefer
 `user_message_ja`; `summary` remains a compact machine-oriented fallback.
 Non-dry-run syncs only accept the deterministic result path for the workorder;
 ad hoc `--result-file` paths are for dry-run validation.
+
+The control-plane does not create a human-facing `findings/` directory by
+default. New problems found by workers are stored in machine-readable
+`workorders/<id>.result.json` and synced into `queue.jsonl`; `run-once --json`
+then exposes them as `operator_inbox.new_findings`,
+`operator_inbox.safe_fix_candidates`, and `operator_inbox.operator_attention` so
+the Codex App thread can be the operator surface.
 
 When the queue status becomes `needs_user`, the matching worker is marked
 `waiting_for_user` in `workers/registry.json`. That worker session stays tied to

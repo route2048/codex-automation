@@ -5214,11 +5214,21 @@ def build_control_plane_digest() -> dict[str, Any]:
     ]
     fix_candidates = reviewed_fix_candidates(queue, edit_excluded_routing_keys)
     next_discovery = next_discovery_candidate(queue, read_excluded_routing_keys)
-    return {
+    running_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == "running"]
+    waiting_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]
+    discovery_finding_count = len(
+        [
+            item
+            for item in routed_waiting_queue_items
+            if item.get("kind") == "discovery_scan" and item.get("result_status") == "discovery_findings"
+        ]
+    )
+    digest = {
         "counts": {
             "queue_items": len(queue),
             "unsynced_worker_results": len(pending_result_paths),
             "waiting_queue_items": len(waiting_queue_items),
+            "new_discovery_findings": discovery_finding_count,
             "close_candidates": len(close_candidates),
             "safe_fix_candidates_unblocked": len(fix_candidates),
             "approval_needed_legacy": len(approval_proposals),
@@ -5226,8 +5236,8 @@ def build_control_plane_digest() -> dict[str, Any]:
             "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
             "active_discoveries": len(active_discoveries),
             "completed_discoveries": len(discovery_results),
-            "waiting_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]),
-            "running_workers": len([worker for worker in workers.get("workers", []) if worker.get("status") == "running"]),
+            "waiting_workers": len(waiting_workers),
+            "running_workers": len(running_workers),
         },
         "unsynced_worker_results": [workspace_relative(path) for path in pending_result_paths],
         "excluded_routing_keys": sorted(edit_excluded_routing_keys),
@@ -5240,9 +5250,19 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
                 "worker_lane": item.get("dispatch_worker_lane"),
                 "conflict_key": item.get("conflict_key"),
+                "display_name": item.get("display_name") or display_name_for_item(item),
+                "kind": item.get("kind"),
+                "needs_user": item.get("needs_user", False),
+                "next_action": item.get("next_action"),
+                "recommendation": item.get("recommendation"),
+                "result_path": item.get("result_path"),
+                "risk": item.get("risk"),
                 "session_id": item.get("session_id", ""),
                 "status": item.get("result_status") or item.get("status"),
+                "queue_status": item.get("status"),
+                "source_path": item.get("source_path"),
                 "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "workorder_path": item.get("workorder_path"),
                 "message": worker_result_user_message(item),
                 "summary": queue_issue_summary(item),
             }
@@ -5279,6 +5299,14 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "id": item.get("id"),
                 "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
                 "worker_lane": item.get("dispatch_worker_lane"),
+                "display_name": item.get("display_name") or display_name_for_item(item),
+                "kind": item.get("kind"),
+                "needs_user": item.get("needs_user", False),
+                "next_action": item.get("next_action"),
+                "recommendation": item.get("recommendation"),
+                "risk": item.get("risk"),
+                "session_id": item.get("session_id", ""),
+                "status": item.get("result_status") or item.get("status"),
                 "title": item.get("title") or item.get("display_name") or item.get("id"),
                 "summary": queue_issue_summary(item),
             }
@@ -5317,6 +5345,112 @@ def build_control_plane_digest() -> dict[str, Any]:
             else None
         ),
     }
+    digest["operator_inbox"] = build_operator_inbox(digest)
+    return digest
+
+
+def operator_category_for_waiting_item(item: dict[str, Any]) -> str:
+    """Return the operator-facing category for a waiting queue item."""
+
+    status = str(item.get("status") or "")
+    kind = str(item.get("kind") or "")
+    if status == "safe_fix_candidate":
+        return "修正候補"
+    if kind == "discovery_scan" and status == "discovery_findings":
+        return "新規発見"
+    if status == "staging_deploy_blocked" or str(item.get("id") or "").startswith("release-staging-"):
+        return "デプロイ保留"
+    if status in {"approval_required", "still_valid", "fix_blocked", "merge_blocked"}:
+        return "判断待ち"
+    return "確認待ち"
+
+
+def suggested_operator_reply(item: dict[str, Any], *, autonomous: bool = False) -> str:
+    """Return a concise Codex App reply hint for a digest card."""
+
+    if autonomous:
+        return "返信不要です。次回以降の heartbeat が自動で次の処理へ進めます。"
+    status = str(item.get("status") or "")
+    if status == "safe_fix_candidate":
+        return "該当 worker スレッドで「この修正を続けて」と返信すると、その範囲で修正を進めます。"
+    if status in {"approval_required", "still_valid", "discovery_findings"}:
+        return "該当 worker スレッドで質問するか、「この方針で修正して」と自然文で返信してください。"
+    if status == "staging_deploy_blocked":
+        return "release worker スレッドで blocker の再確認または再実行を依頼してください。"
+    return "必要なら該当 worker スレッドで自然文の質問や追加指示を出してください。"
+
+
+def operator_card_from_item(item: dict[str, Any], *, category: str, autonomous: bool = False) -> dict[str, Any]:
+    """Return one compact Codex App operator card."""
+
+    title = str(item.get("title") or item.get("display_name") or item.get("id") or "untitled")
+    area = str(item.get("worker_lane") or item.get("owner_area") or "unknown")
+    message = str(item.get("message") or item.get("summary") or "").strip()
+    return {
+        "area": area,
+        "category": category,
+        "display_name": item.get("display_name", ""),
+        "id": item.get("id"),
+        "message": short_human_text(message, limit=300),
+        "session_id": item.get("session_id", ""),
+        "status": item.get("status") or item.get("queue_status") or "",
+        "suggested_reply": suggested_operator_reply(item, autonomous=autonomous),
+        "title": title,
+    }
+
+
+def next_autonomous_step_from_digest(digest: dict[str, Any]) -> str:
+    """Return the next likely autonomous action in plain Japanese."""
+
+    counts = digest.get("counts") or {}
+    if int(counts.get("unsynced_worker_results", 0)):
+        return "完了済み worker result を queue に取り込み、修正候補か判断待ちかを仕分けます。"
+    if int(counts.get("safe_fix_candidates_unblocked", 0)):
+        return "安全に扱える修正候補を fix worker に渡します。"
+    if int(counts.get("close_candidates", 0)):
+        return "閉じられそうな古い項目を整理し、再利用できる worker を戻します。"
+    next_discovery = digest.get("next_discovery")
+    if next_discovery:
+        return f"{next_discovery.get('title')} を read-only worker に渡して新規探索を続けます。"
+    if int(counts.get("waiting_queue_items", 0)):
+        return "判断待ちは保留しつつ、別 lane に安全な作業が出るまで状態を監視します。"
+    return "現時点では新しく自動実行できる作業はありません。次回 heartbeat で再確認します。"
+
+
+def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
+    """Build the compact operator inbox shown in Codex App JSON output."""
+
+    waiting_items = list(digest.get("waiting_queue_items") or [])
+    safe_items = list(digest.get("safe_fix_candidates") or [])
+    new_findings = [
+        item
+        for item in waiting_items
+        if item.get("kind") == "discovery_scan" and item.get("status") == "discovery_findings"
+    ]
+    attention_items = [
+        item
+        for item in waiting_items
+        if item not in new_findings
+    ]
+    return {
+        "next_autonomous_step": next_autonomous_step_from_digest(digest),
+        "new_findings": [
+            operator_card_from_item(item, category="新規発見")
+            for item in new_findings[:6]
+        ],
+        "safe_fix_candidates": [
+            operator_card_from_item(item, category="自動修正候補", autonomous=True)
+            for item in safe_items[:6]
+        ],
+        "operator_attention": [
+            operator_card_from_item(item, category=operator_category_for_waiting_item(item))
+            for item in attention_items[:8]
+        ],
+        "close_candidates": [
+            operator_card_from_item(item, category="閉じる候補", autonomous=True)
+            for item in (digest.get("close_candidates") or [])[:6]
+        ],
+    }
 
 
 def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
@@ -5343,11 +5477,13 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
     """Format the control-plane digest as markdown report lines."""
 
     counts = digest.get("counts") or {}
+    inbox = digest.get("operator_inbox") or build_operator_inbox(digest)
     lines = [
-        "## Current Digest",
+        "## Codex App 状況まとめ",
         "",
         (
             f"- 未同期worker結果: {counts.get('unsynced_worker_results', 0)}件"
+            f" / 新規発見: {counts.get('new_discovery_findings', 0)}件"
             f" / 自動修正候補: {counts.get('safe_fix_candidates_unblocked', 0)}件"
             f" / 実行中worker: {counts.get('running_workers', 0)}件"
         ),
@@ -5361,6 +5497,7 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
             f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
         ),
         f"- 新規探索の次候補: {(digest.get('next_discovery') or {}).get('title') or 'なし'}",
+        f"- 次に自動で進むこと: {inbox.get('next_autonomous_step')}",
         "",
         "### Worker確認済みの判断待ち",
         "",
@@ -5412,38 +5549,123 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
     return lines
 
 
-def control_plane_digest_text(*, item_limit: int = 5) -> str:
+def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | None = None) -> str:
     """Return a compact Japanese digest for notifications."""
 
-    digest = build_control_plane_digest()
+    digest = digest or build_control_plane_digest()
     counts = digest.get("counts") or {}
+    inbox = digest.get("operator_inbox") or build_operator_inbox(digest)
     lines = [
         (
             f"現在の見取り図: 未同期worker結果 {counts.get('unsynced_worker_results', 0)}件、"
+            f"新規発見 {counts.get('new_discovery_findings', 0)}件、"
             f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
             f"worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
         )
     ]
-    if counts.get("unsynced_worker_results", 0):
-        lines.append("次回最優先: 完了済み worker result をまとめて queue に取り込みます。")
-    fix_items = digest.get("safe_fix_candidates", [])
+    lines.append(f"次に自動で進むこと: {inbox.get('next_autonomous_step')}")
+    fix_items = inbox.get("safe_fix_candidates", [])
     if fix_items:
         lines.append("自動修正に回せる主な候補:")
-        lines.extend(f"- {item['summary']}" for item in fix_items[:item_limit])
-    waiting_items = digest.get("waiting_queue_items", [])
-    if waiting_items:
-        lines.append("worker確認済みの主な問題:")
-        lines.extend(f"- {item['summary']}" for item in waiting_items[:item_limit])
-    approval_items = digest.get("approval_needed_proposals", [])
-    if approval_items:
-        lines.append("まだ調査前または承認なしでは触れない候補:")
-        lines.extend(f"- {item['summary']}" for item in approval_items[: max(2, item_limit // 2)])
+        lines.extend(f"- {item['title']}: {item['message']}" for item in fix_items[:item_limit])
+    new_findings = inbox.get("new_findings", [])
+    if new_findings:
+        lines.append("新しく見つかった主な問題:")
+        lines.extend(f"- {item['title']}: {item['message']}" for item in new_findings[:item_limit])
+    attention_items = inbox.get("operator_attention", [])
+    if attention_items:
+        lines.append("Codex Appで判断しやすい主な項目:")
+        lines.extend(f"- {item['category']} / {item['title']}: {item['message']}" for item in attention_items[:item_limit])
     next_discovery = digest.get("next_discovery")
     if next_discovery:
         lines.append(f"次に起動できる新規探索: {next_discovery['title']} ({next_discovery['owner_area']})")
     return "\n".join(lines)
+
+
+def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: dict[str, Any]) -> str:
+    """Return the human-facing message the heartbeat should post in Codex App."""
+
+    inbox = digest.get("operator_inbox") or build_operator_inbox(digest)
+    counts = digest.get("counts") or {}
+    operator_message = str(payload.get("operator_message") or "").strip()
+    if not operator_message:
+        operator_message = action_result_summary(payload) if action else "状態を確認しました。"
+
+    lines = [
+        "route2048 自動化の現在地です。",
+        "",
+        f"今回: {operator_message}",
+        "",
+        (
+            "いまの状態: "
+            f"新規発見 {counts.get('new_discovery_findings', 0)}件、"
+            f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
+            f"判断待ち {counts.get('waiting_queue_items', 0)}件、"
+            f"実行中 worker {counts.get('running_workers', 0)}件。"
+        ),
+        f"次に自動で進むこと: {inbox.get('next_autonomous_step')}",
+    ]
+
+    fix_items = inbox.get("safe_fix_candidates") or []
+    if fix_items:
+        lines.extend(["", "承認なしで自動修正に回す候補:"])
+        for item in fix_items[:3]:
+            lines.append(f"- {item['title']}: {item['message']}")
+
+    new_findings = inbox.get("new_findings") or []
+    if new_findings:
+        lines.extend(["", "新しく見つかった問題:"])
+        for item in new_findings[:3]:
+            session = f" / thread {item['session_id']}" if item.get("session_id") else ""
+            lines.append(f"- {item['title']}{session}: {item['message']}")
+
+    attention_items = inbox.get("operator_attention") or []
+    if attention_items:
+        lines.extend(["", "あなたの判断があると進む項目:"])
+        for item in attention_items[:3]:
+            session = f" / thread {item['session_id']}" if item.get("session_id") else ""
+            lines.append(f"- {item['category']} / {item['title']}{session}: {item['message']}")
+            lines.append(f"  返信の目安: {item['suggested_reply']}")
+
+    if not fix_items and not new_findings and not attention_items:
+        lines.extend(["", "今すぐ人間が見るべき項目はありません。"])
+
+    return "\n".join(lines)
+
+
+def attach_operator_view(payload: dict[str, Any], *, command: str) -> dict[str, Any]:
+    """Attach compact Codex App operator view fields to command output."""
+
+    digest = payload.get("digest") if isinstance(payload.get("digest"), dict) else build_control_plane_digest()
+    action = str(payload.get("action") or command)
+    if action == "multi_action":
+        item = {"actions": payload.get("actions") or []}
+        dispatch_result = None
+    else:
+        item = payload.get("selected_item") if isinstance(payload.get("selected_item"), dict) else None
+        dispatch_result = (
+            {
+                "session_id": payload.get("session_id", ""),
+                "reused_existing_worker": payload.get("reused_existing_worker", False),
+                "runner_status": payload.get("worker_run_status", ""),
+            }
+            if payload.get("session_id") or payload.get("reused_existing_worker")
+            else None
+        )
+    if command == "digest":
+        operator_message = "現在の control-plane 状態を Codex App 向けに整理しました。"
+    else:
+        operator_message = control_plane_operator_message(action, item, dispatch_result) or action_result_summary(payload)
+    payload["operator_message"] = operator_message
+    payload["digest_counts"] = digest.get("counts", {})
+    payload["operator_inbox"] = digest.get("operator_inbox") or build_operator_inbox(digest)
+    payload["digest_text"] = control_plane_digest_text(digest=digest)
+    payload["codex_app_message"] = codex_app_message_for_payload(action, payload, digest)
+    if command == "digest":
+        payload["digest"] = digest
+    return payload
 
 
 def control_plane_operator_message(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
@@ -7090,7 +7312,7 @@ def digest_command() -> dict[str, Any]:
         "ok": True,
         "mutated": False,
         "digest": digest,
-        "digest_text": control_plane_digest_text(),
+        "digest_text": control_plane_digest_text(digest=digest),
     }
 
 
@@ -7292,6 +7514,8 @@ def main() -> int:
         payload = worker_sync(args)
     else:
         payload = validate()
+    if args.command in {"digest", "run-once"}:
+        payload = attach_operator_view(payload, command=args.command)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
