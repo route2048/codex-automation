@@ -69,8 +69,11 @@ not in the first human-facing paragraph.
    for worker completion.
 12. Reuse an existing idle worker session when the owner area matches.
 13. Create a new worker session only when there is no matching idle worker.
-14. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-15. Send Gmail only as a concise status notification when there is something useful for the user.
+14. If a worker result needs human input, reserve that worker as
+   `waiting_for_user` for the same workorder. Do not give it unrelated work
+   while the human is deciding or continuing the thread.
+15. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+16. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -275,6 +278,17 @@ human-approved. Human-readable worker result notifications prefer
 `user_message_ja`; `summary` remains a compact machine-oriented fallback.
 Non-dry-run syncs only accept the deterministic result path for the workorder;
 ad hoc `--result-file` paths are for dry-run validation.
+
+When the queue status becomes `needs_user`, the matching worker is marked
+`waiting_for_user` in `workers/registry.json`. That worker session stays tied to
+the same workorder and is excluded from new dispatches for the owner area. The
+operator may open that worker thread in Codex App, ask questions, approve a
+bounded continuation, or ask the worker to implement the workorder-scoped fix.
+The worker must then write a fresh result JSON at the same deterministic path.
+On the next heartbeat, `worker-sync` ingests the changed result; if it no longer
+needs human input, the worker is returned to `active` and can be reused for
+future matching owner-area work. The control plane does not infer approval from
+raw chat; it only trusts the durable result JSON written by the worker.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state and reports under

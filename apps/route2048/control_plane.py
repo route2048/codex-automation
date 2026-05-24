@@ -115,6 +115,8 @@ RESULT_RECOMMENDATIONS = {
 }
 RESULT_NEXT_ACTIONS = {"ask_user", "close_candidate", "fix_with_worker", "merge_to_develop", "monitor", "no_action", "requeue_investigation", "retry_deploy"}
 RESULT_RISKS = {"low", "medium", "high", "unknown"}
+WORKER_WAITING_STATUS = "waiting_for_user"
+UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
 USER_MESSAGE_JA_SCHEMA = (
     "natural Japanese operator message; free prose, not a rigid template; avoid raw status names, "
     "workorder ids, and result paths unless they genuinely help the human decision"
@@ -323,7 +325,7 @@ def display_name_for_item(item: dict[str, Any]) -> str:
 def run_timestamp() -> str:
     """Return a compact local timestamp for report filenames."""
 
-    return dt.datetime.now().astimezone().strftime("%H%M%S")
+    return dt.datetime.now().astimezone().strftime("%H%M%S%f")
 
 
 def dated_child(root: Path, filename: str) -> Path:
@@ -372,6 +374,102 @@ def find_worker_dispatch_by_workorder(workers: dict[str, Any], workorder_id: str
             if dispatch.get("workorder_id") == workorder_id:
                 return worker, dispatch
     return None, None
+
+
+def worker_has_running_dispatch(worker: dict[str, Any]) -> bool:
+    """Return whether the worker still has a runner marked as running."""
+
+    return any(dispatch.get("runner_status") == "running" for dispatch in worker.get("dispatches", []))
+
+
+def clear_worker_waiting_state(worker: dict[str, Any]) -> None:
+    """Clear workorder-scoped waiting metadata from a worker."""
+
+    for key in (
+        "waiting_since",
+        "waiting_workorder_id",
+        "waiting_reason",
+        "waiting_queue_status",
+        "waiting_next_action",
+        "waiting_result_status",
+    ):
+        worker.pop(key, None)
+
+
+def worker_is_retired(worker: dict[str, Any]) -> bool:
+    """Return whether a worker has been explicitly retired."""
+
+    return worker.get("status") == "retired" or bool(worker.get("retired_at"))
+
+
+def mark_worker_waiting_for_user(
+    worker: dict[str, Any],
+    *,
+    workorder_id: str,
+    item: dict[str, Any],
+    synced_at: str,
+) -> bool:
+    """Mark a worker as reserved for a workorder awaiting human input."""
+
+    before = json.dumps(worker, ensure_ascii=False, sort_keys=True)
+    if worker.get("waiting_workorder_id") != workorder_id:
+        worker["waiting_since"] = synced_at
+    else:
+        worker.setdefault("waiting_since", synced_at)
+    worker["status"] = WORKER_WAITING_STATUS
+    worker["waiting_workorder_id"] = workorder_id
+    worker["waiting_reason"] = str(item.get("result_user_message_ja") or item.get("result_summary") or "").strip()
+    worker["waiting_queue_status"] = str(item.get("status") or "")
+    worker["waiting_next_action"] = str(item.get("next_action") or "")
+    worker["waiting_result_status"] = str(item.get("result_status") or "")
+    return before != json.dumps(worker, ensure_ascii=False, sort_keys=True)
+
+
+def release_worker_from_waiting_if_resolved(worker: dict[str, Any], workorder_id: str) -> bool:
+    """Return a waiting worker to active once its workorder no longer needs the user."""
+
+    if worker.get("status") != WORKER_WAITING_STATUS:
+        return False
+    if worker.get("waiting_workorder_id") and worker.get("waiting_workorder_id") != workorder_id:
+        return False
+    before = json.dumps(worker, ensure_ascii=False, sort_keys=True)
+    clear_worker_waiting_state(worker)
+    if not worker_has_running_dispatch(worker):
+        worker["status"] = "active"
+    return before != json.dumps(worker, ensure_ascii=False, sort_keys=True)
+
+
+def reconcile_worker_waiting_state(queue: list[dict[str, Any]], workers: dict[str, Any]) -> bool:
+    """Keep worker waiting status aligned with queue items that need human input."""
+
+    changed = False
+    queue_by_id = {str(item.get("id")): item for item in queue if item.get("id")}
+    for item in queue:
+        workorder_id = str(item.get("id") or "")
+        if not workorder_id or item.get("status") != "needs_user":
+            continue
+        worker, _dispatch = find_worker_dispatch_by_workorder(workers, workorder_id)
+        if worker and not worker_is_retired(worker) and worker.get("last_workorder_id") == workorder_id:
+            synced_at = str(item.get("result_synced_at") or item.get("updated_at") or now_iso())
+            changed = mark_worker_waiting_for_user(worker, workorder_id=workorder_id, item=item, synced_at=synced_at) or changed
+
+    for worker in workers.get("workers", []):
+        if worker.get("status") != WORKER_WAITING_STATUS:
+            continue
+        workorder_id = str(worker.get("waiting_workorder_id") or worker.get("last_workorder_id") or "")
+        if worker_is_retired(worker):
+            before = json.dumps(worker, ensure_ascii=False, sort_keys=True)
+            clear_worker_waiting_state(worker)
+            worker["status"] = "retired"
+            changed = before != json.dumps(worker, ensure_ascii=False, sort_keys=True) or changed
+            continue
+        if worker.get("last_workorder_id") != workorder_id:
+            changed = release_worker_from_waiting_if_resolved(worker, workorder_id) or changed
+            continue
+        item = queue_by_id.get(workorder_id)
+        if not item or item.get("status") != "needs_user":
+            changed = release_worker_from_waiting_if_resolved(worker, workorder_id) or changed
+    return changed
 
 
 def pid_is_running(pid: Any) -> bool:
@@ -493,7 +591,7 @@ def unavailable_worker_owner_areas(workers: dict[str, Any]) -> set[str]:
     return {
         str(worker.get("owner_area"))
         for worker in workers.get("workers", [])
-        if worker.get("status") in {"running", "needs_attention"} and worker.get("owner_area")
+        if worker.get("status") in UNAVAILABLE_WORKER_STATUSES and worker.get("owner_area")
     }
 
 
@@ -2955,6 +3053,8 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
     """Sync worker-written result JSON files into queue and workorder state."""
 
     queue = read_queue()
+    workers = load_workers()
+    workers_changed = False
     paths = result_paths_for_sync(args)
     synced: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -2972,6 +3072,8 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
             continue
         item = queue[item_index]
         if item.get("result_digest") == digest and not args.force_sync:
+            if not args.dry_run:
+                workers_changed = reconcile_worker_waiting_state(queue, workers) or workers_changed
             skipped.append({"workorder_id": result["workorder_id"], "reason": "same result already synced"})
             continue
         queue_status = queue_status_for_result(result)
@@ -3001,6 +3103,28 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         if not args.dry_run:
             queue[item_index] = updated_item
             update_workorder_with_result(result["workorder_id"], result, path, synced_at)
+            worker, dispatch = find_worker_dispatch_by_workorder(workers, result["workorder_id"])
+            if worker:
+                before_worker = json.dumps(worker, ensure_ascii=False, sort_keys=True)
+                worker["last_result_digest"] = digest
+                worker["last_result_path"] = workspace_relative(path)
+                worker["last_result_status"] = result["status"]
+                worker["last_result_synced_at"] = synced_at
+                worker["last_result_workorder_id"] = result["workorder_id"]
+                if result["session_id"]:
+                    worker["session_id"] = result["session_id"]
+                if dispatch:
+                    dispatch["needs_user"] = result["needs_user"]
+                    dispatch["queue_status"] = queue_status
+                    dispatch["result_digest"] = digest
+                    dispatch["result_path"] = workspace_relative(path)
+                    dispatch["result_status"] = result["status"]
+                    dispatch["result_synced_at"] = synced_at
+                if queue_status == "needs_user":
+                    mark_worker_waiting_for_user(worker, workorder_id=result["workorder_id"], item=updated_item, synced_at=synced_at)
+                else:
+                    release_worker_from_waiting_if_resolved(worker, result["workorder_id"])
+                workers_changed = before_worker != json.dumps(worker, ensure_ascii=False, sort_keys=True) or workers_changed
         synced.append(
             {
                 "display_name": updated_item.get("display_name") or display_name_for_item(updated_item),
@@ -3021,7 +3145,10 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         )
     report = None
     if not args.dry_run and synced:
+        workers_changed = reconcile_worker_waiting_state(queue, workers) or workers_changed
         write_queue(queue)
+    if not args.dry_run and workers_changed:
+        write_json(WORKERS_PATH, workers)
     if getattr(args, "write_report", True) and not args.dry_run and (synced or skipped or missing):
         report = write_worker_sync_report(synced, skipped, missing)
     return {
@@ -3562,8 +3689,12 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
 
     refresh_payload = {"mutated": False, "refreshed": [], "workers": load_workers()} if args.dry_run else refresh_worker_runs()
     queue = read_queue()
-    if sync_queue_worker_run_state(queue, refresh_payload["workers"]) and not args.dry_run:
+    queue_changed = sync_queue_worker_run_state(queue, refresh_payload["workers"])
+    workers_changed = reconcile_worker_waiting_state(queue, refresh_payload["workers"]) if not args.dry_run else False
+    if queue_changed and not args.dry_run:
         write_queue(queue)
+    if workers_changed and not args.dry_run:
+        write_json(WORKERS_PATH, refresh_payload["workers"])
     unsynced_result_path = next_unsynced_result_path(queue)
     if unsynced_result_path:
         sync_args = argparse.Namespace(
@@ -4422,13 +4553,17 @@ def worker_list() -> dict[str, Any]:
 
     refresh_payload = refresh_worker_runs()
     workers = refresh_payload["workers"]
+    waiting_reconciled = reconcile_worker_waiting_state(read_queue(), workers)
+    if waiting_reconciled:
+        write_json(WORKERS_PATH, workers)
     return {
         "ok": True,
-        "refresh": {"mutated": refresh_payload["mutated"], "refreshed": refresh_payload["refreshed"]},
+        "refresh": {"mutated": refresh_payload["mutated"] or waiting_reconciled, "refreshed": refresh_payload["refreshed"]},
         "workers": workers["workers"],
         "worker_count": len(workers["workers"]),
         "active_workers": len([worker for worker in workers["workers"] if worker.get("status") == "active"]),
         "running_workers": len([worker for worker in workers["workers"] if worker.get("status") == "running"]),
+        "waiting_workers": len([worker for worker in workers["workers"] if worker.get("status") == WORKER_WAITING_STATUS]),
     }
 
 
@@ -4531,6 +4666,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         session_id = resume_session_id or ""
         thread_registration = None
     if existing_worker:
+        clear_worker_waiting_state(existing_worker)
         existing_worker["display_name"] = display_name
         existing_worker["last_dispatch_at"] = timestamp
         existing_worker["last_workorder_id"] = workorder_id
@@ -4621,6 +4757,7 @@ def validate() -> dict[str, Any]:
         raise SystemExit("workers/registry.json must be a JSON object")
     pending = [item for item in queue if item.get("status") == "pending"]
     active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
+    waiting_workers = [item for item in workers.get("workers", []) if item.get("status") == WORKER_WAITING_STATUS]
     release_payload = release_status("staging") if CANONICAL_PRODUCT_ROOT.exists() else {}
     product_sync_payload = product_worktree_status("develop") if CANONICAL_PRODUCT_ROOT.exists() and PRODUCT_ROOT.exists() else {}
     auto_commit_payload = auto_commit_status() if CANONICAL_PRODUCT_ROOT.exists() else {}
@@ -4637,6 +4774,7 @@ def validate() -> dict[str, Any]:
         "pending_items": len(pending),
         "workers": len(workers.get("workers", [])),
         "active_workers": len(active_workers),
+        "waiting_workers": len(waiting_workers),
         "product_worktree": product_sync_payload,
         "auto_commit": auto_commit_payload,
         "product_worktree_auto_commit": product_auto_commit_payload,
