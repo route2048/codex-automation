@@ -195,7 +195,16 @@ package manager, workspace, engine, or lockfile changes remain blocked.
 When a blocked entry exists in an owner group, the rest of that owner group is
 held back too, so the control plane does not commit half of a DB/auth/deploy
 change while leaving the approval-gated part behind.
-High-risk or overlapping dirty paths remain review-gated.
+High-risk paths remain review-gated. Overlapping dirty paths no longer remain a
+silent dead end: the control plane creates a `git-merge-resolution` workorder
+that asks a dedicated worker to read both `apps/route2048` and
+`codex-automation/.worktrees/route2048`, compare the canonical dirty diff with
+the automation commits waiting for `develop`, and either create the smallest
+safe merged commit or explain the exact human decision needed. This worker may
+only use explicit pathspecs, must stop for auth/security/payments/billing/deploy
+provider/DB/migration/secret/dependency/destructive/broad-refactor/spec
+decisions, and writes a result JSON like other workers. The control plane then
+continues the normal commit/integration loop on the next heartbeat.
 
 If the product worktree is current, the control plane checks the release lane
 before new investigation work. A staging release worker is created when

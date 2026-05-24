@@ -96,6 +96,8 @@ RESULT_STATUS_TO_QUEUE_STATUS = {
     "failed": "failed",
     "fix_blocked": "needs_user",
     "fix_committed": "commit_ready",
+    "merge_blocked": "needs_user",
+    "merge_resolved": "commit_ready",
     "needs_more_investigation": "needs_more_investigation",
     "safe_fix_candidate": "reviewed",
     "staging_deploy_blocked": "needs_user",
@@ -121,6 +123,7 @@ RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
 READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
+MERGE_RESOLUTION_KIND = "product_worktree_merge_resolution"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
@@ -304,6 +307,14 @@ WORKER_LANES = (
         "label": "git hygiene",
         "paths": [".gitignore", "client/.gitignore", "reports", "output", ".playwright-cli", "client/src-tauri/gen"],
         "keywords": ["git", "tracked", "untracked", "ignored", "generated", "playwright", "hygiene"],
+    },
+    {
+        "id": "git-merge-resolution",
+        "owner_area": "git",
+        "conflict_key": "git/merge-resolution",
+        "label": "git merge resolution",
+        "paths": [".", "client", "container", "deploy", "reports", "specs", "tasks"],
+        "keywords": ["merge", "conflict", "dirty overlap", "integration", "worktree", "develop"],
     },
     {
         "id": "release-staging",
@@ -1744,7 +1755,7 @@ def running_product_writer_dispatches(workers: dict[str, Any] | None = None) -> 
         for dispatch in worker.get("dispatches", []):
             if dispatch.get("runner_status") != "running":
                 continue
-            if not dispatch.get("allow_product_commit"):
+            if not dispatch.get("allow_product_commit") and not dispatch.get("allow_merge_resolution"):
                 continue
             running.append(
                 {
@@ -2085,6 +2096,7 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
         return status
 
     canonical_branch = git_branch(CANONICAL_PRODUCT_ROOT)
+    canonical_dirty_entries = git_status_entries(CANONICAL_PRODUCT_ROOT)
     canonical_dirty = git_status_lines(CANONICAL_PRODUCT_ROOT)
     canonical_head = git_rev("HEAD", cwd=CANONICAL_PRODUCT_ROOT)
     canonical_source_head = git_rev(source_branch, cwd=CANONICAL_PRODUCT_ROOT)
@@ -2095,7 +2107,9 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     product_source_head = git_rev(source_branch, cwd=PRODUCT_ROOT)
     product_ahead, source_ahead = git_left_right("HEAD", source_branch, cwd=PRODUCT_ROOT)
     integration_paths = set(git_changed_paths(source_branch, "HEAD", cwd=PRODUCT_ROOT)) if product_ahead > 0 else set()
+    canonical_dirty_paths = dirty_paths_from_entries(canonical_dirty_entries)
     product_dirty_paths = dirty_paths_from_entries(product_dirty_entries)
+    canonical_dirty_overlap = path_sets_overlap(canonical_dirty_paths, integration_paths)
     integration_dirty_overlap = path_sets_overlap(product_dirty_paths, integration_paths)
     integration_blockers: list[str] = []
 
@@ -2111,6 +2125,7 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
             "product_source_head": product_source_head,
             "product_ahead": product_ahead,
             "source_ahead": source_ahead,
+            "canonical_dirty_overlap": sorted(canonical_dirty_overlap),
             "integration_dirty_overlap": sorted(integration_dirty_overlap),
             "integration_paths": sorted(integration_paths),
         }
@@ -2125,6 +2140,9 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
         integration_blockers.append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
     if product_dirty and source_ahead > 0:
         integration_blockers.append("automation product worktree has uncommitted changes while rebase is required")
+    if canonical_dirty_overlap:
+        preview = ", ".join(sorted(canonical_dirty_overlap)[:12])
+        integration_blockers.append(f"canonical checkout dirty files overlap committed integration paths: {preview}")
     if integration_dirty_overlap:
         preview = ", ".join(sorted(integration_dirty_overlap)[:12])
         integration_blockers.append(f"automation product dirty files overlap committed integration paths: {preview}")
@@ -2145,6 +2163,8 @@ def product_sync_action(status: dict[str, Any]) -> str | None:
 
     if status.get("integration_candidate"):
         return "product_worktree_integrate"
+    if status.get("integration_blocked"):
+        return "product_worktree_merge_resolution"
     if status.get("syncable"):
         return "product_worktree_sync"
     if status.get("blocked") and status.get("needs_attention"):
@@ -2156,14 +2176,22 @@ def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
     """Create a report/notification item for product worktree sync state."""
 
     source_head = str(status.get("canonical_source_head") or status.get("product_source_head") or "unknown")
-    blocker_digest = compact_digest(json.dumps(status.get("blockers", []), ensure_ascii=False, sort_keys=True))
+    blocker_payload = {
+        "blockers": status.get("blockers", []),
+        "integration_blockers": status.get("integration_blockers", []),
+        "canonical_dirty_overlap": status.get("canonical_dirty_overlap", []),
+        "integration_dirty_overlap": status.get("integration_dirty_overlap", []),
+    }
+    blocker_digest = compact_digest(json.dumps(blocker_payload, ensure_ascii=False, sort_keys=True))
     product_head = str(status.get("product_head") or "unknown")
     suffix = product_head[:12] if action == "product_worktree_integrate" else source_head[:12] if action == "product_worktree_sync" else blocker_digest
-    state = "pending" if action in {"product_worktree_sync", "product_worktree_integrate"} else "blocked"
+    state = "pending" if action in {"product_worktree_sync", "product_worktree_integrate", "product_worktree_merge_resolution"} else "blocked"
     if action == "product_worktree_integrate":
         title = f"Integrate automation product commits into {status.get('source_branch', 'develop')} {product_head[:12]}"
     elif action == "product_worktree_sync":
         title = f"Sync automation product worktree to {status.get('source_branch', 'develop')} {source_head[:12]}"
+    elif action == "product_worktree_merge_resolution":
+        title = f"Resolve automation worktree integration conflict for {status.get('source_branch', 'develop')} {product_head[:12]}"
     else:
         title = "Automation product worktree sync is blocked"
     return {
@@ -2180,8 +2208,82 @@ def product_sync_item(status: dict[str, Any], action: str) -> dict[str, Any]:
         "product_ahead": status.get("product_ahead", 0),
         "blockers": status.get("blockers", []),
         "canonical_dirty_files": status.get("canonical_dirty_files", []),
+        "canonical_dirty_overlap": status.get("canonical_dirty_overlap", []),
+        "integration_blockers": status.get("integration_blockers", []),
+        "integration_dirty_overlap": status.get("integration_dirty_overlap", []),
+        "integration_paths": status.get("integration_paths", []),
         "product_dirty_files": status.get("product_dirty_files", []),
     }
+
+
+def merge_resolution_item_id(status: dict[str, Any], extra_blockers: list[str] | None = None) -> str:
+    """Return a stable queue id for a product worktree merge-resolution need."""
+
+    payload = {
+        "source_branch": status.get("source_branch"),
+        "canonical_source_head": status.get("canonical_source_head"),
+        "product_head": status.get("product_head"),
+        "integration_paths": status.get("integration_paths", []),
+        "canonical_dirty_overlap": status.get("canonical_dirty_overlap", []),
+        "integration_dirty_overlap": status.get("integration_dirty_overlap", []),
+        "integration_blockers": [*list(status.get("integration_blockers") or []), *(extra_blockers or [])],
+    }
+    return f"merge-resolution-{compact_digest(json.dumps(payload, ensure_ascii=False, sort_keys=True))}"
+
+
+def queue_item_from_merge_resolution_status(status: dict[str, Any], extra_blockers: list[str] | None = None) -> dict[str, Any]:
+    """Create a worker queue item for resolving dirty/integration path conflicts."""
+
+    timestamp = now_iso()
+    item = product_sync_item(status, "product_worktree_merge_resolution")
+    blockers = [*list(item.get("integration_blockers") or []), *list(item.get("blockers") or []), *(extra_blockers or [])]
+    item.update(
+        {
+            "attempts": 0,
+            "blockers": blockers,
+            "created_at": timestamp,
+            "dispatch_owner_area": "git",
+            "dispatch_worker_lane": "git-merge-resolution",
+            "id": merge_resolution_item_id(status, extra_blockers),
+            "kind": MERGE_RESOLUTION_KIND,
+            "owner_area": "git",
+            "priority": "P2",
+            "risk": "medium",
+            "severity": "medium",
+            "status": "pending",
+            "summary": "Resolve overlapping canonical dirty files or product worktree integration conflicts before develop integration.",
+            "updated_at": timestamp,
+        }
+    )
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
+
+
+def queue_item_is_open_merge_resolution(item: dict[str, Any]) -> bool:
+    """Return whether an existing merge-resolution queue item is still active."""
+
+    if item.get("kind") != MERGE_RESOLUTION_KIND:
+        return False
+    return item.get("status") in {"pending", "dispatched", "result_requested", "needs_user", "reviewed", "commit_ready"}
+
+
+def matching_merge_resolution_item(queue: list[dict[str, Any]], item_id: str) -> dict[str, Any] | None:
+    """Return an existing merge-resolution item for this conflict fingerprint."""
+
+    for item in queue:
+        if item.get("id") == item_id and item.get("kind") == MERGE_RESOLUTION_KIND:
+            return item
+    return None
+
+
+def pending_merge_resolution_queue_item(queue: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the oldest pending merge-resolution workorder."""
+
+    for item in queue:
+        if item.get("kind") == MERGE_RESOLUTION_KIND and item.get("status") == "pending":
+            return item
+    return None
 
 
 def record_product_worktree_sync(action: str, status: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
@@ -2380,6 +2482,7 @@ def build_worker_prompt(
     display_name: str,
     allow_staging_release: bool = False,
     allow_product_commit: bool = False,
+    allow_merge_resolution: bool = False,
 ) -> str:
     """Wrap a worker prompt with control-plane boundaries and completion sentinel."""
 
@@ -2397,6 +2500,20 @@ def build_worker_prompt(
             "and only through the explicit workspace-deploy runner command in the task. Do not run production release apply, "
             "Docker, migrations, destroy, Auth0 changes, secret changes, WAF blocking, provider destructive actions, manual stage, push, "
             "or arbitrary deploy commands."
+        )
+    elif allow_merge_resolution:
+        escalation_boundary = (
+            "- Stop and ask before touching auth, security, payments, billing, deploy/provider state, DB schema, "
+            "migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, "
+            "or ambiguous product/UX specifications."
+        )
+        operation_boundary = (
+            "- Merge-resolution worker exception: you may read both apps/route2048 and "
+            "codex-automation/.worktrees/route2048, and may edit only the files required by the explicit merge-resolution "
+            "workorder. Prefer resolving into codex-automation/.worktrees/route2048 and committing there with explicit pathspecs. "
+            "Edit apps/route2048 only when the workorder explicitly requires carrying forward existing canonical dirty edits. "
+            "Do not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, push, "
+            "or use git add ."
         )
     elif allow_product_commit:
         escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
@@ -2417,7 +2534,7 @@ def build_worker_prompt(
             "Boundaries:",
             "- Keep control-plane state and reports under codex-automation/apps/route2048.",
             "- Keep product investigation and edits under codex-automation/.worktrees/route2048.",
-            "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge task.",
+            "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge-resolution task.",
             escalation_boundary,
             operation_boundary,
             "",
@@ -3524,6 +3641,68 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
 
     if item.get("kind") == "staging_release":
         return build_release_workorder(item)
+    if item.get("kind") == MERGE_RESOLUTION_KIND:
+        result_path = result_path_for_workorder_id(item["id"])
+        return {
+            "created_at": now_iso(),
+            "id": item["id"],
+            "kind": MERGE_RESOLUTION_KIND,
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "owner_area": "git",
+            "worker_lane": item.get("dispatch_worker_lane", "git-merge-resolution"),
+            "conflict_key": item.get("conflict_key", "git/merge-resolution"),
+            "allowed_paths": item.get("allowed_paths", []),
+            "queue_item": item,
+            "merge_context": {
+                "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
+                "product_worktree_root": workspace_relative(PRODUCT_ROOT),
+                "product_worktree_branch": PRODUCT_WORKTREE_BRANCH,
+                "source_branch": item.get("source_branch", "develop"),
+                "source_head": item.get("source_head", ""),
+                "product_head": item.get("product_head", ""),
+                "product_ahead": item.get("product_ahead", 0),
+                "source_ahead": item.get("source_ahead", 0),
+                "integration_paths": item.get("integration_paths", []),
+                "canonical_dirty_files": item.get("canonical_dirty_files", []),
+                "canonical_dirty_overlap": item.get("canonical_dirty_overlap", []),
+                "product_dirty_files": item.get("product_dirty_files", []),
+                "integration_dirty_overlap": item.get("integration_dirty_overlap", []),
+                "blockers": item.get("blockers", []),
+            },
+            "result_path": workspace_relative(result_path),
+            "result_schema": {
+                "changed_files": "array of workspace-relative product paths changed while resolving the merge",
+                "commit_sha": "commit created on codex/automation-route2048 or develop; empty when blocked",
+                "needs_user": "boolean",
+                "next_action": "merge_to_develop | ask_user | no_action",
+                "recommendation": "merge_to_develop | ask_user | approval_required | no_action",
+                "risk": "low | medium | high | unknown",
+                "session_id": "Codex worker session id if known; empty string allowed",
+                "status": "merge_resolved | merge_blocked | approval_required | failed",
+                "summary": "short Japanese or English summary",
+                "user_message_ja": USER_MESSAGE_JA_SCHEMA,
+                "verification": {
+                    "already_run": "array of strings or compact JSON command evidence objects",
+                    "suggested_commands": "array of strings or compact JSON command objects",
+                },
+                "workorder_id": item["id"],
+            },
+            "safety": {
+                "allow_control_plane_result_write": True,
+                "allow_canonical_edits": True,
+                "allow_product_worktree_edits": True,
+                "allow_explicit_path_commit": True,
+                "canonical_product_root": workspace_relative(CANONICAL_PRODUCT_ROOT),
+                "product_worktree_root": workspace_relative(PRODUCT_ROOT),
+                "commit_branch": PRODUCT_WORKTREE_BRANCH,
+                "result_write_path": workspace_relative(result_path),
+                "forbidden": [
+                    "auth/security/payments/billing/deploy/provider/DB/secret/dependency/destructive/broad-refactor/spec changes without explicit human approval",
+                    "Docker, migrations, deploy, provider state, push",
+                    "git add . or broad staging",
+                ],
+            },
+        }
     if item.get("kind") == "discovery_scan":
         result_path = result_path_for_workorder_id(item["id"])
         return {
@@ -3715,6 +3894,53 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
 
     if item.get("kind") == "staging_release":
         return release_worker_prompt_for_workorder(item, workorder_path)
+    if item.get("kind") == MERGE_RESOLUTION_KIND:
+        blockers = item.get("blockers") or item.get("integration_blockers") or []
+        blocker_lines = [f"- {blocker}" for blocker in blockers] or ["- no blocker text was recorded; inspect workorder merge_context"]
+        integration_paths = [f"- {path}" for path in item.get("integration_paths", [])] or ["- none recorded"]
+        canonical_overlap = [f"- {path}" for path in item.get("canonical_dirty_overlap", [])] or ["- none recorded"]
+        product_overlap = [f"- {path}" for path in item.get("integration_dirty_overlap", [])] or ["- none recorded"]
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 merge-resolution workorder.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Canonical checkout: {workspace_relative(CANONICAL_PRODUCT_ROOT)}",
+                f"Automation product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                f"Source branch: {item.get('source_branch', 'develop')}",
+                f"Product worktree branch: {PRODUCT_WORKTREE_BRANCH}",
+                "",
+                "Why this exists:",
+                *blocker_lines,
+                "",
+                "Committed worker-change paths waiting for integration:",
+                *integration_paths,
+                "",
+                "Canonical dirty overlap:",
+                *canonical_overlap,
+                "",
+                "Automation worktree dirty overlap:",
+                *product_overlap,
+                "",
+                "Instructions:",
+                "- Read the workorder JSON first, especially merge_context.",
+                "- Inspect both sides with explicit git commands: canonical dirty diff, automation worktree dirty diff, and automation commits ahead of the source branch.",
+                "- If the overlap is small, local, and does not touch auth/security/payments/billing/deploy/provider/DB/migrations/secrets/dependencies/destructive cleanup/broad refactors/ambiguous UX, create the smallest merged result.",
+                "- Prefer resolving by editing codex-automation/.worktrees/route2048 and committing on codex/automation-route2048 with explicit pathspecs. If preserving canonical dirty edits requires touching apps/route2048, edit only the overlapped files and stage/commit explicit paths only when it is clearly safe.",
+                "- If the merge requires product/spec judgment or any approval-gated area, do not edit further. Write a blocked result that explains the exact choice needed in natural Japanese.",
+                "- Run focused verification or at minimum git diff/status checks that prove the merge state is coherent.",
+                "- Do not push, deploy, run Docker, run migrations, mutate provider state, touch secrets, or use git add .",
+                "- Write exactly one result JSON file at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+                "- For a safe completed resolution use status `merge_resolved`, recommendation `merge_to_develop`, next_action `merge_to_develop`, needs_user false.",
+                "- If blocked, use status `merge_blocked` or `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == "discovery_scan":
         focus_lines = [f"- {focus}" for focus in item.get("focus", [])] or ["- current owner-area contract and likely drift points"]
         path_lines = [f"- {path}" for path in item.get("paths", [])] or ["- inspect only the relevant owner-area files"]
@@ -3864,6 +4090,28 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
 
     if item.get("kind") == "staging_release":
         return release_result_request_prompt(item, workorder_path)
+    if item.get("kind") == MERGE_RESOLUTION_KIND:
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Continue this route2048 merge-resolution workorder only far enough to write the missing result JSON.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Canonical checkout: {workspace_relative(CANONICAL_PRODUCT_ROOT)}",
+                f"Automation product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                "",
+                "Instructions:",
+                "- Reuse prior context from this same merge-resolution worker thread.",
+                "- Do not start a broad new merge attempt unless the result cannot be written from existing evidence.",
+                "- Do not push, deploy, run Docker, run migrations, touch secrets, mutate provider state, or use git add .",
+                "- Write exactly one result JSON at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == "discovery_scan":
         return "\n".join(
             [
@@ -4021,6 +4269,12 @@ def action_result_summary(result: dict[str, Any]) -> str:
     if action == "product_worktree_integrate":
         item = result.get("selected_item") or {}
         return f"worker commit を develop に統合しました: {str(item.get('source_head') or '')[:12] or '-'}"
+    if action == "dispatch_merge_resolution":
+        item = result.get("selected_item") or {}
+        return f"重なった変更の統合調査 worker を起動しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "product_worktree_merge_resolution_waiting":
+        item = result.get("selected_item") or {}
+        return f"重なった変更は merge-resolution worker の完了待ちです: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_release":
         item = result.get("selected_item") or {}
         return f"staging release worker を起動しました: {item.get('title') or item.get('id') or '-'}"
@@ -4205,12 +4459,15 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     item = queue[item_index]
     workorder = build_workorder(item)
     prompt = worker_prompt_for_workorder(item, workorder_path)
+    allow_product_commit = item.get("kind") == "legacy_finding_fix"
+    allow_merge_resolution = item.get("kind") == MERGE_RESOLUTION_KIND
     write_json(workorder_path, workorder)
     timeout_seconds = args.timeout_seconds
     if item.get("kind") == "staging_release":
         timeout_seconds = max(timeout_seconds, 7200)
     dispatch_args = argparse.Namespace(
-        allow_product_commit=item.get("kind") == "legacy_finding_fix",
+        allow_merge_resolution=allow_merge_resolution,
+        allow_product_commit=allow_product_commit,
         allow_staging_release=item.get("kind") == "staging_release",
         approval_policy=args.approval_policy,
         display_name=item.get("display_name") or display_name_for_item(item),
@@ -4304,9 +4561,9 @@ def default_next_action(status: str, recommendation: str) -> str:
 
     if status == "safe_fix_candidate" or recommendation in {"fix_with_worker", "safe_fix_candidate"}:
         return "fix_with_worker"
-    if status == "fix_committed" or recommendation in {"fixed", "merge_to_develop"}:
+    if status in {"fix_committed", "merge_resolved"} or recommendation in {"fixed", "merge_to_develop"}:
         return "merge_to_develop"
-    if status == "approval_required" or recommendation in {"approval_required", "ask_user"}:
+    if status in {"approval_required", "merge_blocked"} or recommendation in {"approval_required", "ask_user"}:
         return "ask_user"
     if status == "stale_or_invalid" or recommendation == "close_candidate":
         return "close_candidate"
@@ -4858,6 +5115,8 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
         label = compact_display_fragment(str(item.get("title") or item.get("display_name") or item.get("id") or "worker task"), limit=64)
         if action == "request_worker_result":
             return f"[route2048自動化] 結果書き出しを依頼: {label}"
+        if action == "dispatch_merge_resolution":
+            return f"[route2048自動化] 統合調査を開始: {label}"
         if action == "dispatch_release":
             return f"[route2048自動化] staging deployを依頼: {label}"
         if dispatch_result.get("reused_existing_worker"):
@@ -5199,12 +5458,15 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         result_count = 0
         result_request_count = 0
         cleanup_count = 0
+        merge_resolution_count = 0
         for result in actions:
             result_action = result.get("action")
             if result_action == "dispatch_batch":
                 dispatch_count += int(result.get("dispatch_count") or 0)
             elif result_action in {"dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery"}:
                 dispatch_count += 1
+            elif result_action == "dispatch_merge_resolution":
+                merge_resolution_count += 1
             elif result_action == "dispatch_release":
                 release_count += 1
             elif result_action == "worker_sync":
@@ -5228,6 +5490,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             parts.append(f"安全な変更を {commit_count} 件 commit")
         if sync_count:
             parts.append("worktree の同期または統合を実行")
+        if merge_resolution_count:
+            parts.append(f"重なった変更の統合調査 worker を {merge_resolution_count} 件起動")
         if release_count:
             parts.append(f"staging release worker を {release_count} 件起動")
         if dispatch_count:
@@ -5330,7 +5594,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
             else "詳しい実行内容はレポートに残しています。"
         )
         sections = [operator_message]
@@ -5565,6 +5829,56 @@ def notify_gmail(
     return result
 
 
+def queue_or_dispatch_merge_resolution(
+    status: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    extra_blockers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Queue or dispatch a merge-resolution worker for a blocked product integration."""
+
+    queue = read_queue()
+    item = queue_item_from_merge_resolution_status(status, extra_blockers)
+    existing = matching_merge_resolution_item(queue, item["id"])
+    if existing:
+        existing = enrich_item_worker_routing(dict(existing))
+        if existing.get("status") == "pending":
+            return dispatch_queue_item(
+                existing,
+                args,
+                action="dispatch_merge_resolution",
+                notes=["Dispatched a pending merge-resolution workorder for overlapping product changes."],
+            )
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "product_worktree_merge_resolution_waiting",
+            "product_worktree": status,
+            "selected_item": existing,
+            "reason": f"merge-resolution workorder is already {existing.get('status')}",
+        }
+
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "dispatch_merge_resolution",
+            "product_worktree": status,
+            "selected_item": item,
+            "workorder_path": workspace_relative(workorder_path_for(item)),
+            "worker_prompt_sha256_16": compact_digest(worker_prompt_for_workorder(item, workorder_path_for(item))),
+        }
+
+    queue.append(item)
+    write_queue(queue)
+    return dispatch_queue_item(
+        item,
+        args,
+        action="dispatch_merge_resolution",
+        notes=["Queued and dispatched a merge-resolution worker for overlapping product changes."],
+    )
+
+
 def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     """Run one control-plane lane step."""
 
@@ -5683,8 +5997,11 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
                 "workorder_path": workspace_relative(workorder_path),
                 "worker_prompt_sha256_16": compact_digest(prompt),
             }
+        allow_product_commit = item.get("kind") == "legacy_finding_fix"
+        allow_merge_resolution = item.get("kind") == MERGE_RESOLUTION_KIND
         dispatch_args = argparse.Namespace(
-            allow_product_commit=item.get("kind") == "legacy_finding_fix",
+            allow_merge_resolution=allow_merge_resolution,
+            allow_product_commit=allow_product_commit,
             allow_staging_release=item.get("kind") == "staging_release",
             approval_policy=args.approval_policy,
             display_name=item.get("display_name") or display_name_for_item(item),
@@ -5839,6 +6156,8 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     sync_action = product_sync_action(sync_status)
     if sync_action:
         sync_item = product_sync_item(sync_status, sync_action)
+        if sync_action == "product_worktree_merge_resolution":
+            return queue_or_dispatch_merge_resolution(sync_status, args)
         if args.dry_run:
             return {
                 "ok": True,
@@ -5851,28 +6170,8 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 integration_payload = execute_product_worktree_integration(sync_status)
             except SystemExit as exc:
-                sync_item["status"] = "blocked"
-                sync_item["blockers"] = [str(exc)]
-                record_product_worktree_sync("product_worktree_integrate_blocked", sync_status, {"blockers": sync_item["blockers"]})
-                report = write_run_report("product_worktree_integrate_blocked", sync_item, None, sync_item["blockers"])
-                notification = notify_gmail(
-                    action="product_worktree_sync_blocked",
-                    item=sync_item,
-                    dispatch_result=None,
-                    report=report,
-                    send=args.send_gmail,
-                    force=args.force_notify,
-                    to_address=args.to,
-                )
-                return {
-                    "ok": True,
-                    "mutated": True,
-                    "action": "product_worktree_integrate_blocked",
-                    "notification": notification,
-                    "product_worktree": sync_status,
-                    "report_path": workspace_relative(report),
-                    "selected_item": sync_item,
-                }
+                record_product_worktree_sync("product_worktree_integrate_needs_merge_resolution", sync_status, {"blockers": [str(exc)]})
+                return queue_or_dispatch_merge_resolution(sync_status, args, extra_blockers=[str(exc)])
             sync_item["status"] = "integrated"
             sync_item["source_head"] = integration_payload["after_source_head"]
             sync_item["product_head"] = integration_payload["after_product_head"]
@@ -5949,6 +6248,15 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
                 "after_product_head": sync_payload["after_product_head"],
             },
         }
+
+    merge_pending = pending_merge_resolution_queue_item(queue)
+    if merge_pending:
+        return dispatch_queue_item(
+            merge_pending,
+            args,
+            action="dispatch_merge_resolution",
+            notes=["Dispatched one pending merge-resolution queue item."],
+        )
 
     release_pending = pending_release_queue_item(queue)
     if release_pending:
@@ -6032,7 +6340,7 @@ def control_step_should_continue(result: dict[str, Any]) -> bool:
     action = str(result.get("action") or "")
     if action in {"dispatch_batch", "approval_needed", "no_op"}:
         return False
-    if action in {"product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate"}:
+    if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate"}:
         return False
     return bool(result.get("mutated"))
 
@@ -6272,6 +6580,10 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
             "selected_item": item,
         }
 
+    if action == "product_worktree_merge_resolution":
+        record_product_worktree_sync(action, status)
+        return queue_or_dispatch_merge_resolution(status, args)
+
     if action == "product_worktree_sync_blocked":
         record_product_worktree_sync(action, status)
         notes = status.get("blockers", []) or ["Product worktree sync is blocked."]
@@ -6299,28 +6611,8 @@ def product_sync_command(args: argparse.Namespace) -> dict[str, Any]:
         try:
             integration_payload = execute_product_worktree_integration(status)
         except SystemExit as exc:
-            item["status"] = "blocked"
-            item["blockers"] = [str(exc)]
-            record_product_worktree_sync("product_worktree_integrate_blocked", status, {"blockers": item["blockers"]})
-            report = write_run_report("product_worktree_integrate_blocked", item, None, item["blockers"])
-            notification = notify_gmail(
-                action="product_worktree_sync_blocked",
-                item=item,
-                dispatch_result=None,
-                report=report,
-                send=args.send_gmail,
-                force=args.force_notify,
-                to_address=args.to,
-            )
-            return {
-                "ok": True,
-                "mutated": True,
-                "action": "product_worktree_integrate_blocked",
-                "notification": notification,
-                "product_worktree": status,
-                "report_path": workspace_relative(report),
-                "selected_item": item,
-            }
+            record_product_worktree_sync("product_worktree_integrate_needs_merge_resolution", status, {"blockers": [str(exc)]})
+            return queue_or_dispatch_merge_resolution(status, args, extra_blockers=[str(exc)])
         item["status"] = "integrated"
         item["source_head"] = integration_payload["after_source_head"]
         item["product_head"] = integration_payload["after_product_head"]
@@ -6549,12 +6841,14 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(worker_lane)
     allow_staging_release = bool(getattr(args, "allow_staging_release", False))
     allow_product_commit = bool(getattr(args, "allow_product_commit", False))
+    allow_merge_resolution = bool(getattr(args, "allow_merge_resolution", False))
     prompt = build_worker_prompt(
         args.prompt,
         done_token,
         display_name=display_name,
         allow_staging_release=allow_staging_release,
         allow_product_commit=allow_product_commit,
+        allow_merge_resolution=allow_merge_resolution,
     )
     argv = build_codex_argv(
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
@@ -6580,6 +6874,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "dry_run": args.dry_run,
         "allow_staging_release": allow_staging_release,
         "allow_product_commit": allow_product_commit,
+        "allow_merge_resolution": allow_merge_resolution,
         "runner_run_id": run_id,
     }
     if args.dry_run:
@@ -6612,6 +6907,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         runner = start_detached_worker_runner(
             {
                 "allow_product_commit": allow_product_commit,
+                "allow_merge_resolution": allow_merge_resolution,
                 "allow_staging_release": allow_staging_release,
                 "argv": argv,
                 "display_name": display_name,
