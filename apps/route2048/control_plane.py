@@ -2407,15 +2407,17 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
     """Write a concise control-plane run report."""
 
     path = report_path("control-plane-run.md")
+    operator_message = control_plane_operator_message(action, item, dispatch_result)
     lines = [
         "# Control Plane Run",
         "",
         f"Date: {now_iso()}",
         f"Action: {action}",
         "",
-        "## Item",
-        "",
     ]
+    if operator_message:
+        lines.extend(["## Operator Message", "", operator_message, ""])
+    lines.extend(["## Item", ""])
     if item:
         lines.extend(
             [
@@ -3088,10 +3090,14 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
     if action == "failed":
         return "[route2048自動化] 失敗: run-once / 要確認"
     if item and dispatch_result:
-        display_name = item.get("display_name") or display_name_for_item(item)
+        label = compact_display_fragment(str(item.get("title") or item.get("display_name") or item.get("id") or "worker task"), limit=64)
+        if action == "request_worker_result":
+            return f"[route2048自動化] 結果書き出しを依頼: {label}"
+        if action == "dispatch_release":
+            return f"[route2048自動化] staging deployを依頼: {label}"
         if dispatch_result.get("reused_existing_worker"):
-            return f"[route2048自動化] worker継続: {display_name}"
-        return f"[route2048自動化] worker起動: {display_name}"
+            return f"[route2048自動化] 調査を継続依頼: {label}"
+        return f"[route2048自動化] 調査を開始: {label}"
     return "[route2048自動化] 待機中: 自動対象なし"
 
 
@@ -3104,8 +3110,96 @@ def worker_result_user_message(item: dict[str, Any]) -> str:
     return str(item.get("result_summary") or "worker からの自然文メッセージはまだありません。").strip()
 
 
+def control_plane_operator_message(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
+    """Return a natural Japanese explanation of what the control plane did."""
+
+    if action == "canonical_auto_commit" and item:
+        commit_count = int(item.get("commit_count") or 0)
+        blocked_count = int(item.get("blocked_count") or 0)
+        return (
+            f"canonical checkout に残っていた安全そうな変更を {commit_count} 件 commit しました。"
+            f"判断が必要そうな変更は {blocked_count} 件残してあります。"
+            "未コミットのまま deploy するのではなく、次の heartbeat で worktree 同期や staging 候補の確認に進めます。"
+        )
+    if action == "product_worktree_auto_commit" and item:
+        commit_count = int(item.get("commit_count") or 0)
+        blocked_count = int(item.get("blocked_count") or 0)
+        return (
+            f"automation product worktree に残っていた安全そうな変更を {commit_count} 件 commit しました。"
+            f"判断が必要そうな変更は {blocked_count} 件残してあります。"
+            "次の heartbeat で develop への統合や staging release 候補の確認に進めます。"
+        )
+    if action == "product_worktree_integrate" and item:
+        return (
+            "worker が worktree 側で作った commit を develop に取り込みました。"
+            "次の heartbeat では、取り込んだ内容を staging に出せるかどうかを確認します。"
+        )
+    if action == "product_worktree_sync" and item:
+        return (
+            "automation product worktree を canonical develop の最新状態に合わせました。"
+            "これで worker は古いソースではなく、いまの develop を前提に調査や修正を進められます。"
+        )
+    if action == "product_worktree_sync_blocked" and item:
+        blockers = item.get("blockers") or []
+        detail = f" 理由は {str(blockers[0])} です。" if blockers else ""
+        return (
+            "automation product worktree を最新化しようとしましたが、安全確認で止めました。"
+            f"{detail}未コミット変更や worktree 側の先行 commit を整理できれば、次の heartbeat で再開できます。"
+        )
+    if action == "release_candidate" and item:
+        return (
+            "develop に staging へ出せる候補が見つかりました。"
+            "まだ deploy はしていません。staging deploy lane が許可されていれば、次に release worker へ渡します。"
+        )
+    if action == "release_blocked" and item:
+        blockers = item.get("blockers") or []
+        detail = f" 最初の blocker は {str(blockers[0])} です。" if blockers else ""
+        return (
+            "staging deploy の候補は見つかりましたが、release gate で止めました。"
+            f"{detail}staging の先行 commit や deploy check を整理してから再開します。"
+        )
+    if action == "approval_needed":
+        return (
+            f"判断待ちの finding が {approval_needed_count()} 件あります。"
+            "これらは勝手に修正せず保留しつつ、他に安全に進められる調査や結果回収があれば続けます。"
+        )
+    if action == "no_op":
+        return "今回は新しく進められる安全な作業がありませんでした。次の heartbeat でまた状態を確認します。"
+    if item and dispatch_result:
+        title = str(item.get("title") or item.get("id") or "対象の作業")
+        owner_area = str(item.get("dispatch_owner_area") or item.get("owner_area") or "unknown")
+        reused = bool(dispatch_result.get("reused_existing_worker"))
+        runner_status = str(dispatch_result.get("runner_status") or "")
+        if action == "request_worker_result":
+            return (
+                f"前回の {title} について、worker の result JSON がまだ見つからなかったため、"
+                "同じ worker に結果の書き出しだけを依頼しました。"
+            )
+        if action == "dispatch_release":
+            return (
+                "staging deploy の作業を release worker に渡しました。"
+                "control-plane は deploy の詳細作業をここで抱えず、次の heartbeat で結果を回収します。"
+            )
+        worker_phrase = "既存" if reused else "新しい"
+        progress_phrase = "worker は裏で進むので、control-plane は完了を待たずに終了します。" if runner_status == "running" else "worker の実行結果は記録済みです。"
+        return (
+            f"今回は {title} を {owner_area} 領域の{worker_phrase} worker に任せました。"
+            f"{progress_phrase}次の heartbeat で結果を拾い、修正できるものか、判断が必要なものかを知らせます。"
+        )
+    return ""
+
+
 def notification_body(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None, report: Path) -> str:
     """Return the Japanese notification body."""
+
+    operator_message = control_plane_operator_message(action, item, dispatch_result)
+    if operator_message and action != "worker_sync":
+        followup = (
+            "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked"}
+            else "詳しい実行内容はレポートに残しています。"
+        )
+        return "\n\n".join([operator_message, f"Report: {workspace_relative(report)}", followup])
 
     if action == "canonical_auto_commit" and item:
         commits = item.get("commits") or []

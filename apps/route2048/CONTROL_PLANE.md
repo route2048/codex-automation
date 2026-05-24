@@ -43,6 +43,10 @@ runtime files, the control plane may read the operator-local Gmail config from
 the canonical `apps/route2048/deploy/ops/.runtime/gmail/` directory. Notification
 bodies must stay short enough to read from a phone and must point the user back
 to Codex App for decisions.
+Control-plane notifications and run reports should start with natural operator
+prose that says what happened and what happens next. Internal action names,
+queue states, session ids, and workorder ids belong in detail sections or JSON,
+not in the first human-facing paragraph.
 
 ## Central Heartbeat Duties
 
