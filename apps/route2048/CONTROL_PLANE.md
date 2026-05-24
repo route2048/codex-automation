@@ -70,7 +70,7 @@ not in the first human-facing paragraph.
    runner is no longer running, resume that worker and request the missing
    result.
 7. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review.
+8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it.
 9. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
 10. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
 11. If no product sync or integration action is pending, evaluate the staging release lane.
@@ -177,15 +177,25 @@ worker dispatch. If the automation product worktree has committed worker changes
 `develop`, the control plane rebases it onto current `develop` when needed, then
 fast-forwards canonical `develop`. Dirty canonical checkout files do not block
 this integration when their paths are disjoint from the committed worker-change
-paths; overlapping dirty paths, rebase conflicts, or dirty product worktrees stop
-with a report instead of silently resolving semantics.
+paths. Dirty automation product worktree files also do not block integration
+when they are only unrelated leftovers and do not overlap the committed
+integration paths. Overlapping dirty paths or rebase conflicts stop with a
+report instead of silently resolving semantics.
 
 If both the canonical checkout and automation product worktree are dirty, the
 control plane handles them in deterministic lanes instead of mixing them. It
-auto-commits safe canonical groups first, auto-commits safe automation worktree
-groups next, then integrates committed worker changes only when canonical dirty
-paths do not overlap the integration paths. High-risk or overlapping dirty paths
-remain review-gated.
+auto-commits safe canonical groups first, opens a short shared-worktree commit
+window when no product-edit worker is still running, auto-commits safe
+automation worktree groups next, then integrates committed worker changes even
+if unrelated blocked leftovers remain dirty. It stops only when canonical or
+product dirty paths overlap the integration paths. A
+`package.json` change is safe only when JSON comparison proves the top-level
+`scripts` object is the only changed dependency-manifest field; dependency,
+package manager, workspace, engine, or lockfile changes remain blocked.
+When a blocked entry exists in an owner group, the rest of that owner group is
+held back too, so the control plane does not commit half of a DB/auth/deploy
+change while leaving the approval-gated part behind.
+High-risk or overlapping dirty paths remain review-gated.
 
 If the product worktree is current, the control plane checks the release lane
 before new investigation work. A staging release worker is created when

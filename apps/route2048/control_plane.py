@@ -507,6 +507,7 @@ AUTO_COMMIT_DEPENDENCY_FILENAMES = {
     "poetry.lock",
     "uv.lock",
 }
+PACKAGE_JSON_SAFE_AUTOCOMMIT_KEYS = {"scripts"}
 AUTO_COMMIT_SECRET_PATTERNS = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH |)?PRIVATE KEY"),
     re.compile(r"\bAWS_SECRET_ACCESS_KEY\b"),
@@ -1667,7 +1668,52 @@ def path_is_dependency_file(path: str) -> bool:
     return name in AUTO_COMMIT_DEPENDENCY_FILENAMES
 
 
-def auto_commit_block_reason(entry: dict[str, Any]) -> str | None:
+def path_is_package_json(path: str) -> bool:
+    """Return whether a path is an npm package manifest."""
+
+    return Path(path).name == "package.json"
+
+
+def json_object_from_git_head(cwd: Path, path: str) -> dict[str, Any] | None:
+    """Read a JSON object from HEAD for a repository path."""
+
+    result = git_run(["show", f"HEAD:{path}"], cwd=cwd)
+    if result.returncode != 0:
+        return None
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def json_object_from_worktree(cwd: Path, path: str) -> dict[str, Any] | None:
+    """Read a JSON object from the worktree."""
+
+    try:
+        value = json.loads((cwd / path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def package_json_change_is_scripts_only(entry: dict[str, Any], *, cwd: Path) -> bool:
+    """Return whether a package.json diff only changes top-level scripts."""
+
+    status = str(entry["status"])
+    if "?" in status or "D" in status or "R" in status or "C" in status:
+        return False
+    path = str(entry["path"])
+    before = json_object_from_git_head(cwd, path)
+    after = json_object_from_worktree(cwd, path)
+    if before is None or after is None:
+        return False
+    before_without_safe = {key: value for key, value in before.items() if key not in PACKAGE_JSON_SAFE_AUTOCOMMIT_KEYS}
+    after_without_safe = {key: value for key, value in after.items() if key not in PACKAGE_JSON_SAFE_AUTOCOMMIT_KEYS}
+    return before_without_safe == after_without_safe
+
+
+def auto_commit_block_reason(entry: dict[str, Any], *, cwd: Path) -> str | None:
     """Return why a dirty entry must not be auto-committed."""
 
     status = str(entry["status"])
@@ -1683,8 +1729,32 @@ def auto_commit_block_reason(entry: dict[str, Any]) -> str | None:
         if "/migrations/" in normalized or "/alembic/versions/" in normalized:
             return "DB migration path"
         if path_is_dependency_file(path):
+            if path_is_package_json(path) and package_json_change_is_scripts_only(entry, cwd=cwd):
+                continue
             return "dependency manifest or lockfile"
     return None
+
+
+def running_product_writer_dispatches(workers: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return running workers that are allowed to edit the shared product worktree."""
+
+    workers_payload = workers if workers is not None else load_workers()
+    running: list[dict[str, Any]] = []
+    for worker in workers_payload.get("workers", []):
+        for dispatch in worker.get("dispatches", []):
+            if dispatch.get("runner_status") != "running":
+                continue
+            if not dispatch.get("allow_product_commit"):
+                continue
+            running.append(
+                {
+                    "display_name": worker.get("display_name") or dispatch.get("display_name") or "",
+                    "owner_area": worker.get("owner_area") or dispatch.get("owner_area") or "",
+                    "session_id": worker_session_id(worker) or dispatch.get("session_id") or "",
+                    "workorder_id": dispatch.get("workorder_id") or "",
+                }
+            )
+    return running
 
 
 def auto_commit_group_for_path(path: str) -> str:
@@ -1744,17 +1814,24 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
             }
         )
     for entry in entries:
-        reason = auto_commit_block_reason(entry)
+        group = auto_commit_group_for_path(str(entry["path"]))
+        reason = auto_commit_block_reason(entry, cwd=cwd)
         entry_payload = {
             "status": entry["status"],
             "path": entry["path"],
             "paths": entry["paths"],
+            "group": group,
         }
         if reason:
             blocked.append({**entry_payload, "reason": reason})
             continue
-        group = auto_commit_group_for_path(str(entry["path"]))
         groups.setdefault(group, []).append(entry_payload)
+    blocked_groups = {str(entry.get("group") or "") for entry in blocked if entry.get("group")}
+    for group in sorted(blocked_groups):
+        if group not in groups:
+            continue
+        for entry_payload in groups.pop(group):
+            blocked.append({**entry_payload, "reason": "same owner group has blocked entries"})
 
     status.update(
         {
@@ -1785,12 +1862,29 @@ def auto_commit_status() -> dict[str, Any]:
 def product_worktree_auto_commit_status() -> dict[str, Any]:
     """Classify automation product worktree dirty files for autonomous commits."""
 
-    return dirty_commit_status_for(
+    status = dirty_commit_status_for(
         PRODUCT_ROOT,
         root_field="product_root",
         root_label="automation product worktree",
         required_branch=PRODUCT_WORKTREE_BRANCH,
     )
+    running_writers = running_product_writer_dispatches()
+    if running_writers and status.get("dirty_entries"):
+        status["blocked_entries"] = [
+            *status.get("blocked_entries", []),
+            {
+                "status": "",
+                "path": ".",
+                "paths": ["."],
+                "reason": "running product edit worker still owns the shared worktree",
+                "running_writers": running_writers,
+            },
+        ]
+        status["blocked"] = True
+        status["committable"] = False
+        status["commit_window_blocked"] = True
+        status["running_product_writers"] = running_writers
+    return status
 
 
 def git_run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -1995,10 +2089,15 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     canonical_head = git_rev("HEAD", cwd=CANONICAL_PRODUCT_ROOT)
     canonical_source_head = git_rev(source_branch, cwd=CANONICAL_PRODUCT_ROOT)
     product_branch = git_branch(PRODUCT_ROOT)
+    product_dirty_entries = git_status_entries(PRODUCT_ROOT)
     product_dirty = git_status_lines(PRODUCT_ROOT)
     product_head = git_rev("HEAD", cwd=PRODUCT_ROOT)
     product_source_head = git_rev(source_branch, cwd=PRODUCT_ROOT)
     product_ahead, source_ahead = git_left_right("HEAD", source_branch, cwd=PRODUCT_ROOT)
+    integration_paths = set(git_changed_paths(source_branch, "HEAD", cwd=PRODUCT_ROOT)) if product_ahead > 0 else set()
+    product_dirty_paths = dirty_paths_from_entries(product_dirty_entries)
+    integration_dirty_overlap = path_sets_overlap(product_dirty_paths, integration_paths)
+    integration_blockers: list[str] = []
 
     status.update(
         {
@@ -2012,19 +2111,29 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
             "product_source_head": product_source_head,
             "product_ahead": product_ahead,
             "source_ahead": source_ahead,
+            "integration_dirty_overlap": sorted(integration_dirty_overlap),
+            "integration_paths": sorted(integration_paths),
         }
     )
     if product_branch != PRODUCT_WORKTREE_BRANCH:
         status["blockers"].append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
+        integration_blockers.append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
     if product_dirty:
         status["blockers"].append("automation product worktree has uncommitted changes")
     if canonical_source_head != product_source_head:
         status["blockers"].append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
+        integration_blockers.append(f"{source_branch} resolves differently between canonical checkout and automation worktree")
+    if product_dirty and source_ahead > 0:
+        integration_blockers.append("automation product worktree has uncommitted changes while rebase is required")
+    if integration_dirty_overlap:
+        preview = ", ".join(sorted(integration_dirty_overlap)[:12])
+        integration_blockers.append(f"automation product dirty files overlap committed integration paths: {preview}")
 
     status["candidate"] = bool(source_ahead > 0)
     status["blocked"] = bool(status["blockers"])
-    status["integration_candidate"] = bool(product_ahead > 0 and not product_dirty and product_branch == PRODUCT_WORKTREE_BRANCH)
-    status["integration_blocked"] = bool(product_ahead > 0 and status["blocked"])
+    status["integration_blockers"] = integration_blockers
+    status["integration_candidate"] = bool(product_ahead > 0 and not integration_blockers)
+    status["integration_blocked"] = bool(product_ahead > 0 and integration_blockers)
     status["syncable"] = bool(status["candidate"] and product_ahead == 0 and not status["blocked"])
     status["up_to_date"] = bool(product_head == canonical_source_head and not status["blocked"])
     status["needs_attention"] = bool(status["candidate"] or status["blocked"] or status["integration_candidate"])
@@ -2135,8 +2244,8 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
 
     if not status.get("integration_candidate"):
         raise SystemExit("product worktree has no integration candidate")
-    if status.get("product_dirty_files"):
-        raise SystemExit("product worktree integration requires a clean automation worktree")
+    if status.get("integration_blockers"):
+        raise SystemExit("; ".join(str(blocker) for blocker in status.get("integration_blockers", [])))
     if git_branch(CANONICAL_PRODUCT_ROOT) != str(status["source_branch"]):
         raise SystemExit("product worktree integration currently requires the canonical checkout on develop")
 
@@ -2162,7 +2271,7 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
 
     merge_output = git_text("merge", "--ff-only", PRODUCT_WORKTREE_BRANCH, cwd=CANONICAL_PRODUCT_ROOT)
     after = product_worktree_status(source_branch)
-    if after.get("blocked") or after.get("product_ahead") or after.get("source_ahead"):
+    if after.get("product_ahead") or after.get("source_ahead") or after.get("integration_blocked"):
         raise SystemExit("product worktree integration did not finish cleanly")
     record_product_worktree_sync(
         "product_worktree_integrate",
