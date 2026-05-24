@@ -1,28 +1,28 @@
-# route2048 queue has multiple user-decision items
+# route2048 キューに判断待ち項目が複数あります
 
-Proposal ID: `decision-backlog-35c79209955f53af-route2048-queue-has-multiple-user-decision-items`
-Status: `open`
-Risk: `low`
-Needs approval: `True`
-Last seen: 2026-05-24T15:54:17+09:00
+提案ID: `decision-backlog-35c79209955f53af-route2048-queue-has-multiple-user-decision-items`
+状態: `open`
+リスク: `low`
+承認が必要: `True`
+最終確認: 2026-05-24T18:09:13+09:00
 
-## Summary
+## 概要
 
-The route2048 control-plane queue has several `needs_user` items. This is not a runtime failure, but it can hide useful automation progress.
+route2048 control-plane queue に `needs_user` 項目が複数あります。これは runtime 障害ではありませんが、有用な自動化の進捗が埋もれやすくなります。
 
-## Recommendation
+## 推奨対応
 
-Approve a batched decision-review report that summarizes each item and recommended disposition.
+各項目の内容と推奨判断をまとめた一括確認レポートの作成を承認してください。
 
-## Evidence
+## 根拠
 
-- needs_user: `6`
-- queue_count: `7`
+- needs_user: `8`
+- queue_count: `9`
 
-## Approval
+## 承認
 
-Approve in the Codex/ChatGPT self-review thread with natural language, for example:
+Codex/ChatGPT のセルフレビュースレッドで自然文で承認してください。例:
 
 - `decision-backlog-35c79209955f53af-route2048-queue-has-multiple-user-decision-items を進めて`
 
-Gmail replies are notification-only and are not approval.
+Gmail 返信は通知専用で、承認としては扱いません。

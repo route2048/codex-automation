@@ -233,11 +233,20 @@ def proposal_id(kind: str, title: str) -> str:
     return f"{kind}-{compact_digest(kind + ':' + title)}-{slug}"
 
 
-def build_proposal(kind: str, title: str, summary: str, recommendation: str, evidence: list[str], risk: str = "low") -> dict[str, Any]:
+def build_proposal(
+    kind: str,
+    title: str,
+    summary: str,
+    recommendation: str,
+    evidence: list[str],
+    risk: str = "low",
+    *,
+    id_title: str | None = None,
+) -> dict[str, Any]:
     """Build a proposal object."""
 
     return {
-        "id": proposal_id(kind, title),
+        "id": proposal_id(kind, id_title or title),
         "kind": kind,
         "title": title,
         "summary": summary,
@@ -282,11 +291,12 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         proposals.append(
             build_proposal(
                 "repo-hygiene",
-                "Untracked codex-automation files need owner decision",
-                "codex-automation has untracked files. They should be explicitly committed, archived, or ignored after review.",
-                "Review each untracked file and approve a focused cleanup/commit plan. Do not run broad cleanup automatically.",
+                "codex-automation に未追跡ファイルが残っています",
+                "codex-automation に未追跡ファイルがあります。確認後、明示的にコミットするか、保管するか、無視設定に入れるかを決める必要があります。",
+                "各ファイルを確認し、対象を絞った整理またはコミット方針を承認してください。広範囲の自動 cleanup は行いません。",
                 [f"`{path}`" for path in untracked[:20]],
                 risk="low",
+                id_title="Untracked codex-automation files need owner decision",
             )
         )
 
@@ -296,11 +306,12 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         proposals.append(
             build_proposal(
                 "heartbeat-health",
-                "route2048 control-plane heartbeat is not active",
-                "The route2048 control-plane heartbeat exists but is not ACTIVE, so autonomous route2048 work will not recur.",
-                "Approve activating the heartbeat if route2048 autonomous operation should continue.",
+                "route2048 control-plane heartbeat が ACTIVE ではありません",
+                "route2048 control-plane heartbeat は存在しますが ACTIVE ではないため、route2048 の自動運用が定期実行されません。",
+                "route2048 の自動運用を継続する場合は、heartbeat の有効化を承認してください。",
                 [f"status: `{control[0].get('status')}`", f"rrule: `{control[0].get('rrule')}`"],
                 risk="medium",
+                id_title="route2048 control-plane heartbeat is not active",
             )
         )
 
@@ -309,11 +320,12 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         proposals.append(
             build_proposal(
                 "route-control-health",
-                "route2048 control-plane status command failed",
-                "The self-review heartbeat could not get a clean route2048 control-plane status.",
-                "Approve a focused route2048 control-plane health investigation.",
+                "route2048 control-plane status の取得に失敗しました",
+                "self-review heartbeat が route2048 control-plane の正常な status を取得できませんでした。",
+                "route2048 control-plane の health 調査を対象を絞って行うことを承認してください。",
                 [json.dumps(route_status, ensure_ascii=False, sort_keys=True)[:800]],
                 risk="medium",
+                id_title="route2048 control-plane status command failed",
             )
         )
 
@@ -323,11 +335,12 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         proposals.append(
             build_proposal(
                 "decision-backlog",
-                "route2048 queue has multiple user-decision items",
-                "The route2048 control-plane queue has several `needs_user` items. This is not a runtime failure, but it can hide useful automation progress.",
-                "Approve a batched decision-review report that summarizes each item and recommended disposition.",
+                "route2048 キューに判断待ち項目が複数あります",
+                "route2048 control-plane queue に `needs_user` 項目が複数あります。これは runtime 障害ではありませんが、有用な自動化の進捗が埋もれやすくなります。",
+                "各項目の内容と推奨判断をまとめた一括確認レポートの作成を承認してください。",
                 [f"needs_user: `{needs_user}`", f"queue_count: `{queue.get('count', 0)}`"],
                 risk="low",
+                id_title="route2048 queue has multiple user-decision items",
             )
         )
 
@@ -336,11 +349,12 @@ def build_proposals(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         proposals.append(
             build_proposal(
                 "state-retention",
-                "route2048 workorder directory needs retention policy",
-                "The workorder directory is growing and should get an approval-gated archive policy before it becomes hard to inspect.",
-                "Approve a retention design and dry-run archive command. Do not delete history automatically.",
+                "route2048 workorder directory に保管ルールが必要です",
+                "workorder directory が増えており、確認しづらくなる前に承認付きの archive 方針を決める必要があります。",
+                "保管設計と dry-run archive command の作成を承認してください。履歴は自動削除しません。",
                 [f"workorder_files: `{workorders.get('count')}`"],
                 risk="low",
+                id_title="route2048 workorder directory needs retention policy",
             )
         )
 
@@ -366,34 +380,34 @@ def write_proposals(proposals: list[dict[str, Any]], *, dry_run: bool) -> list[d
         lines = [
             f"# {proposal['title']}",
             "",
-            f"Proposal ID: `{proposal['id']}`",
-            f"Status: `open`",
-            f"Risk: `{proposal['risk']}`",
-            f"Needs approval: `{proposal['needs_approval']}`",
-            f"Last seen: {now_iso()}",
+            f"提案ID: `{proposal['id']}`",
+            "状態: `open`",
+            f"リスク: `{proposal['risk']}`",
+            f"承認が必要: `{proposal['needs_approval']}`",
+            f"最終確認: {now_iso()}",
             "",
-            "## Summary",
+            "## 概要",
             "",
             proposal["summary"],
             "",
-            "## Recommendation",
+            "## 推奨対応",
             "",
             proposal["recommendation"],
             "",
-            "## Evidence",
+            "## 根拠",
             "",
         ]
         lines.extend(f"- {item}" for item in proposal["evidence"])
         lines.extend(
             [
                 "",
-                "## Approval",
+                "## 承認",
                 "",
-                "Approve in the Codex/ChatGPT self-review thread with natural language, for example:",
+                "Codex/ChatGPT のセルフレビュースレッドで自然文で承認してください。例:",
                 "",
                 f"- `{proposal['id']} を進めて`",
                 "",
-                "Gmail replies are notification-only and are not approval.",
+                "Gmail 返信は通知専用で、承認としては扱いません。",
             ]
         )
         write_text(path, "\n".join(lines) + "\n")
@@ -417,38 +431,38 @@ def write_report(snapshot: dict[str, Any], proposals: list[dict[str, Any]], *, d
     route_action = (snapshot.get("route_control_dry_run") or {}).get("action", "")
     auto_status = next((item for item in snapshot.get("automations", []) if item.get("id") == "route2048-automation-control-plane-heartbeat"), {})
     lines = [
-        "# codex-automation Self Review",
+        "# codex-automation セルフレビュー",
         "",
-        f"Date: {now_iso()}",
+        f"日時: {now_iso()}",
         "",
-        "## Summary",
+        "## 概要",
         "",
-        f"- proposals: {len(proposals)}",
-        f"- route_control_dry_run_action: {route_action}",
-        f"- route2048_control_heartbeat_status: {auto_status.get('status', 'missing')}",
-        f"- codex_automation_dirty_entries: {snapshot['git']['codex_automation'].get('entry_count', 0)}",
+        f"- 改善提案: {len(proposals)}件",
+        f"- route2048 control-plane の dry-run action: `{route_action}`",
+        f"- route2048 control-plane heartbeat の状態: `{auto_status.get('status', 'missing')}`",
+        f"- codex-automation の未整理 entry: {snapshot['git']['codex_automation'].get('entry_count', 0)}件",
         "",
-        "## Proposals",
+        "## 提案",
         "",
     ]
     if proposals:
         for proposal in proposals:
             lines.append(f"- `{proposal['id']}`: {proposal['title']} ({proposal.get('path', '')})")
     else:
-        lines.append("- none")
+        lines.append("- なし")
     lines.extend(
         [
             "",
-            "## Evidence",
+            "## 根拠",
             "",
             "```json",
             json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True),
             "```",
             "",
-            "## Policy",
+            "## 運用ルール",
             "",
-            "- This run did not edit control-plane implementation, automation TOMLs, product source, or external provider state.",
-            "- Proposals require explicit approval in the Codex/ChatGPT self-review thread.",
+            "- この run は control-plane 実装、automation TOML、product source、外部 provider state を編集していません。",
+            "- 提案の実行には Codex/ChatGPT のセルフレビュースレッドで明示的な承認が必要です。",
         ]
     )
     write_text(path, "\n".join(lines) + "\n")
@@ -507,17 +521,17 @@ def notification_body(proposals: list[dict[str, Any]], report: Path | None) -> s
         proposal_lines = "\n".join(f"- {proposal['title']}: `{proposal['id']}`" for proposal in proposals[:6])
         return "\n\n".join(
             [
-                f"codex-automation self-review が改善提案を {len(proposals)} 件検出しました。",
+                f"codex-automation のセルフレビューが改善提案を {len(proposals)} 件検出しました。",
                 proposal_lines,
-                "自動修正はしていません。判断や承認は Codex/ChatGPT の self-review スレッドで行ってください。",
-                f"Report: {workspace_relative(report) if report else '-'}",
+                "自動修正はしていません。判断や承認は Codex/ChatGPT のセルフレビュースレッドで行ってください。",
+                f"レポート: {workspace_relative(report) if report else '-'}",
             ]
         )
     return "\n\n".join(
         [
-            "codex-automation self-review は異常なしです。",
+            "codex-automation のセルフレビューは異常なしです。",
             "自動修正はしていません。",
-            f"Report: {workspace_relative(report) if report else '-'}",
+            f"レポート: {workspace_relative(report) if report else '-'}",
         ]
     )
 
@@ -541,7 +555,7 @@ def html_body_from_text(text: str, *, subject: str) -> str:
 def notify_gmail(proposals: list[dict[str, Any]], report: Path | None, *, send: bool, force: bool, to_address: str) -> dict[str, Any]:
     """Preview or send Gmail notification."""
 
-    subject = f"[codex-automation] self-review: 提案 {len(proposals)}件" if proposals else "[codex-automation] self-review: 異常なし"
+    subject = f"[codex-automation] セルフレビュー: 提案 {len(proposals)}件" if proposals else "[codex-automation] セルフレビュー: 異常なし"
     body = notification_body(proposals, report)
     fingerprint = notification_fingerprint(proposals, report)
     state = notification_state()
