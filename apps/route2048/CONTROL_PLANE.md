@@ -102,6 +102,11 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    while the human is deciding or continuing the thread. Waiting workers block
    edit/fix/release work in that lane, but they do not block unrelated
    read-only revalidation or discovery work.
+   If the operator manually archives that worker thread in Codex App, the next
+   cleanup treats it as an explicit thread-retirement signal: the worker is
+   retired, the archived thread is not reused, and the queue item stays in the
+   control-plane `needs_user` backlog so the decision is still visible without
+   spending tokens inside the worker thread.
 19. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
 20. Include a natural-language Codex App operator view in `run-once --json`:
    `codex_app_message`, `operator_message`, `operator_inbox`, and
@@ -463,6 +468,12 @@ On the next heartbeat, `worker-sync` ingests the changed result; if it no longer
 needs human input, the worker is returned to `active` and can be reused for
 future matching owner-area work. The control plane does not infer approval from
 raw chat; it only trusts the durable result JSON written by the worker.
+
+If the operator manually archives a `waiting_for_user` worker thread in Codex
+App, the control plane keeps the queue item in `needs_user` and marks
+`decision_surface=control_plane`. This means the issue remains visible in the
+control-plane digest and Gmail summaries, but the archived worker thread is
+retired and will not accumulate or be reused.
 
 Use the automation root as the Codex CLI working directory for worker sessions.
 The worker prompt must keep all control-plane state, queue, workorders, result JSON, and registry under

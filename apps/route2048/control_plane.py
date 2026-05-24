@@ -147,6 +147,8 @@ CLOSED_QUEUE_STATUSES = {
     "completed",
     "done",
 }
+MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS = "needs_user"
+MANUAL_ARCHIVE_RETIRE_STATUS = "retired_by_manual_archive"
 PROTECTED_THREAD_IDS = {
     "019e49f1-d13d-72e0-93f7-2eda2e345376",
     "019e53e5-688b-7003-8da3-5eee69a056bc",
@@ -1484,6 +1486,45 @@ def classify_worker_lifecycle(
             "retire_status": "retired_by_user",
             "queue_close_status": "closed_by_user",
         }
+    if thread_archived and queue_status == MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS:
+        return {
+            **base,
+            "action": "retire_manual_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "worker thread was manually archived in Codex App; keep the decision item in the control-plane backlog",
+            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+            "queue_backlog_status": MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS,
+        }
+    if thread_archived and queue_status in CLOSED_QUEUE_STATUSES:
+        return {
+            **base,
+            "action": "retire_manual_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": f"worker thread was manually archived and queue item is already closed as {queue_status}",
+            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+            "queue_close_status": queue_status,
+        }
+    if thread_archived and queue_status == "close_candidate":
+        return {
+            **base,
+            "action": "retire_manual_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "worker thread was manually archived and queue item is a close candidate",
+            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+            "queue_close_status": "closed_by_cleanup",
+        }
+    if thread_archived and worker_status == "active":
+        return {
+            **base,
+            "action": "retire_manual_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "idle worker thread was manually archived in Codex App",
+            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+        }
     if thread_archived:
         return {**base, "action": "keep", "reason": "thread is already archived"}
     if worker_is_retired(worker):
@@ -1554,6 +1595,7 @@ def apply_worker_lifecycle_cleanup(
         workorder_id = str(evaluation.get("workorder_id") or "")
         queue_item = queue_by_id.get(workorder_id)
         queue_close_status = str(evaluation.get("queue_close_status") or "")
+        queue_backlog_status = str(evaluation.get("queue_backlog_status") or "")
         if queue_item and queue_close_status:
             queue_item["status"] = queue_close_status
             queue_item["needs_user"] = False
@@ -1563,7 +1605,15 @@ def apply_worker_lifecycle_cleanup(
             queue_item["closed_reason"] = str(evaluation.get("reason") or "")
             queue_item["closed_by"] = "worker_lifecycle_cleanup"
             queue_item["updated_at"] = now
-        if evaluation.get("action") == "retire_and_archive":
+        if queue_item and queue_backlog_status:
+            queue_item["status"] = queue_backlog_status
+            queue_item["needs_user"] = True
+            queue_item["decision_surface"] = "control_plane"
+            queue_item["worker_thread_archived"] = True
+            queue_item["worker_thread_archived_at"] = now
+            queue_item["worker_thread_archive_reason"] = str(evaluation.get("reason") or "")
+            queue_item["updated_at"] = now
+        if evaluation.get("action") in {"retire_and_archive", "retire_manual_archive"}:
             clear_worker_waiting_state(worker)
             worker.pop("current_run_id", None)
             worker.pop("current_workorder_id", None)
@@ -5771,6 +5821,7 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "worker_lane": item.get("dispatch_worker_lane"),
                 "conflict_key": item.get("conflict_key"),
                 "display_name": item.get("display_name") or display_name_for_item(item),
+                "decision_surface": item.get("decision_surface", "worker_thread"),
                 "kind": item.get("kind"),
                 "needs_user": item.get("needs_user", False),
                 "next_action": item.get("next_action"),
@@ -5782,6 +5833,8 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "queue_status": item.get("status"),
                 "source_path": item.get("source_path"),
                 "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "worker_thread_archived": item.get("worker_thread_archived", False),
+                "worker_thread_archived_at": item.get("worker_thread_archived_at", ""),
                 "workorder_path": item.get("workorder_path"),
                 "message": worker_result_user_message(item),
                 "summary": queue_issue_summary(item),
@@ -5890,6 +5943,8 @@ def suggested_operator_reply(item: dict[str, Any], *, autonomous: bool = False) 
 
     if autonomous:
         return "返信不要です。次回以降の heartbeat が自動で次の処理へ進めます。"
+    if item.get("worker_thread_archived") or item.get("decision_surface") == "control_plane":
+        return "worker スレッドは閉じられています。この control-plane スレッドで自然文の質問や判断を返してください。"
     status = str(item.get("status") or "")
     if status == "safe_fix_candidate":
         return "該当 worker スレッドで「この修正を続けて」と返信すると、その範囲で修正を進めます。"
@@ -5909,6 +5964,7 @@ def operator_card_from_item(item: dict[str, Any], *, category: str, autonomous: 
     return {
         "area": area,
         "category": category,
+        "decision_surface": item.get("decision_surface", "worker_thread"),
         "display_name": item.get("display_name", ""),
         "id": item.get("id"),
         "message": short_human_text(message, limit=300),
@@ -5916,6 +5972,7 @@ def operator_card_from_item(item: dict[str, Any], *, category: str, autonomous: 
         "status": item.get("status") or item.get("queue_status") or "",
         "suggested_reply": suggested_operator_reply(item, autonomous=autonomous),
         "title": title,
+        "worker_thread_archived": item.get("worker_thread_archived", False),
     }
 
 
