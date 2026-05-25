@@ -90,6 +90,8 @@ IMPORT_BUCKET_ORDER = (
 )
 DISPATCHABLE_BUCKETS = ("worker_revalidate_low", "worker_revalidate_medium")
 DECISION_WORKORDER_KIND = "legacy_finding_decision"
+APPROVAL_PACKAGE_WORKORDER_KIND = "operator_approved_package"
+PRODUCT_DIRTY_PACKAGE_ITEM_KIND = "product_worktree_dirty_group"
 RESULT_STATUS_TO_QUEUE_STATUS = {
     "approval_required": "needs_user",
     "discovery_findings": "needs_user",
@@ -127,6 +129,7 @@ READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
 MERGE_RESOLUTION_KIND = "product_worktree_merge_resolution"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 DEFAULT_MAX_DECISION_DISPATCHES = 1
+MAX_APPROVAL_PACKAGE_ITEMS = 8
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
 RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
@@ -646,6 +649,121 @@ AUTO_COMMIT_COMPOUND_INTENT_PRIORITY = (
     "native-shell",
     "deploy-inventory",
 )
+OPERATOR_DECISION_JUDGE_VERSION = "operator-decision-llm-v1"
+OPERATOR_DECISION_JUDGE_TIMEOUT_SECONDS = 90
+OPERATOR_DECISION_JUDGE_MAX_MESSAGES = 80
+OPERATOR_DECISION_CONFIDENCE_MIN = 0.74
+OPERATOR_DECISION_JUDGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": ["approve_package", "hold", "ask_clarification", "no_decision"],
+        },
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "message_digest": {"type": "string"},
+        "package_id": {"type": "string"},
+        "reason_ja": {"type": "string"},
+        "operator_message_summary_ja": {"type": "string"},
+    },
+    "required": [
+        "action",
+        "confidence",
+        "message_digest",
+        "package_id",
+        "reason_ja",
+        "operator_message_summary_ja",
+    ],
+}
+SEMANTIC_WORKER_CLEANUP_VERSION = "semantic-worker-cleanup-v1"
+SEMANTIC_WORKER_CLEANUP_TIMEOUT_SECONDS = 120
+SEMANTIC_WORKER_CLEANUP_MAX_WORKERS = 12
+SEMANTIC_WORKER_CLEANUP_CONFIDENCE_MIN = 0.82
+SEMANTIC_WORKER_CLEANUP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "decisions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "archive_complete",
+                            "release_to_integration",
+                            "request_result_update",
+                            "keep_waiting",
+                            "keep_working",
+                            "unclear",
+                        ],
+                    },
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                    "reason_ja": {"type": "string"},
+                    "evidence_ja": {"type": "string"},
+                    "next_state_ja": {"type": "string"},
+                },
+                "required": [
+                    "session_id",
+                    "action",
+                    "confidence",
+                    "reason_ja",
+                    "evidence_ja",
+                    "next_state_ja",
+                ],
+            },
+        }
+    },
+    "required": ["decisions"],
+}
+SEMANTIC_WORKER_COMPLETE_RESULT_STATUSES = {
+    "discovery_no_findings",
+    "staging_deployed",
+    "stale_or_invalid",
+}
+SEMANTIC_WORKER_INTEGRATION_RESULT_STATUSES = {"fix_committed", "merge_resolved"}
+SEMANTIC_WORKER_COMPLETE_QUEUE_STATUSES = {
+    "close_candidate",
+    "closed",
+    "closed_by_cleanup",
+    "closed_by_user",
+    "completed",
+    "deployed",
+    "done",
+}
+SEMANTIC_WORKER_INTEGRATION_QUEUE_STATUSES = {"commit_ready"}
+APPROVAL_PACKAGE_LABELS = {
+    "client/native-shell": "Native shell generated resources",
+    "client/app-routes": "Client app routes",
+    "deploy/release-contract": "Deploy release contract",
+    "deploy/shared-engine": "Deploy shared-engine env",
+    "git/hygiene": "Git hygiene and generated files",
+    "main/agent-runtime": "Agent runtime contract",
+    "main/chat-artifacts": "Chat and artifact contract",
+    "main/api-contracts": "Main API contracts",
+    "main/llm-accounting-outbox": "LLM accounting outbox / quota accounting",
+    "main/quota-usage": "Quota and usage contract",
+    "payments/plan-billing": "Payments plan and billing",
+    "release/staging": "Staging deploy",
+}
+APPROVAL_PACKAGE_LANE_BY_KEY = {
+    "client/native-shell": "client-native-shell",
+    "client/app-routes": "client-app-routes",
+    "deploy/release-contract": "deploy-release-contract",
+    "deploy/shared-engine": "deploy-release-contract",
+    "git/hygiene": "git-hygiene",
+    "main/agent-runtime": "main-agent-runtime",
+    "main/chat-artifacts": "main-chat-artifacts",
+    "main/api-contracts": "main-api-contracts",
+    "main/llm-accounting-outbox": "main-quota-usage",
+    "main/quota-usage": "main-quota-usage",
+    "payments/plan-billing": "payments-plan-billing",
+    "release/staging": "release-staging",
+}
 
 
 def read_json(path: Path) -> Any:
@@ -1429,11 +1547,155 @@ def queue_item_by_id(queue: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(item.get("id")): item for item in queue if item.get("id")}
 
 
+def result_status_for_worker_item(worker: dict[str, Any], item: dict[str, Any]) -> str:
+    """Return the latest structured result status known for a worker queue item."""
+
+    return str(item.get("result_status") or worker.get("waiting_result_status") or worker.get("last_result_status") or "")
+
+
+def semantic_worker_integration_safe(worker: dict[str, Any], item: dict[str, Any]) -> bool:
+    """Return whether a semantic completion can safely enter the integration lane."""
+
+    result_status = result_status_for_worker_item(worker, item)
+    if str(item.get("status") or "") in SEMANTIC_WORKER_INTEGRATION_QUEUE_STATUSES:
+        return True
+    if result_status in SEMANTIC_WORKER_INTEGRATION_RESULT_STATUSES:
+        return True
+    if str(item.get("next_action") or "") == "merge_to_develop":
+        return True
+    if str(item.get("recommendation") or "") == "merge_to_develop":
+        return True
+    return bool(item.get("result_commit_sha") or worker.get("last_result_commit_sha"))
+
+
+def semantic_worker_archive_safe(worker: dict[str, Any], item: dict[str, Any]) -> bool:
+    """Return whether a semantic completion can close and archive without integration."""
+
+    queue_status = str(item.get("status") or "")
+    result_status = result_status_for_worker_item(worker, item)
+    if queue_status in SEMANTIC_WORKER_COMPLETE_QUEUE_STATUSES:
+        return True
+    return result_status in SEMANTIC_WORKER_COMPLETE_RESULT_STATUSES
+
+
+def git_commit_is_ancestor(commit_sha: str, ref: str, *, cwd: Path) -> bool:
+    """Return whether a commit is already contained in a git ref."""
+
+    commit = commit_sha.strip()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        return False
+    completed = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, ref],
+        cwd=cwd,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def result_commit_is_reflected_in_develop(item: dict[str, Any]) -> bool:
+    """Return whether a queued committed result is already in canonical develop."""
+
+    commit_sha = str(item.get("result_commit_sha") or "")
+    if not commit_sha:
+        return False
+    return git_commit_is_ancestor(commit_sha, "develop", cwd=CANONICAL_PRODUCT_ROOT)
+
+
+def semantic_worker_confidence(value: Any) -> float:
+    """Return a bounded semantic cleanup confidence."""
+
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, confidence))
+
+
+def semantic_worker_lifecycle_override(
+    base: dict[str, Any],
+    worker: dict[str, Any],
+    item: dict[str, Any],
+    semantic: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return a lifecycle override from an LLM semantic thread judgment when safe."""
+
+    if not semantic or base.get("worker_status") != WORKER_WAITING_STATUS:
+        return None
+    action = str(semantic.get("action") or "")
+    confidence = semantic_worker_confidence(semantic.get("confidence"))
+    semantic_view = {
+        "action": action,
+        "confidence": confidence,
+        "evidence_ja": str(semantic.get("evidence_ja") or "")[:800],
+        "next_state_ja": str(semantic.get("next_state_ja") or "")[:800],
+        "reason_ja": str(semantic.get("reason_ja") or "")[:1200],
+        "version": SEMANTIC_WORKER_CLEANUP_VERSION,
+    }
+    if confidence < SEMANTIC_WORKER_CLEANUP_CONFIDENCE_MIN:
+        return {
+            **base,
+            "action": "keep",
+            "confidence": "medium",
+            "reason": "semantic cleanup confidence is below the auto-archive threshold",
+            "semantic_cleanup": semantic_view,
+        }
+    if action == "archive_complete" and semantic_worker_archive_safe(worker, item):
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "queue_close_status": "closed_by_cleanup",
+            "reason": "semantic cleanup judged the worker thread complete and structured state is safe to close",
+            "retire_status": "retired_after_semantic_completion",
+            "semantic_cleanup": semantic_view,
+        }
+    if action == "release_to_integration" and semantic_worker_integration_safe(worker, item):
+        return {
+            **base,
+            "action": "release_to_integration_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "queue_release_status": "commit_ready",
+            "reason": "semantic cleanup judged implementation complete and structured state can move to integration",
+            "retire_status": "retired_after_semantic_integration_release",
+            "semantic_cleanup": semantic_view,
+        }
+    if action == "request_result_update":
+        return {
+            **base,
+            "action": "keep",
+            "confidence": "medium",
+            "reason": "semantic cleanup judged the conversation likely complete, but structured result metadata needs an update before archive",
+            "semantic_cleanup": semantic_view,
+        }
+    if action in {"archive_complete", "release_to_integration"}:
+        return {
+            **base,
+            "action": "keep",
+            "confidence": "medium",
+            "reason": "semantic cleanup found completion language, but structured result/integration gates are not safe yet",
+            "semantic_cleanup": semantic_view,
+        }
+    if action in {"keep_waiting", "keep_working", "unclear"}:
+        return {
+            **base,
+            "action": "keep",
+            "reason": f"semantic cleanup chose {action}",
+            "semantic_cleanup": semantic_view,
+        }
+    return None
+
+
 def classify_worker_lifecycle(
     worker: dict[str, Any],
     *,
     queue_by_id: dict[str, dict[str, Any]],
     recent_thread_records: list[dict[str, Any]],
+    semantic_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Classify whether a worker thread should be kept, reused, retired, or archived."""
 
@@ -1472,6 +1734,8 @@ def classify_worker_lifecycle(
         return {**base, "action": "keep", "reason": "no session id is known yet"}
     if protected_thread_record(record):
         return {**base, "action": "keep", "reason": "protected control-plane thread"}
+    if worker.get("thread_archived_at") and worker_is_retired(worker):
+        return {**base, "action": "keep", "reason": "thread archive is already recorded in the worker registry and worker is retired"}
     if thread_archived and worker_is_retired(worker):
         return {**base, "action": "keep", "reason": "thread is already archived and worker is retired"}
     if worker_status in {"running", "needs_attention"}:
@@ -1496,6 +1760,14 @@ def classify_worker_lifecycle(
             "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
             "queue_backlog_status": MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS,
         }
+    semantic_override = semantic_worker_lifecycle_override(
+        base,
+        worker,
+        item,
+        (semantic_judgments or {}).get(session_id),
+    )
+    if semantic_override:
+        return semantic_override
     if thread_archived and queue_status in CLOSED_QUEUE_STATUSES:
         return {
             **base,
@@ -1546,6 +1818,16 @@ def classify_worker_lifecycle(
             "retire_status": "retired_after_queue_closed",
             "queue_close_status": queue_status,
         }
+    if queue_status == "commit_ready" and result_commit_is_reflected_in_develop(item):
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "committed result is already reflected in canonical develop",
+            "retire_status": "retired_after_reflected_commit",
+            "queue_close_status": "completed",
+        }
     if queue_status == "close_candidate":
         return {
             **base,
@@ -1563,15 +1845,331 @@ def classify_worker_lifecycle(
     return {**base, "action": "keep", "reason": f"no cleanup rule matched for status {worker_status or '-'}"}
 
 
-def worker_lifecycle_evaluations(queue: list[dict[str, Any]], workers: dict[str, Any]) -> list[dict[str, Any]]:
+def worker_lifecycle_evaluations(
+    queue: list[dict[str, Any]],
+    workers: dict[str, Any],
+    *,
+    semantic_judgments: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Return lifecycle evaluations for all known workers."""
 
     queue_by_id = queue_item_by_id(queue)
     recent_records = recent_codex_thread_records()
     return [
-        classify_worker_lifecycle(worker, queue_by_id=queue_by_id, recent_thread_records=recent_records)
+        classify_worker_lifecycle(
+            worker,
+            queue_by_id=queue_by_id,
+            recent_thread_records=recent_records,
+            semantic_judgments=semantic_judgments,
+        )
         for worker in workers.get("workers", [])
     ]
+
+
+def worker_lifecycle_worker_by_session(workers: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return workers by Codex session id."""
+
+    return {worker_session_id(worker): worker for worker in workers.get("workers", []) if worker_session_id(worker)}
+
+
+def semantic_worker_cleanup_cache_key(
+    worker: dict[str, Any],
+    item: dict[str, Any],
+    record: dict[str, Any] | None,
+    messages: list[dict[str, str]],
+) -> str:
+    """Return a stable cache key for a semantic worker cleanup judgment."""
+
+    payload = {
+        "item": {
+            "id": str(item.get("id") or ""),
+            "result_digest": str(item.get("result_digest") or ""),
+            "result_status": str(item.get("result_status") or ""),
+            "status": str(item.get("status") or ""),
+            "updated_at": str(item.get("updated_at") or ""),
+        },
+        "messages_digest": compact_digest(json.dumps(messages[-12:], ensure_ascii=False, sort_keys=True)),
+        "record": {
+            "id": str((record or {}).get("id") or ""),
+            "updated_at_ms": str((record or {}).get("updated_at_ms") or ""),
+        },
+        "version": SEMANTIC_WORKER_CLEANUP_VERSION,
+        "worker": {
+            "last_result_status": str(worker.get("last_result_status") or ""),
+            "session_id": worker_session_id(worker),
+            "status": str(worker.get("status") or ""),
+            "waiting_workorder_id": str(worker.get("waiting_workorder_id") or ""),
+        },
+    }
+    return compact_digest(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def semantic_worker_cleanup_state() -> dict[str, Any]:
+    """Return persisted semantic worker cleanup state."""
+
+    state = state_payload()
+    section = state.get("semantic_worker_cleanup")
+    if not isinstance(section, dict):
+        return {"judge_cache": {}}
+    if not isinstance(section.get("judge_cache"), dict):
+        section["judge_cache"] = {}
+    return section
+
+
+def cached_semantic_worker_judgment(cache_key: str) -> dict[str, Any] | None:
+    """Return a cached semantic worker cleanup judgment."""
+
+    value = semantic_worker_cleanup_state().get("judge_cache", {}).get(cache_key)
+    if not isinstance(value, dict):
+        return None
+    if value.get("version") != SEMANTIC_WORKER_CLEANUP_VERSION:
+        return None
+    return value
+
+
+def record_semantic_worker_judgments(entries: list[dict[str, Any]]) -> None:
+    """Persist semantic worker cleanup judgments."""
+
+    if not entries:
+        return
+    state = state_payload()
+    section = state.setdefault("semantic_worker_cleanup", {})
+    cache = section.setdefault("judge_cache", {})
+    if not isinstance(cache, dict):
+        cache = {}
+        section["judge_cache"] = cache
+    for entry in entries:
+        cache_key = str(entry.get("cache_key") or "")
+        judgment = entry.get("judgment")
+        if not cache_key or not isinstance(judgment, dict):
+            continue
+        cache[cache_key] = {
+            **judgment,
+            "cached_at": now_iso(),
+            "version": SEMANTIC_WORKER_CLEANUP_VERSION,
+        }
+    if len(cache) > 240:
+        for key in list(cache.keys())[: len(cache) - 240]:
+            del cache[key]
+    section["last_judged_at"] = now_iso()
+    write_state_payload(state)
+
+
+def semantic_worker_message_card(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return a compact chronological message card for LLM worker cleanup."""
+
+    cards: list[dict[str, str]] = []
+    for message in messages[-10:]:
+        cards.append(
+            {
+                "role": str(message.get("role") or ""),
+                "text": str(message.get("text") or "")[-1400:],
+            }
+        )
+    return cards
+
+
+def semantic_worker_cleanup_card(
+    worker: dict[str, Any],
+    item: dict[str, Any],
+    record: dict[str, Any] | None,
+    messages: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Return a compact worker card for semantic lifecycle cleanup."""
+
+    return {
+        "changed_files": list(item.get("changed_files") or [])[:16] if isinstance(item.get("changed_files"), list) else [],
+        "display_name": str(worker.get("display_name") or item.get("display_name") or "")[:240],
+        "last_result_path": str(worker.get("last_result_path") or item.get("result_path") or ""),
+        "latest_messages_chronological": semantic_worker_message_card(messages),
+        "queue": {
+            "id": str(item.get("id") or ""),
+            "kind": str(item.get("kind") or ""),
+            "needs_user": bool(item.get("needs_user")),
+            "next_action": str(item.get("next_action") or ""),
+            "recommendation": str(item.get("recommendation") or ""),
+            "result_commit_sha": str(item.get("result_commit_sha") or ""),
+            "result_status": str(item.get("result_status") or ""),
+            "result_summary": str(item.get("result_summary") or "")[:1200],
+            "result_user_message_ja": str(item.get("result_user_message_ja") or "")[:1600],
+            "status": str(item.get("status") or ""),
+            "title": str(item.get("title") or item.get("summary") or "")[:500],
+        },
+        "session_id": worker_session_id(worker),
+        "thread": {
+            "archived": bool((record or {}).get("archived")),
+            "preview": str((record or {}).get("preview") or "")[:500],
+            "title": str((record or {}).get("title") or "")[:240],
+            "updated_at": str((record or {}).get("updated_at") or ""),
+        },
+        "worker": {
+            "last_result_status": str(worker.get("last_result_status") or ""),
+            "status": str(worker.get("status") or ""),
+            "waiting_next_action": str(worker.get("waiting_next_action") or ""),
+            "waiting_reason": str(worker.get("waiting_reason") or "")[:1600],
+            "waiting_result_status": str(worker.get("waiting_result_status") or ""),
+            "waiting_workorder_id": str(worker.get("waiting_workorder_id") or ""),
+        },
+    }
+
+
+def run_semantic_worker_cleanup_llm_judge(cards: list[dict[str, Any]]) -> dict[str, Any]:
+    """Ask Codex to classify worker conversations for lifecycle cleanup."""
+
+    codex_path = shutil.which("codex")
+    if not codex_path:
+        return {"ok": False, "decisions": [], "reason": "codex CLI が見つからないため、semantic cleanup を実行できませんでした。"}
+    prompt_payload = {
+        "classification_policy": {
+            "archive_complete": "The thread is clearly done or superseded, no operator answer is pending, and the structured queue/result state already represents a closable terminal outcome.",
+            "release_to_integration": "The worker conversation shows implementation is complete, and the structured queue/result state indicates a committed fix or merge result that should move to develop integration.",
+            "request_result_update": "The conversation appears complete, but the structured result JSON/queue metadata is stale or missing, so the worker should update the result before archival.",
+            "keep_waiting": "The latest meaningful state asks for user approval, product decision, deploy/provider/security/auth/payments/DB/dependency/secret judgment, or another human answer.",
+            "keep_working": "The worker still appears to be actively working or has not finished.",
+            "unclear": "The conversation is ambiguous; do not archive.",
+        },
+        "safety_rules": [
+            "Infer from the conversation, not from fixed phrases alone.",
+            "Never archive merely because the user has gone silent.",
+            "If the latest assistant message asks a question or says approval is required, choose keep_waiting unless a later user approval and completed implementation are visible.",
+            "If the structured status is approval_required, fix_blocked, merge_blocked, or staging_deploy_blocked and the later conversation does not clearly complete the work, choose keep_waiting.",
+            "Use request_result_update when the conversation says work was implemented but the queue/result metadata still reflects the older blocked or approval-required state.",
+            "The caller will enforce git/result safety gates; your job is semantic classification and concise Japanese rationale.",
+        ],
+        "workers": cards,
+    }
+    prompt = (
+        "You are the semantic worker lifecycle judge for the route2048 automation control plane.\n"
+        "Classify each worker thread so stale completed conversations can be archived without losing unfinished integration work.\n"
+        "Return exactly one decision for each input worker session_id. Return only JSON matching the schema.\n\n"
+        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n"
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".schema.json", delete=False) as schema_file:
+        json.dump(SEMANTIC_WORKER_CLEANUP_SCHEMA, schema_file, ensure_ascii=False)
+        schema_path = schema_file.name
+    output_path = ""
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as output_file:
+            output_path = output_file.name
+        completed = subprocess.run(
+            [
+                codex_path,
+                "exec",
+                "-C",
+                str(AUTOMATION_ROOT),
+                "-s",
+                "read-only",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--output-schema",
+                schema_path,
+                "--output-last-message",
+                output_path,
+                "-",
+            ],
+            cwd=WORKSPACE_ROOT,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=SEMANTIC_WORKER_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        )
+        output_text = ""
+        if output_path:
+            try:
+                output_text = Path(output_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                output_text = ""
+        parsed = parse_json_object(output_text) or parse_json_object(completed.stdout) or parse_json_object(completed.stderr)
+        if completed.returncode != 0 or not parsed:
+            tail = (completed.stdout + completed.stderr)[-1000:]
+            return {"ok": False, "decisions": [], "reason": f"semantic cleanup LLM が JSON を返せませんでした: {tail}"}
+        decisions = parsed.get("decisions")
+        return {"ok": True, "decisions": decisions if isinstance(decisions, list) else [], "reason": ""}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "decisions": [], "reason": "semantic cleanup LLM がタイムアウトしました。"}
+    finally:
+        Path(schema_path).unlink(missing_ok=True)
+        if output_path:
+            Path(output_path).unlink(missing_ok=True)
+
+
+def semantic_worker_cleanup_judgments(
+    queue: list[dict[str, Any]],
+    workers: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    *,
+    max_workers: int,
+    persist_judgments: bool,
+) -> dict[str, Any]:
+    """Return semantic lifecycle judgments for waiting worker threads."""
+
+    queue_by_id = queue_item_by_id(queue)
+    worker_by_session = worker_lifecycle_worker_by_session(workers)
+    cards: list[dict[str, Any]] = []
+    cache_entries: list[dict[str, Any]] = []
+    judgments_by_session: dict[str, dict[str, Any]] = {}
+    considered = 0
+    for evaluation in evaluations:
+        if len(cards) >= max(0, max_workers):
+            break
+        if evaluation.get("archive_candidate") or evaluation.get("worker_status") != WORKER_WAITING_STATUS:
+            continue
+        if evaluation.get("thread_archived"):
+            continue
+        session_id = str(evaluation.get("session_id") or "")
+        worker = worker_by_session.get(session_id)
+        item = queue_by_id.get(str(evaluation.get("workorder_id") or ""), {})
+        if not worker or not item:
+            continue
+        record = read_codex_thread_record(session_id)
+        if protected_thread_record(record):
+            continue
+        messages = rollout_messages(record, max_messages=40)
+        if not messages:
+            continue
+        considered += 1
+        cache_key = semantic_worker_cleanup_cache_key(worker, item, record, messages)
+        cached = cached_semantic_worker_judgment(cache_key)
+        if cached:
+            judgments_by_session[session_id] = cached
+            continue
+        card = semantic_worker_cleanup_card(worker, item, record, messages)
+        card["cache_key"] = cache_key
+        cards.append(card)
+
+    llm_payload = {"ok": True, "decisions": [], "reason": ""}
+    if cards:
+        llm_payload = run_semantic_worker_cleanup_llm_judge(cards)
+        cards_by_session = {str(card.get("session_id") or ""): card for card in cards}
+        for decision in llm_payload.get("decisions", []):
+            if not isinstance(decision, dict):
+                continue
+            session_id = str(decision.get("session_id") or "")
+            card = cards_by_session.get(session_id)
+            if not card:
+                continue
+            judgment = {
+                **decision,
+                "cache_key": card["cache_key"],
+                "version": SEMANTIC_WORKER_CLEANUP_VERSION,
+            }
+            judgments_by_session[session_id] = judgment
+            cache_entries.append({"cache_key": card["cache_key"], "judgment": judgment})
+        if persist_judgments:
+            record_semantic_worker_judgments(cache_entries)
+
+    return {
+        "cache_hits": max(0, len(judgments_by_session) - len(cache_entries)),
+        "considered": considered,
+        "enabled": True,
+        "judged": len(judgments_by_session),
+        "judgments_by_session": judgments_by_session,
+        "llm": llm_payload,
+        "uncached": len(cards),
+        "version": SEMANTIC_WORKER_CLEANUP_VERSION,
+    }
 
 
 def apply_worker_lifecycle_cleanup(
@@ -1596,6 +2194,7 @@ def apply_worker_lifecycle_cleanup(
         queue_item = queue_by_id.get(workorder_id)
         queue_close_status = str(evaluation.get("queue_close_status") or "")
         queue_backlog_status = str(evaluation.get("queue_backlog_status") or "")
+        queue_release_status = str(evaluation.get("queue_release_status") or "")
         if queue_item and queue_close_status:
             queue_item["status"] = queue_close_status
             queue_item["needs_user"] = False
@@ -1613,7 +2212,16 @@ def apply_worker_lifecycle_cleanup(
             queue_item["worker_thread_archived_at"] = now
             queue_item["worker_thread_archive_reason"] = str(evaluation.get("reason") or "")
             queue_item["updated_at"] = now
-        if evaluation.get("action") in {"retire_and_archive", "retire_manual_archive"}:
+        if queue_item and queue_release_status:
+            queue_item["status"] = queue_release_status
+            queue_item["needs_user"] = False
+            queue_item["next_action"] = "merge_to_develop"
+            queue_item["recommendation"] = "merge_to_develop"
+            queue_item["semantic_cleanup_action"] = str((evaluation.get("semantic_cleanup") or {}).get("action") or "")
+            queue_item["semantic_cleanup_at"] = now
+            queue_item["semantic_cleanup_reason"] = str((evaluation.get("semantic_cleanup") or {}).get("reason_ja") or evaluation.get("reason") or "")[:1200]
+            queue_item["updated_at"] = now
+        if evaluation.get("action") in {"retire_and_archive", "retire_manual_archive", "release_to_integration_and_archive"}:
             clear_worker_waiting_state(worker)
             worker.pop("current_run_id", None)
             worker.pop("current_workorder_id", None)
@@ -1678,9 +2286,17 @@ def write_worker_cleanup_report(evaluations: list[dict[str, Any]], applied: list
     for item in evaluations:
         if item.get("archive_candidate"):
             continue
+        semantic = item.get("semantic_cleanup") or {}
+        semantic_suffix = ""
+        if semantic:
+            semantic_suffix = (
+                f" / semantic={semantic.get('action')} "
+                f"confidence={semantic.get('confidence')} "
+                f"reason={semantic.get('reason_ja')}"
+            )
         lines.append(
             f"- {item.get('display_name') or item.get('session_id') or '-'}: "
-            f"{item.get('action')} / {item.get('reason')}"
+            f"{item.get('action')} / {item.get('reason')}{semantic_suffix}"
         )
     write_text(path, "\n".join(lines) + "\n")
     return path
@@ -1693,6 +2309,27 @@ def worker_cleanup_payload(args: argparse.Namespace, *, write_report: bool) -> d
     workers = load_workers()
     evaluations = worker_lifecycle_evaluations(queue, workers)
     candidates = [item for item in evaluations if item.get("archive_candidate")]
+    semantic_payload = {
+        "enabled": False,
+        "judgments_by_session": {},
+        "reason": "semantic worker cleanup disabled or unnecessary",
+    }
+    if (
+        not candidates
+        and not getattr(args, "disable_semantic_worker_cleanup", False)
+        and int(getattr(args, "max_semantic_worker_cleanup", SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)) > 0
+    ):
+        semantic_payload = semantic_worker_cleanup_judgments(
+            queue,
+            workers,
+            evaluations,
+            max_workers=int(getattr(args, "max_semantic_worker_cleanup", SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)),
+            persist_judgments=not args.dry_run,
+        )
+        semantic_judgments = semantic_payload.get("judgments_by_session") or {}
+        if semantic_judgments:
+            evaluations = worker_lifecycle_evaluations(queue, workers, semantic_judgments=semantic_judgments)
+            candidates = [item for item in evaluations if item.get("archive_candidate")]
     apply_cleanup = bool(getattr(args, "apply_worker_cleanup", False)) and not args.dry_run
     cleanup_result = (
         apply_worker_lifecycle_cleanup(
@@ -1719,6 +2356,163 @@ def worker_cleanup_payload(args: argparse.Namespace, *, write_report: bool) -> d
         "dry_run": not apply_cleanup,
         "evaluations": evaluations,
         "report_path": workspace_relative(report) if report else None,
+        "semantic_cleanup": {
+            key: value
+            for key, value in semantic_payload.items()
+            if key != "judgments_by_session"
+        },
+    }
+
+
+def semantic_result_update_evaluation(evaluations: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the first worker that should refresh stale result metadata."""
+
+    for evaluation in evaluations:
+        semantic = evaluation.get("semantic_cleanup") or {}
+        if semantic.get("action") != "request_result_update":
+            continue
+        if evaluation.get("worker_status") != WORKER_WAITING_STATUS:
+            continue
+        if not evaluation.get("session_id") or not evaluation.get("workorder_id"):
+            continue
+        return evaluation
+    return None
+
+
+def worker_result_update_prompt(item: dict[str, Any], workorder_path: Path, evaluation: dict[str, Any]) -> str:
+    """Build a prompt asking an existing worker to update stale result metadata."""
+
+    semantic = evaluation.get("semantic_cleanup") or {}
+    result_path = result_path_for_workorder_id(item["id"])
+    return "\n".join(
+        [
+            f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+            "",
+            "Continue this route2048 worker thread only far enough to update the stale result JSON.",
+            "",
+            f"Workorder: {workspace_relative(workorder_path)}",
+            f"Result file: {workspace_relative(result_path)}",
+            f"Canonical checkout: {workspace_relative(CANONICAL_PRODUCT_ROOT)}",
+            f"Automation product worktree: {workspace_relative(PRODUCT_ROOT)}",
+            "",
+            "Why this is needed:",
+            f"- Semantic cleanup judged this conversation as: {semantic.get('action', '')}",
+            f"- Reason: {semantic.get('reason_ja', '')}",
+            f"- Evidence: {semantic.get('evidence_ja', '')}",
+            "",
+            "Instructions:",
+            "- Reuse prior context from this same worker thread.",
+            "- Do not start a new broad investigation or new implementation.",
+            "- Do not edit product source unless you must correct a tiny result-reporting artifact in the current workorder boundary.",
+            "- Do not deploy, run Docker, run migrations, touch secrets, mutate provider state, push, or use git add .",
+            "- Inspect the current worktree and the prior conversation only as needed to make the result JSON accurate.",
+            "- Write exactly one current result JSON at the Result file path.",
+            "- If the prior work truly implemented a fix and committed it in the automation product worktree, use status `fix_committed` or `merge_resolved` as appropriate, needs_user false, next_action `merge_to_develop`, and include commit_sha plus changed_files.",
+            "- If the prior work only investigated and still needs an operator decision, keep status `approval_required` or another accurate blocked status with needs_user true.",
+            "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+            USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+            USER_MESSAGE_JA_FINAL_INSTRUCTION,
+        ]
+    )
+
+
+def request_worker_result_update(evaluation: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Resume a semantically complete worker so it can refresh stale result JSON."""
+
+    queue = read_queue()
+    workers = load_workers()
+    workorder_id = str(evaluation.get("workorder_id") or "")
+    item_index = find_queue_item_index(queue, workorder_id)
+    if item_index is None:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "request_worker_result_update",
+            "reason": f"queue item not found for {workorder_id}",
+            "selected_item": {"id": workorder_id},
+        }
+    item = enrich_item_worker_routing(queue[item_index])
+    session_id = str(evaluation.get("session_id") or "")
+    worker = find_worker_by_session(workers, session_id)
+    if not worker:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "request_worker_result_update",
+            "reason": f"worker session not found: {session_id}",
+            "selected_item": item,
+        }
+    workorder_path = workorder_path_for(item)
+    if not workorder_path.exists() and not args.dry_run:
+        write_json(workorder_path, build_workorder(item))
+    prompt = worker_result_update_prompt(item, workorder_path, evaluation)
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "request_worker_result_update",
+            "selected_item": item,
+            "session_id": session_id,
+            "worker_prompt_sha256_16": compact_digest(prompt),
+            "workorder_path": workspace_relative(workorder_path),
+        }
+    dispatch_args = argparse.Namespace(
+        allow_merge_resolution=False,
+        allow_product_commit=False,
+        allow_staging_release=False,
+        approval_policy=args.approval_policy,
+        display_name=item.get("display_name") or display_name_for_item(item),
+        dry_run=False,
+        no_reuse=False,
+        conflict_key=item["conflict_key"],
+        owner_area=item["dispatch_owner_area"],
+        prompt=prompt,
+        sandbox=args.sandbox,
+        session_id=session_id,
+        timeout_seconds=args.timeout_seconds,
+        wait_workers=args.wait_workers,
+        worker_lane=item["dispatch_worker_lane"],
+        workorder_id=item["id"],
+    )
+    dispatch_result = worker_dispatch(dispatch_args)
+    timestamp = now_iso()
+    item["attempts"] = int(item.get("attempts", 0)) + 1
+    item["display_name"] = dispatch_result["display_name"]
+    item["result_update_requested_at"] = timestamp
+    item["result_update_reason"] = str((evaluation.get("semantic_cleanup") or {}).get("reason_ja") or "")[:1200]
+    item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
+    item["session_id"] = dispatch_result["session_id"]
+    item["status"] = "result_requested"
+    item["updated_at"] = timestamp
+    item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+    item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
+    item["workorder_path"] = workspace_relative(workorder_path)
+    queue[item_index] = item
+    write_queue(queue)
+    report = write_run_report(
+        "request_worker_result_update",
+        item,
+        dispatch_result,
+        ["Requested a stale result JSON update from the same worker thread after semantic cleanup."],
+    )
+    notification = notify_gmail(
+        action="request_worker_result_update",
+        item=item,
+        dispatch_result=dispatch_result,
+        report=report,
+        send=args.send_gmail,
+        force=args.force_notify,
+        to_address=args.to,
+    )
+    return {
+        "ok": True,
+        "mutated": True,
+        "action": "request_worker_result_update",
+        "notification": notification,
+        "report_path": workspace_relative(report),
+        "selected_item": item,
+        "session_id": dispatch_result["session_id"],
+        "workorder_path": workspace_relative(workorder_path),
     }
 
 
@@ -1772,6 +2566,89 @@ def git_text(*args: str, cwd: Path = CANONICAL_PRODUCT_ROOT) -> str:
     """Run git and return stdout."""
 
     return run_process_text(["git", *args], cwd=cwd)
+
+
+def path_within(path: Path, root: Path) -> bool:
+    """Return whether path is inside root after resolving symlinks."""
+
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def resolve_git_path(cwd: Path, raw_path: str) -> Path:
+    """Resolve a git metadata path, which may be relative to cwd."""
+
+    path = Path(raw_path)
+    if not path.is_absolute():
+        path = cwd / path
+    return path.resolve()
+
+
+def git_metadata_status(cwd: Path) -> dict[str, Any]:
+    """Return where a checkout stores git metadata."""
+
+    status: dict[str, Any] = {
+        "ok": False,
+        "root": workspace_relative(cwd),
+        "git_dir": "",
+        "git_common_dir": "",
+        "toplevel": "",
+        "metadata_under_automation": False,
+        "metadata_under_product_root": False,
+        "metadata_under_canonical": False,
+        "reason": "",
+    }
+    if not cwd.exists():
+        status["reason"] = "checkout root missing"
+        return status
+    completed = subprocess.run(
+        ["git", "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        status["reason"] = completed.stderr.strip() or completed.stdout.strip() or f"exit status {completed.returncode}"
+        return status
+    lines = completed.stdout.splitlines()
+    if len(lines) < 3:
+        status["reason"] = f"unexpected git rev-parse output: {completed.stdout!r}"
+        return status
+    git_dir = resolve_git_path(cwd, lines[0])
+    git_common_dir = resolve_git_path(cwd, lines[1])
+    toplevel = resolve_git_path(cwd, lines[2])
+    metadata_under_automation = path_within(git_dir, AUTOMATION_ROOT) and path_within(git_common_dir, AUTOMATION_ROOT)
+    metadata_under_product_root = path_within(git_dir, cwd) and path_within(git_common_dir, cwd)
+    metadata_under_canonical = path_within(git_dir, CANONICAL_PRODUCT_ROOT / ".git") or path_within(git_common_dir, CANONICAL_PRODUCT_ROOT / ".git")
+    status.update(
+        {
+            "ok": True,
+            "git_dir": workspace_relative(git_dir),
+            "git_common_dir": workspace_relative(git_common_dir),
+            "toplevel": workspace_relative(toplevel),
+            "metadata_under_automation": metadata_under_automation,
+            "metadata_under_product_root": metadata_under_product_root,
+            "metadata_under_canonical": metadata_under_canonical,
+        }
+    )
+    return status
+
+
+def product_git_metadata_blocker(metadata: dict[str, Any]) -> str:
+    """Return a blocker message when automation product git metadata is outside automation."""
+
+    if not metadata.get("ok"):
+        return f"automation product git metadata unreadable: {metadata.get('reason') or 'unknown error'}"
+    if not metadata.get("metadata_under_automation"):
+        return (
+            "automation product git metadata must live under codex-automation; "
+            f"git_dir={metadata.get('git_dir')}, common_dir={metadata.get('git_common_dir')}"
+        )
+    return ""
 
 
 def git_status_lines(cwd: Path) -> list[str]:
@@ -1845,6 +2722,44 @@ def git_changed_paths(left_ref: str, right_ref: str, *, cwd: Path) -> list[str]:
 
     output = git_text("diff", "--name-only", f"{left_ref}..{right_ref}", cwd=cwd)
     return sorted({line.strip() for line in output.splitlines() if line.strip()})
+
+
+def product_checkout_uses_standalone_git() -> bool:
+    """Return whether the automation product checkout owns its git metadata."""
+
+    return bool(git_metadata_status(PRODUCT_ROOT).get("metadata_under_automation"))
+
+
+def refresh_product_source_ref(source_branch: str) -> str:
+    """Refresh and return the source ref used inside the automation product checkout."""
+
+    if not PRODUCT_ROOT.exists() or not product_checkout_uses_standalone_git():
+        return source_branch
+    fetch_refspec = f"+refs/heads/{source_branch}:refs/remotes/origin/{source_branch}"
+    result = git_run(["fetch", "--quiet", "origin", fetch_refspec], cwd=PRODUCT_ROOT)
+    if result.returncode != 0:
+        message = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
+        raise SystemExit(f"failed to fetch canonical {source_branch} into automation product checkout: {message}")
+    return f"origin/{source_branch}"
+
+
+def fetch_product_branch_into_canonical() -> str:
+    """Fetch automation product commits into canonical checkout and return the fetched ref."""
+
+    integration_ref = "refs/remotes/codex-automation/route2048"
+    result = git_run(
+        [
+            "fetch",
+            "--quiet",
+            str(PRODUCT_ROOT),
+            f"+refs/heads/{PRODUCT_WORKTREE_BRANCH}:{integration_ref}",
+        ],
+        cwd=CANONICAL_PRODUCT_ROOT,
+    )
+    if result.returncode != 0:
+        message = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
+        raise SystemExit(f"failed to fetch automation product branch into canonical checkout: {message}")
+    return integration_ref
 
 
 def dirty_paths_from_entries(entries: list[dict[str, Any]]) -> set[str]:
@@ -2229,6 +3144,21 @@ def product_worktree_auto_commit_status() -> dict[str, Any]:
         root_label="automation product worktree",
         required_branch=PRODUCT_WORKTREE_BRANCH,
     )
+    metadata = git_metadata_status(PRODUCT_ROOT)
+    status["git_metadata"] = metadata
+    metadata_blocker = product_git_metadata_blocker(metadata)
+    if metadata_blocker:
+        status["blocked_entries"] = [
+            *status.get("blocked_entries", []),
+            {
+                "status": "",
+                "path": ".",
+                "paths": ["."],
+                "reason": metadata_blocker,
+            },
+        ]
+        status["committable"] = False
+        status["blocked"] = True
     running_writers = running_product_writer_dispatches()
     if running_writers and status.get("dirty_entries"):
         status["blocked_entries"] = [
@@ -2246,6 +3176,57 @@ def product_worktree_auto_commit_status() -> dict[str, Any]:
         status["commit_window_blocked"] = True
         status["running_product_writers"] = running_writers
     return status
+
+
+def product_worktree_dirty_approval_candidates(status: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return approval-package candidates for blocked automation product dirty groups."""
+
+    status = product_worktree_auto_commit_status() if status is None else status
+    if status.get("commit_window_blocked"):
+        return []
+    blocked_entries = [entry for entry in status.get("blocked_entries") or [] if entry.get("path") != "."]
+    if not blocked_entries:
+        return []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in blocked_entries:
+        group = str(entry.get("group") or auto_commit_change_set_name([entry]) or "misc").strip() or "misc"
+        grouped.setdefault(group, []).append(entry)
+
+    candidates: list[dict[str, Any]] = []
+    for group, entries in sorted(grouped.items()):
+        paths = sorted({str(path) for entry in entries for path in entry.get("paths", []) if path})
+        if not paths:
+            continue
+        reasons = sorted({str(entry.get("reason") or "") for entry in entries if entry.get("reason")})
+        owner_group = str(entries[0].get("owner_group") or group.split("/", 1)[0] or "misc")
+        candidate = {
+            "changed_files": paths,
+            "decision_surface": "control_plane",
+            "dispatch_owner_area": normalized_owner_area(owner_group),
+            "id": f"product-dirty-{compact_digest(group + '|' + '|'.join(paths))}",
+            "kind": PRODUCT_DIRTY_PACKAGE_ITEM_KIND,
+            "needs_user": True,
+            "next_action": "ask_user",
+            "priority": "P0",
+            "queue_status": "not_queued",
+            "recommendation": "approval_required",
+            "result_status": "approval_required",
+            "risk": "high" if any(reason in {"DB migration path", "secret/runtime-looking path", "approval-gated path", "dependency manifest or lockfile"} for reason in reasons) else "medium",
+            "source_dirty_group": group,
+            "source_dirty_paths": paths,
+            "source_path": workspace_relative(PRODUCT_ROOT),
+            "status": "approval_required",
+            "summary": (
+                f"automation product worktree has {len(paths)} uncommitted paths in `{group}`. "
+                f"Blocked reasons: {', '.join(reasons) or 'same change-set has blocked entries'}. "
+                "A worker should classify these paths, commit only approved/safe paths with explicit pathspecs, and leave anything outside scope blocked."
+            ),
+            "title": f"Product worktree dirty group: {group}",
+        }
+        enrich_item_worker_routing(candidate)
+        candidate["display_name"] = display_name_for_item(candidate)
+        candidates.append(candidate)
+    return candidates
 
 
 def git_run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -2540,6 +3521,8 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
         status["blockers"].append(f"automation product worktree missing: {workspace_relative(PRODUCT_ROOT)}")
         return status
 
+    product_git_metadata = git_metadata_status(PRODUCT_ROOT)
+    product_source_ref = refresh_product_source_ref(source_branch)
     canonical_branch = git_branch(CANONICAL_PRODUCT_ROOT)
     canonical_dirty_entries = git_status_entries(CANONICAL_PRODUCT_ROOT)
     canonical_dirty = git_status_lines(CANONICAL_PRODUCT_ROOT)
@@ -2549,9 +3532,9 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     product_dirty_entries = git_status_entries(PRODUCT_ROOT)
     product_dirty = git_status_lines(PRODUCT_ROOT)
     product_head = git_rev("HEAD", cwd=PRODUCT_ROOT)
-    product_source_head = git_rev(source_branch, cwd=PRODUCT_ROOT)
-    product_ahead, source_ahead = git_left_right("HEAD", source_branch, cwd=PRODUCT_ROOT)
-    integration_paths = set(git_changed_paths(source_branch, "HEAD", cwd=PRODUCT_ROOT)) if product_ahead > 0 else set()
+    product_source_head = git_rev(product_source_ref, cwd=PRODUCT_ROOT)
+    product_ahead, source_ahead = git_left_right("HEAD", product_source_ref, cwd=PRODUCT_ROOT)
+    integration_paths = set(git_changed_paths(product_source_ref, "HEAD", cwd=PRODUCT_ROOT)) if product_ahead > 0 else set()
     canonical_dirty_paths = dirty_paths_from_entries(canonical_dirty_entries)
     product_dirty_paths = dirty_paths_from_entries(product_dirty_entries)
     canonical_dirty_overlap = path_sets_overlap(canonical_dirty_paths, integration_paths)
@@ -2564,9 +3547,11 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
             "canonical_dirty_files": canonical_dirty,
             "canonical_head": canonical_head,
             "canonical_source_head": canonical_source_head,
+            "product_git_metadata": product_git_metadata,
             "product_branch": product_branch,
             "product_dirty_files": product_dirty,
             "product_head": product_head,
+            "product_source_ref": product_source_ref,
             "product_source_head": product_source_head,
             "product_ahead": product_ahead,
             "source_ahead": source_ahead,
@@ -2578,6 +3563,10 @@ def product_worktree_status(source_branch: str = "develop") -> dict[str, Any]:
     if product_branch != PRODUCT_WORKTREE_BRANCH:
         status["blockers"].append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
         integration_blockers.append(f"automation product worktree must be on {PRODUCT_WORKTREE_BRANCH}, got {product_branch or '(detached)'}")
+    metadata_blocker = product_git_metadata_blocker(product_git_metadata)
+    if metadata_blocker:
+        status["blockers"].append(metadata_blocker)
+        integration_blockers.append(metadata_blocker)
     if product_dirty:
         status["blockers"].append(PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER)
     if canonical_source_head != product_source_head:
@@ -2779,7 +3768,8 @@ def execute_product_worktree_sync(status: dict[str, Any]) -> dict[str, Any]:
         raise SystemExit("product worktree is not syncable")
     before_head = str(status["product_head"])
     source_branch = str(status["source_branch"])
-    merge_output = git_text("merge", "--ff-only", source_branch, cwd=PRODUCT_ROOT)
+    product_source_ref = str(status.get("product_source_ref") or refresh_product_source_ref(source_branch))
+    merge_output = git_text("merge", "--ff-only", product_source_ref, cwd=PRODUCT_ROOT)
     after = product_worktree_status(source_branch)
     if after.get("blocked") or not after.get("up_to_date"):
         raise SystemExit("product worktree sync did not finish cleanly")
@@ -2811,18 +3801,19 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
         raise SystemExit("product worktree integration currently requires the canonical checkout on develop")
 
     source_branch = str(status["source_branch"])
+    product_source_ref = str(status.get("product_source_ref") or refresh_product_source_ref(source_branch))
     before_source_head = str(status["canonical_source_head"])
     before_product_head = str(status["product_head"])
     rebase_output = ""
     if int(status.get("source_ahead") or 0) > 0:
-        rebase_result = git_run(["rebase", source_branch], cwd=PRODUCT_ROOT)
+        rebase_result = git_run(["rebase", product_source_ref], cwd=PRODUCT_ROOT)
         if rebase_result.returncode != 0:
             git_run(["rebase", "--abort"], cwd=PRODUCT_ROOT)
             message = rebase_result.stderr.strip() or rebase_result.stdout.strip() or f"exit status {rebase_result.returncode}"
             raise SystemExit(f"product worktree rebase conflict; human-approved conflict resolution is required: {message}")
         rebase_output = rebase_result.stdout.strip()
 
-    integration_paths = set(git_changed_paths(source_branch, "HEAD", cwd=PRODUCT_ROOT))
+    integration_paths = set(git_changed_paths(product_source_ref, "HEAD", cwd=PRODUCT_ROOT))
     canonical_dirty_entries = git_status_entries(CANONICAL_PRODUCT_ROOT)
     canonical_dirty_paths = dirty_paths_from_entries(canonical_dirty_entries)
     overlap = path_sets_overlap(canonical_dirty_paths, integration_paths)
@@ -2830,7 +3821,8 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
         preview = ", ".join(sorted(overlap)[:12])
         raise SystemExit(f"canonical checkout dirty files overlap integration paths: {preview}")
 
-    merge_output = git_text("merge", "--ff-only", PRODUCT_WORKTREE_BRANCH, cwd=CANONICAL_PRODUCT_ROOT)
+    integration_ref = fetch_product_branch_into_canonical() if product_checkout_uses_standalone_git() else PRODUCT_WORKTREE_BRANCH
+    merge_output = git_text("merge", "--ff-only", integration_ref, cwd=CANONICAL_PRODUCT_ROOT)
     after = product_worktree_status(source_branch)
     if after.get("product_ahead") or after.get("source_ahead") or after.get("integration_blocked"):
         raise SystemExit("product worktree integration did not finish cleanly")
@@ -2843,6 +3835,7 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
             "after_source_head": after.get("canonical_source_head"),
             "after_product_head": after.get("product_head"),
             "canonical_dirty_files_allowed": sorted(canonical_dirty_paths),
+            "integration_ref": integration_ref,
             "integration_paths": sorted(integration_paths),
         },
     )
@@ -2854,6 +3847,7 @@ def execute_product_worktree_integration(status: dict[str, Any]) -> dict[str, An
         "after_source_head": after.get("canonical_source_head"),
         "after_product_head": after.get("product_head"),
         "canonical_dirty_files_allowed": sorted(canonical_dirty_paths),
+        "integration_ref": integration_ref,
         "integration_paths": sorted(integration_paths),
         "rebase_output": rebase_output,
         "merge_output": merge_output,
@@ -3905,9 +4899,11 @@ def pending_queue_item(
     """Return the oldest pending legacy finding queue item."""
 
     excluded_routing_keys = excluded_routing_keys or set()
-    allowed_kinds = kinds or {"legacy_finding_import", "legacy_finding_fix", DECISION_WORKORDER_KIND, "discovery_scan"}
+    allowed_kinds = kinds or {"legacy_finding_import", "legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND, DECISION_WORKORDER_KIND, "discovery_scan"}
     for item in queue:
         if item.get("kind") in allowed_kinds and item.get("status") == "pending":
+            if approval_package_pending_is_shadowed(queue, item):
+                continue
             if item_routing_key(enrich_item_worker_routing(dict(item))) in excluded_routing_keys:
                 continue
             return item
@@ -4273,6 +5269,64 @@ def build_workorder(item: dict[str, Any]) -> dict[str, Any]:
                 ],
             },
         }
+    if item.get("kind") == APPROVAL_PACKAGE_WORKORDER_KIND:
+        result_path = result_path_for_workorder_id(item["id"])
+        return {
+            "created_at": now_iso(),
+            "id": item["id"],
+            "kind": APPROVAL_PACKAGE_WORKORDER_KIND,
+            "display_name": item.get("display_name") or display_name_for_item(item),
+            "owner_area": item["dispatch_owner_area"],
+            "worker_lane": item.get("dispatch_worker_lane", ""),
+            "conflict_key": item.get("conflict_key", ""),
+            "allowed_paths": item.get("allowed_paths", []),
+            "approval": item.get("approval", {}),
+            "approval_package": {
+                "id": item.get("approval_package_id", ""),
+                "items": item.get("approval_package_items", []),
+                "key": item.get("approval_package_key", ""),
+                "recommendation": item.get("approval_package_recommendation", ""),
+                "source_dirty_groups": item.get("source_dirty_groups", []),
+                "source_dirty_paths": item.get("source_dirty_paths", []),
+                "title": item.get("approval_package_title", ""),
+            },
+            "queue_item": item,
+            "result_path": workspace_relative(result_path),
+            "result_schema": {
+                "changed_files": "array of workspace-relative product paths changed by the approved package",
+                "commit_sha": "commit created on codex/automation-route2048; empty only when blocked/failed",
+                "fixed_source_queue_ids": "optional array of source queue ids fixed by this workorder",
+                "blocked_source_queue_ids": "optional array of source queue ids intentionally left blocked",
+                "needs_user": "boolean",
+                "next_action": "merge_to_develop | ask_user | requeue_investigation | no_action",
+                "recommendation": "fixed | ask_user | approval_required | more_investigation | no_action",
+                "risk": "low | medium | high | unknown",
+                "session_id": "Codex worker session id if known; empty string allowed",
+                "status": "fix_committed | fix_blocked | approval_required | needs_more_investigation | failed",
+                "summary": "short Japanese or English summary",
+                "user_message_ja": USER_MESSAGE_JA_SCHEMA,
+                "verification": {
+                    "already_run": "array of strings or compact JSON command evidence objects",
+                    "suggested_commands": "array of strings or compact JSON command objects",
+                },
+                "workorder_id": item["id"],
+            },
+            "safety": {
+                "allow_control_plane_result_write": True,
+                "allow_product_edits": True,
+                "allow_product_commit": True,
+                "allowed_root": "codex-automation/.worktrees/route2048",
+                "commit_branch": PRODUCT_WORKTREE_BRANCH,
+                "operator_approval_scope": "only the package named in approval_package; stop if the implementation expands beyond that package",
+                "result_write_path": workspace_relative(result_path),
+                "forbidden": [
+                    "production deploy, Docker service startup, running migrations, provider state mutation, Auth0 changes, secret changes, push",
+                    "auth/security/payments/billing/deploy/provider/DB/schema/migration/dependency/destructive/broad-refactor changes outside the explicitly approved package",
+                    "editing apps/route2048 directly",
+                    "git add . or broad staging",
+                ],
+            },
+        }
     if item.get("kind") == "legacy_finding_fix":
         result_path = result_path_for_workorder_id(item["id"])
         return {
@@ -4512,6 +5566,67 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
+    if item.get("kind") == APPROVAL_PACKAGE_WORKORDER_KIND:
+        source_queue_ids = item.get("source_queue_ids") if isinstance(item.get("source_queue_ids"), list) else []
+        source_proposal_ids = item.get("source_proposal_ids") if isinstance(item.get("source_proposal_ids"), list) else []
+        source_dirty_groups = item.get("source_dirty_groups") if isinstance(item.get("source_dirty_groups"), list) else []
+        source_dirty_paths = item.get("source_dirty_paths") if isinstance(item.get("source_dirty_paths"), list) else []
+        package_items = item.get("approval_package_items") if isinstance(item.get("approval_package_items"), list) else []
+        approval = item.get("approval") if isinstance(item.get("approval"), dict) else {}
+        package_title = str(item.get("approval_package_title") or item.get("title") or "")
+        source_lines = [f"- queue: {source_id}" for source_id in source_queue_ids] + [f"- proposal: {source_id}" for source_id in source_proposal_ids]
+        source_lines.extend(f"- product dirty group: {group}" for group in source_dirty_groups)
+        if not source_lines:
+            source_lines = ["- source ids are recorded in the workorder JSON"]
+        package_item_lines = [
+            f"- {entry.get('title') or entry.get('id')}: {entry.get('summary', '')}"
+            for entry in package_items[:MAX_APPROVAL_PACKAGE_ITEMS]
+            if isinstance(entry, dict)
+        ] or ["- See approval_package.items in the workorder JSON."]
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 operator-approved package workorder.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Approved package: {package_title}",
+                f"Operator approval thread: {approval.get('thread_id', '')}",
+                f"Operator approval message: {approval.get('message', '')}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
+                f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                f"Commit branch: {PRODUCT_WORKTREE_BRANCH}",
+                "",
+                "Approved source items:",
+                *source_lines,
+                "",
+                "Package summary:",
+                *package_item_lines,
+                "",
+                "Instructions:",
+                "- Read the workorder JSON first; it contains the exact operator-approved package and source item ids.",
+                "- Continue only within the approved package scope. If the implementation expands beyond that package, stop and write a blocked result.",
+                f"- Product dirty paths explicitly in scope: {', '.join(source_dirty_paths) if source_dirty_paths else 'none recorded'}.",
+                "- If product dirty paths are in scope, first classify them, commit only the paths that are clearly within this package and safe under the approval, and leave unrelated or still-gated paths untouched with a blocked result.",
+                "- Prefer reusing prior context from this same worker lane when the control plane resumes an existing worker thread.",
+                "- Implement the smallest root-cause fix inside codex-automation/.worktrees/route2048 only.",
+                "- If the package includes DB/migration, deploy/env, payments/billing, provider, or other approval-gated files, treat only the named package as approved; do not run migrations, deploy, mutate provider state, or touch secrets.",
+                "- Run focused verification for the changed area. Broaden only when shared behavior changed.",
+                "- Stage only explicit changed paths with git -C codex-automation/.worktrees/route2048 add -- <paths>; never use git add .",
+                "- If an explicitly approved path is ignored/generated, use git -C codex-automation/.worktrees/route2048 add -f -- <that exact approved path>; never force-add unrelated ignored files.",
+                "- Commit the fix on codex/automation-route2048 with a concise message and include this workorder id in the body.",
+                "- Do not push, deploy, run Docker, run migrations, edit apps/route2048 directly, touch secrets, or mutate provider state.",
+                "- Write exactly one result JSON file at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action, and commit_sha when committed.",
+                "- For a successful fix use status `fix_committed`, recommendation `fixed`, next_action `merge_to_develop`, needs_user false, and include commit_sha plus changed_files.",
+                "- If blocked, use status `fix_blocked` or `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == "discovery_scan":
         focus_lines = [f"- {focus}" for focus in item.get("focus", [])] or ["- current owner-area contract and likely drift points"]
         path_lines = [f"- {path}" for path in item.get("paths", [])] or ["- inspect only the relevant owner-area files"]
@@ -4552,6 +5667,66 @@ def worker_prompt_for_workorder(item: dict[str, Any], workorder_path: Path) -> s
                 "- If no new credible issue is found, use status `discovery_no_findings`, recommendation `no_action`, next_action `no_action`, needs_user false.",
                 "- If more focused investigation is needed before a claim is credible, use status `needs_more_investigation`, recommendation `more_investigation`, next_action `requeue_investigation`.",
                 "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
+    if item.get("kind") == APPROVAL_PACKAGE_WORKORDER_KIND:
+        source_queue_ids = item.get("source_queue_ids") if isinstance(item.get("source_queue_ids"), list) else []
+        source_proposal_ids = item.get("source_proposal_ids") if isinstance(item.get("source_proposal_ids"), list) else []
+        source_dirty_groups = item.get("source_dirty_groups") if isinstance(item.get("source_dirty_groups"), list) else []
+        source_dirty_paths = item.get("source_dirty_paths") if isinstance(item.get("source_dirty_paths"), list) else []
+        package_items = item.get("approval_package_items") if isinstance(item.get("approval_package_items"), list) else []
+        approval = item.get("approval") if isinstance(item.get("approval"), dict) else {}
+        package_title = str(item.get("approval_package_title") or item.get("title") or "")
+        source_lines = [f"- queue: {source_id}" for source_id in source_queue_ids] + [f"- proposal: {source_id}" for source_id in source_proposal_ids]
+        source_lines.extend(f"- product dirty group: {group}" for group in source_dirty_groups)
+        if not source_lines:
+            source_lines = ["- source ids are recorded in the workorder JSON"]
+        package_item_lines = [
+            f"- {entry.get('title') or entry.get('id')}: {entry.get('summary', '')}"
+            for entry in package_items[:MAX_APPROVAL_PACKAGE_ITEMS]
+            if isinstance(entry, dict)
+        ] or ["- See approval_package.items in the workorder JSON."]
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Run one route2048 operator-approved package workorder.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Approved package: {package_title}",
+                f"Operator approval thread: {approval.get('thread_id', '')}",
+                f"Operator approval message: {approval.get('message', '')}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
+                f"Product worktree: {workspace_relative(PRODUCT_ROOT)}",
+                f"Commit branch: {PRODUCT_WORKTREE_BRANCH}",
+                "",
+                "Approved source items:",
+                *source_lines,
+                "",
+                "Package summary:",
+                *package_item_lines,
+                "",
+                "Instructions:",
+                "- Read the workorder JSON first; it contains the exact operator-approved package and source item ids.",
+                "- Continue only within the approved package scope. If the implementation expands beyond that package, stop and write a blocked result.",
+                f"- Product dirty paths explicitly in scope: {', '.join(source_dirty_paths) if source_dirty_paths else 'none recorded'}.",
+                "- If product dirty paths are in scope, first classify them, commit only the paths that are clearly within this package and safe under the approval, and leave unrelated or still-gated paths untouched with a blocked result.",
+                "- Prefer reusing prior context from this same worker lane when the control plane resumes an existing worker thread.",
+                "- Implement the smallest root-cause fix inside codex-automation/.worktrees/route2048 only.",
+                "- If the package includes DB/migration, deploy/env, payments/billing, provider, or other approval-gated files, treat only the named package as approved; do not run migrations, deploy, mutate provider state, or touch secrets.",
+                "- Run focused verification for the changed area. Broaden only when shared behavior changed.",
+                "- Stage only explicit changed paths with git -C codex-automation/.worktrees/route2048 add -- <paths>; never use git add .",
+                "- Commit the fix on codex/automation-route2048 with a concise message and include this workorder id in the body.",
+                "- Do not push, deploy, run Docker, run migrations, edit apps/route2048 directly, touch secrets, or mutate provider state.",
+                "- Write exactly one result JSON file at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, verification, needs_user, risk, next_action, and commit_sha when committed.",
+                "- For a successful fix use status `fix_committed`, recommendation `fixed`, next_action `merge_to_develop`, needs_user false, and include commit_sha plus changed_files.",
+                "- If blocked, use status `fix_blocked` or `approval_required`, recommendation `ask_user` or `approval_required`, next_action `ask_user`, needs_user true.",
                 USER_MESSAGE_JA_PROMPT_INSTRUCTION,
                 USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
@@ -4766,6 +5941,30 @@ def worker_result_request_prompt(item: dict[str, Any], workorder_path: Path) -> 
                 USER_MESSAGE_JA_FINAL_INSTRUCTION,
             ]
         )
+    if item.get("kind") == APPROVAL_PACKAGE_WORKORDER_KIND:
+        return "\n".join(
+            [
+                f"Thread title: {item.get('display_name') or display_name_for_item(item)}",
+                "",
+                "Continue this route2048 operator-approved package workorder only far enough to write the missing result JSON.",
+                "",
+                f"Workorder: {workspace_relative(workorder_path)}",
+                f"Result file: {workspace_relative(result_path_for_workorder_id(item['id']))}",
+                f"Approved package: {item.get('approval_package_title', item.get('title', ''))}",
+                f"Owner area: {item['dispatch_owner_area']}",
+                f"Worker lane: {item.get('dispatch_worker_lane', '')}",
+                f"Conflict key: {item.get('conflict_key', '')}",
+                "",
+                "Instructions:",
+                "- Reuse prior context from this same worker thread.",
+                "- Do not start a new broad fix attempt unless the result cannot be written from existing evidence.",
+                "- Do not push, deploy, run Docker, run migrations, touch secrets, mutate provider state, or edit apps/route2048 directly.",
+                "- Write exactly one result JSON at the Result file path.",
+                "- The result JSON must include: workorder_id, session_id if known, status, recommendation, summary, user_message_ja, changed_files, commit_sha if committed, verification, needs_user, risk, next_action.",
+                USER_MESSAGE_JA_PROMPT_INSTRUCTION,
+                USER_MESSAGE_JA_FINAL_INSTRUCTION,
+            ]
+        )
     if item.get("kind") == DECISION_WORKORDER_KIND:
         return "\n".join(
             [
@@ -4890,6 +6089,15 @@ def action_result_summary(result: dict[str, Any]) -> str:
     if action == "request_worker_result":
         item = result.get("selected_item") or {}
         return f"worker に result JSON の書き出しを依頼しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "request_worker_result_update":
+        item = result.get("selected_item") or {}
+        return f"worker に古い result JSON の更新を依頼しました: {item.get('title') or item.get('id') or '-'}"
+    if action == "operator_approval_dispatch":
+        item = result.get("selected_item") or {}
+        return f"承認済みpackageを worker に渡しました: {item.get('approval_package_title') or item.get('title') or item.get('id') or '-'}"
+    if action == "operator_approval_waiting":
+        item = result.get("selected_item") or {}
+        return f"承認済みpackageは worker 完了待ちです: {item.get('approval_package_title') or item.get('title') or item.get('id') or '-'}"
     if action == "canonical_auto_commit":
         commits = (result.get("auto_commit") or {}).get("commits") or []
         return f"canonical checkout の安全な変更を {len(commits)} 件 commit しました。"
@@ -5111,7 +6319,7 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     item = queue[item_index]
     workorder = build_workorder(item)
     prompt = worker_prompt_for_workorder(item, workorder_path)
-    allow_product_commit = item.get("kind") == "legacy_finding_fix"
+    allow_product_commit = item.get("kind") in {"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND}
     allow_merge_resolution = item.get("kind") == MERGE_RESOLUTION_KIND
     write_json(workorder_path, workorder)
     timeout_seconds = args.timeout_seconds
@@ -5760,6 +6968,12 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
         return f"[route2048自動化] worker結果: {display_name}"
     if action == "worker_cleanup" and item:
         return f"[route2048自動化] worker整理: archive {item.get('applied_count', 0)}件"
+    if action == "operator_approval_dispatch" and item:
+        label = compact_display_fragment(str(item.get("approval_package_title") or item.get("title") or "判断package"), limit=64)
+        return f"[route2048自動化] 承認packageをworkerへ: {label}"
+    if action == "operator_approval_waiting" and item:
+        label = compact_display_fragment(str(item.get("approval_package_title") or item.get("title") or "判断package"), limit=64)
+        return f"[route2048自動化] 承認packageは進行中: {label}"
     if action == "release_candidate" and item:
         return f"[route2048自動化] staging deploy候補: {item.get('source_head', '')[:12]}"
     if action == "release_blocked" and item:
@@ -5834,6 +7048,822 @@ def proposal_issue_summary(proposal: dict[str, Any]) -> str:
     return f"{title} ({owner}, {priority}/{severity})"
 
 
+def state_payload() -> dict[str, Any]:
+    """Read control-plane state as a mutable JSON object."""
+
+    if not STATE_PATH.exists():
+        return {}
+    payload = read_json(STATE_PATH)
+    if not isinstance(payload, dict):
+        raise SystemExit("state.json must be a JSON object")
+    return payload
+
+
+def write_state_payload(payload: dict[str, Any]) -> None:
+    """Write control-plane state with an updated timestamp."""
+
+    payload["updated_at"] = now_iso()
+    write_json(STATE_PATH, payload)
+
+
+def approval_candidate_from_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+    """Return a queue-like candidate for an unqueued approval-gated legacy proposal."""
+
+    candidate = dict(proposal)
+    candidate.update(
+        {
+            "decision_surface": "control_plane",
+            "kind": "legacy_approval_proposal",
+            "needs_user": True,
+            "next_action": "ask_user",
+            "queue_status": "not_queued",
+            "recommendation": "ask_user",
+            "result_status": "approval_required",
+            "status": "approval_required",
+            "source_proposal_id": proposal.get("id", ""),
+        }
+    )
+    enrich_item_worker_routing(candidate)
+    candidate["display_name"] = display_name_for_item(candidate)
+    return candidate
+
+
+def approval_candidate_items(
+    queue: list[dict[str, Any]],
+    unqueued_approval_proposals: list[dict[str, Any]],
+    product_dirty_candidates: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return all operator-decision candidates that should be package summarized."""
+
+    candidates: list[dict[str, Any]] = []
+    for item in queue:
+        if item.get("status") != "needs_user":
+            continue
+        if item.get("approved_package_id") or item.get("operator_decision_status") == "approved":
+            continue
+        routed = enrich_item_worker_routing(dict(item))
+        routed["queue_status"] = item.get("status")
+        candidates.append(routed)
+    candidates.extend(approval_candidate_from_proposal(proposal) for proposal in unqueued_approval_proposals)
+    candidates.extend(product_dirty_candidates or [])
+    return candidates
+
+
+def approval_package_family(item: dict[str, Any]) -> str:
+    """Return the human decision package family for a candidate item."""
+
+    routed = enrich_item_worker_routing(dict(item))
+    text = " ".join(
+        str(value or "")
+        for value in [
+            routed.get("id"),
+            routed.get("title"),
+            routed.get("summary"),
+            routed.get("source_path"),
+            routed.get("result_summary"),
+            routed.get("result_user_message_ja"),
+            " ".join(routed.get("changed_files") or []) if isinstance(routed.get("changed_files"), list) else "",
+        ]
+    ).lower()
+    if "llm_accounting_outbox" in text or "llm accounting outbox" in text or ("accounting" in text and "outbox" in text):
+        return "main/llm-accounting-outbox"
+    if "client/src-tauri" in text or "tauri" in text or "native shell" in text or "android" in text or "ios" in text:
+        return "client/native-shell"
+    if "shared-engine" in text:
+        return "deploy/shared-engine"
+    if str(routed.get("kind") or "") == "staging_release" or str(routed.get("id") or "").startswith("release-staging-"):
+        return "release/staging"
+    if "payment" in text or "billing" in text or "stripe" in text or "plan catalog" in text:
+        return "payments/plan-billing"
+    if "agent_runtime" in text or "agent runtime" in text or "worker_dispatch" in text:
+        return "main/agent-runtime"
+    if "quota" in text or "usage" in text or "entitlement" in text:
+        return "main/quota-usage"
+    lane_key = item_routing_key(routed)
+    if lane_key in APPROVAL_PACKAGE_LABELS:
+        return lane_key
+    if "chat" in text or "artifact" in text:
+        return "main/chat-artifacts"
+    return lane_key
+
+
+def approval_package_title(package_key: str, items: list[dict[str, Any]]) -> str:
+    """Return a concise package title."""
+
+    if package_key in APPROVAL_PACKAGE_LABELS:
+        return APPROVAL_PACKAGE_LABELS[package_key]
+    lane = lane_by_id(str(items[0].get("dispatch_worker_lane") or "")) if items else None
+    if lane and lane.get("label"):
+        return str(lane["label"]).title()
+    return package_key.replace("/", " / ").replace("-", " ")
+
+
+def approval_package_lane(package_key: str, fallback_item: dict[str, Any]) -> dict[str, Any]:
+    """Return the worker lane that should own a package."""
+
+    explicit_lane_id = APPROVAL_PACKAGE_LANE_BY_KEY.get(package_key)
+    if explicit_lane_id:
+        lane = lane_by_id(explicit_lane_id)
+        if lane:
+            return lane
+    for lane in WORKER_LANES:
+        if str(lane.get("conflict_key") or "") == package_key:
+            return lane
+    return select_worker_lane(str(fallback_item.get("dispatch_owner_area") or fallback_item.get("owner_area") or "unknown"), fallback_item)
+
+
+def approval_package_recommendation(items: list[dict[str, Any]]) -> str:
+    """Return a compact operator-facing recommendation for a package."""
+
+    text = " ".join(
+        str(value or "")
+        for item in items
+        for value in [
+            item.get("title"),
+            item.get("summary"),
+            item.get("source_path"),
+            item.get("result_summary"),
+            item.get("result_user_message_ja"),
+            item.get("risk"),
+        ]
+    ).lower()
+    if any(term in text for term in ("db", "migration", "schema", "deploy", "provider", "secret", "auth", "security", "payment", "billing")):
+        return "承認すると専用 worker に範囲限定で続行させます。DB/deploy/provider/secret などは承認範囲外に広がる場合は再停止します。"
+    return "承認すると該当 worker lane にまとめて続行させます。"
+
+
+def approval_package_match_terms(package_key: str, title: str, items: list[dict[str, Any]]) -> list[str]:
+    """Return terms a natural-language operator reply may use to name a package."""
+
+    terms: list[str] = [package_key, package_key.replace("/", " "), title]
+    for item in items:
+        for value in [
+            item.get("id"),
+            item.get("title"),
+            item.get("source_path"),
+            item.get("source_dirty_group"),
+            item.get("dispatch_worker_lane"),
+            item.get("conflict_key"),
+        ]:
+            text = str(value or "").strip()
+            if text:
+                terms.append(text)
+                terms.extend(part for part in re.split(r"[/_.:\s-]+", text) if len(part) >= 5)
+        source_dirty_paths = item.get("source_dirty_paths") if isinstance(item.get("source_dirty_paths"), list) else []
+        for path in source_dirty_paths:
+            text = str(path or "").strip()
+            if text:
+                terms.append(text)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for term in terms:
+        cleaned = re.sub(r"\s+", " ", str(term).lower()).strip()
+        if len(cleaned) < 4 or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        normalized.append(cleaned)
+    return normalized
+
+
+def build_approval_packages(
+    queue: list[dict[str, Any]] | None = None,
+    unqueued_approval_proposals: list[dict[str, Any]] | None = None,
+    product_dirty_candidates: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Group raw human-decision items into compact approval packages."""
+
+    queue = read_queue() if queue is None else queue
+    if unqueued_approval_proposals is None:
+        proposals = build_legacy_import_proposals(read_legacy_findings())
+        unqueued_approval_proposals = [
+            proposal
+            for proposal in proposals
+            if proposal.get("bucket") == "approval_needed" and not proposal_has_queue_item(queue, proposal)
+        ]
+    if product_dirty_candidates is None:
+        product_dirty_candidates = product_worktree_dirty_approval_candidates()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in approval_candidate_items(queue, unqueued_approval_proposals, product_dirty_candidates):
+        grouped.setdefault(approval_package_family(item), []).append(item)
+
+    packages: list[dict[str, Any]] = []
+    for package_key, items in grouped.items():
+        items.sort(key=lambda item: (str(item.get("priority") or "P9"), str(item.get("severity") or ""), str(item.get("id") or "")))
+        first = enrich_item_worker_routing(dict(items[0]))
+        package_lane = approval_package_lane(package_key, first)
+        title = approval_package_title(package_key, items)
+        item_ids = [str(item.get("id") or item.get("source_proposal_id") or "") for item in items if item.get("id") or item.get("source_proposal_id")]
+        source_queue_ids = [
+            str(item.get("id"))
+            for item in items
+            if item.get("kind") not in {"legacy_approval_proposal", PRODUCT_DIRTY_PACKAGE_ITEM_KIND} and item.get("id")
+        ]
+        source_proposal_ids = [str(item.get("source_proposal_id") or item.get("id")) for item in items if item.get("kind") == "legacy_approval_proposal"]
+        source_dirty_groups = [str(item.get("source_dirty_group")) for item in items if item.get("kind") == PRODUCT_DIRTY_PACKAGE_ITEM_KIND and item.get("source_dirty_group")]
+        source_dirty_paths = sorted(
+            {
+                str(path)
+                for item in items
+                if item.get("kind") == PRODUCT_DIRTY_PACKAGE_ITEM_KIND
+                for path in item.get("source_dirty_paths", [])
+                if path
+            }
+        )
+        package_id = f"approval-package-{compact_digest(package_key + '|' + '|'.join(sorted(item_ids)))}"
+        preview_items = [
+            {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "changed_files": item.get("changed_files", []),
+                "source_dirty_group": item.get("source_dirty_group", ""),
+                "source_dirty_paths": item.get("source_dirty_paths", []),
+                "source_path": item.get("source_path"),
+                "status": item.get("result_status") or item.get("status"),
+                "summary": queue_issue_summary(item) if item.get("kind") != "legacy_approval_proposal" else proposal_issue_summary(item),
+                "title": item.get("title") or item.get("id"),
+            }
+            for item in items[:MAX_APPROVAL_PACKAGE_ITEMS]
+        ]
+        packages.append(
+            {
+                "conflict_key": str(package_lane.get("conflict_key") or package_lane.get("id") or item_routing_key(first)),
+                "decision_surface": "control_plane",
+                "dispatch_owner_area": package_lane.get("owner_area"),
+                "dispatch_worker_lane": package_lane.get("id"),
+                "id": package_id,
+                "item_count": len(items),
+                "items": preview_items,
+                "items_omitted": max(0, len(items) - len(preview_items)),
+                "key": package_key,
+                "match_terms": approval_package_match_terms(package_key, title, items),
+                "owner_area": package_lane.get("owner_area"),
+                "recommendation": approval_package_recommendation(items),
+                "source_dirty_groups": source_dirty_groups,
+                "source_dirty_paths": source_dirty_paths,
+                "source_proposal_ids": source_proposal_ids,
+                "source_queue_ids": source_queue_ids,
+                "summary": f"{title}: {len(items)}件を同じ判断単位としてまとめています。",
+                "title": title,
+            }
+        )
+    packages.sort(
+        key=lambda package: (
+            0 if package.get("source_dirty_paths") else 1,
+            -len(package.get("source_dirty_paths") or []),
+            -int(package.get("item_count") or 0),
+            str(package.get("title") or ""),
+        )
+    )
+    for index, package in enumerate(packages, start=1):
+        package["display_index"] = index
+    return packages
+
+
+def operator_thread_ids_from_state() -> list[str]:
+    """Return known control/development thread ids that may contain operator decisions."""
+
+    state = state_payload()
+    control_thread = state.get("control_thread") if isinstance(state.get("control_thread"), dict) else {}
+    ids = [
+        str(control_thread.get("runtime_thread_id") or ""),
+        str(control_thread.get("development_thread_id") or ""),
+        *sorted(PROTECTED_THREAD_IDS),
+    ]
+    return [thread_id for thread_id in dict.fromkeys(ids) if thread_id]
+
+
+def operator_thread_records() -> list[dict[str, Any]]:
+    """Return Codex thread records that are allowed to carry control-plane decisions."""
+
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for thread_id in operator_thread_ids_from_state():
+        record = read_codex_thread_record(thread_id)
+        if record and str(record.get("id") or "") not in seen:
+            records.append(record)
+            seen.add(str(record.get("id") or ""))
+    for record in recent_codex_thread_records(limit=80):
+        thread_id = str(record.get("id") or "")
+        if thread_id in seen:
+            continue
+        title = str(record.get("title") or record.get("preview") or "")
+        if "route2048 / control-plane" in title and "worker:" not in title:
+            records.append(record)
+            seen.add(thread_id)
+    return records
+
+
+def operator_user_messages() -> list[dict[str, Any]]:
+    """Return recent user messages from operator control threads with stable digests."""
+
+    messages: list[dict[str, Any]] = []
+    for record in operator_thread_records():
+        thread_id = str(record.get("id") or "")
+        thread_messages = rollout_messages(record, max_messages=120)
+        for index, message in enumerate(thread_messages):
+            if message.get("role") != "user":
+                continue
+            text = str(message.get("text") or "").strip()
+            if not text:
+                continue
+            digest = compact_digest(f"{thread_id}|{index}|{text}")
+            context = thread_messages[max(0, index - 6) : index + 1]
+            messages.append(
+                {
+                    "context": context,
+                    "digest": digest,
+                    "text": text,
+                    "thread_id": thread_id,
+                }
+            )
+    return messages[-120:]
+
+
+def operator_decision_state() -> dict[str, Any]:
+    """Return persisted operator-decision scan state."""
+
+    state = state_payload()
+    section = state.get("operator_decisions")
+    if not isinstance(section, dict):
+        return {"processed_message_digests": []}
+    if not isinstance(section.get("processed_message_digests"), list):
+        section["processed_message_digests"] = []
+    return section
+
+
+def approval_package_judge_card(package: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact package card for the LLM operator-decision judge."""
+
+    item_cards = []
+    for item in package.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        item_cards.append(
+            {
+                "id": str(item.get("id") or "")[:160],
+                "kind": str(item.get("kind") or "")[:80],
+                "summary": str(item.get("summary") or item.get("title") or item.get("message") or "")[:500],
+            }
+        )
+        if len(item_cards) >= 8:
+            break
+    return {
+        "display_index": package.get("display_index"),
+        "dispatch_worker_lane": package.get("dispatch_worker_lane", ""),
+        "id": str(package.get("id") or ""),
+        "key": str(package.get("key") or ""),
+        "owner_area": str(package.get("owner_area") or ""),
+        "recommendation": str(package.get("recommendation") or "")[:1200],
+        "source_dirty_groups": list(package.get("source_dirty_groups") or [])[:12],
+        "source_dirty_paths": list(package.get("source_dirty_paths") or [])[:24],
+        "source_proposal_ids": list(package.get("source_proposal_ids") or [])[:12],
+        "source_queue_ids": list(package.get("source_queue_ids") or [])[:12],
+        "title": str(package.get("title") or ""),
+        "items": item_cards,
+    }
+
+
+def operator_message_judge_card(message: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact message card with enough context for semantic approval routing."""
+
+    context_cards = []
+    for item in message.get("context") or []:
+        if not isinstance(item, dict):
+            continue
+        context_cards.append(
+            {
+                "role": str(item.get("role") or ""),
+                "text": str(item.get("text") or "")[-1800:],
+            }
+        )
+    return {
+        "context": context_cards[-7:],
+        "digest": str(message.get("digest") or ""),
+        "latest_user_message": str(message.get("text") or "")[-3000:],
+        "thread_id": str(message.get("thread_id") or ""),
+    }
+
+
+def operator_decision_judge_cache_key(messages: list[dict[str, Any]], packages: list[dict[str, Any]]) -> str:
+    """Return a stable cache key for a message/package decision batch."""
+
+    payload = {
+        "messages": [str(message.get("digest") or "") for message in messages],
+        "packages": [
+            {
+                "id": str(package.get("id") or ""),
+                "key": str(package.get("key") or ""),
+                "title": str(package.get("title") or ""),
+            }
+            for package in packages
+        ],
+        "version": OPERATOR_DECISION_JUDGE_VERSION,
+    }
+    return compact_digest(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def cached_operator_decision_judgment(cache_key: str) -> dict[str, Any] | None:
+    """Return a cached LLM judgment for an identical message/package batch."""
+
+    cache = operator_decision_state().get("judge_cache")
+    if not isinstance(cache, dict):
+        return None
+    value = cache.get(cache_key)
+    return value if isinstance(value, dict) else None
+
+
+def record_operator_decision_judgment(cache_key: str, judgment: dict[str, Any]) -> None:
+    """Persist a bounded cache of LLM operator-decision judgments."""
+
+    state = state_payload()
+    section = state.setdefault("operator_decisions", {})
+    cache = section.setdefault("judge_cache", {})
+    if not isinstance(cache, dict):
+        cache = {}
+        section["judge_cache"] = cache
+    cache[cache_key] = {
+        **judgment,
+        "cached_at": now_iso(),
+        "judge_version": OPERATOR_DECISION_JUDGE_VERSION,
+    }
+    if len(cache) > 120:
+        for key in list(cache.keys())[: len(cache) - 120]:
+            del cache[key]
+    write_state_payload(state)
+
+
+def parse_json_object(text: str) -> dict[str, Any] | None:
+    """Parse a JSON object from plain text or a fenced JSON response."""
+
+    candidate = text.strip()
+    if not candidate:
+        return None
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE).strip()
+        candidate = re.sub(r"\s*```$", "", candidate).strip()
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        try:
+            parsed = json.loads(candidate[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def run_operator_decision_llm_judge(messages: list[dict[str, Any]], packages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Ask Codex to classify operator intent from context and current packages."""
+
+    codex_path = shutil.which("codex")
+    if not codex_path:
+        return {
+            "action": "no_decision",
+            "confidence": 0,
+            "message_digest": "",
+            "package_id": "",
+            "operator_message_summary_ja": "",
+            "reason_ja": "codex CLI が見つからないため、LLM 判定を実行できませんでした。",
+        }
+
+    prompt_payload = {
+        "approval_packages": [approval_package_judge_card(package) for package in packages[:24]],
+        "decision_policy": {
+            "approve_package": "Use only when the operator clearly authorizes exactly one current package, either directly or from the local conversation context.",
+            "ask_clarification": "Use when the operator seems willing to proceed but the target package is ambiguous.",
+            "hold": "Use when the operator asks to stop, postpone, reject, or not edit.",
+            "no_decision": "Use for questions, status requests, discussion, or messages that do not authorize a package.",
+        },
+        "messages_newest_first": [operator_message_judge_card(message) for message in messages],
+        "safety_rules": [
+            "Never infer approval from silence.",
+            "Do not approve more than one package.",
+            "Do not invent package ids.",
+            "If the package target is not exactly one of approval_packages, return ask_clarification or no_decision.",
+            "The code will enforce workorder safety; your job is only semantic intent and target selection.",
+        ],
+    }
+    prompt = (
+        "You are the semantic operator-decision judge for the route2048 automation control plane.\n"
+        "Inspect messages_newest_first and choose the newest message that clearly approves exactly one approval package.\n"
+        "Ignore newer messages that are implementation requests, status questions, complaints, pasted logs, or other meta discussion "
+        "when they do not approve a current package. Return no_decision only when no message in the batch approves a package.\n"
+        "Return only JSON matching the provided schema. Do not write prose outside JSON.\n\n"
+        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n"
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".schema.json", delete=False) as schema_file:
+        json.dump(OPERATOR_DECISION_JUDGE_SCHEMA, schema_file, ensure_ascii=False)
+        schema_path = schema_file.name
+    output_path = ""
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as output_file:
+            output_path = output_file.name
+        completed = subprocess.run(
+            [
+                codex_path,
+                "exec",
+                "-C",
+                str(AUTOMATION_ROOT),
+                "-s",
+                "read-only",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--output-schema",
+                schema_path,
+                "--output-last-message",
+                output_path,
+                "-",
+            ],
+            cwd=WORKSPACE_ROOT,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=OPERATOR_DECISION_JUDGE_TIMEOUT_SECONDS,
+            check=False,
+        )
+        output_text = ""
+        if output_path:
+            try:
+                output_text = Path(output_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                output_text = ""
+        parsed = parse_json_object(output_text) or parse_json_object(completed.stdout) or parse_json_object(completed.stderr)
+        if completed.returncode != 0 or not parsed:
+            tail = (completed.stdout + completed.stderr)[-800:]
+            return {
+                "action": "no_decision",
+                "confidence": 0,
+                "message_digest": "",
+                "package_id": "",
+                "operator_message_summary_ja": "",
+                "reason_ja": f"LLM 判定が JSON を返せませんでした: {tail}",
+            }
+        return parsed
+    except subprocess.TimeoutExpired:
+        return {
+            "action": "no_decision",
+            "confidence": 0,
+            "message_digest": "",
+            "package_id": "",
+            "operator_message_summary_ja": "",
+            "reason_ja": "LLM 判定がタイムアウトしました。",
+        }
+    finally:
+        Path(schema_path).unlink(missing_ok=True)
+        if output_path:
+            Path(output_path).unlink(missing_ok=True)
+
+
+def judge_operator_approval_messages(
+    messages: list[dict[str, Any]],
+    packages: list[dict[str, Any]],
+    *,
+    persist_judgment: bool,
+) -> dict[str, Any]:
+    """Return the semantic LLM judgment for recent operator messages."""
+
+    cache_key = operator_decision_judge_cache_key(messages, packages)
+    cached = cached_operator_decision_judgment(cache_key)
+    if cached:
+        return cached
+    judgment = run_operator_decision_llm_judge(messages, packages)
+    if persist_judgment:
+        record_operator_decision_judgment(cache_key, judgment)
+    return judgment
+
+
+def next_operator_approval_decision(
+    packages: list[dict[str, Any]],
+    *,
+    persist_judgment: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]] | tuple[None, None]:
+    """Return the first unprocessed LLM-classified package approval."""
+
+    processed = set(str(value) for value in operator_decision_state().get("processed_message_digests", []))
+    messages = [message for message in reversed(operator_user_messages()) if message["digest"] not in processed]
+    messages = messages[:OPERATOR_DECISION_JUDGE_MAX_MESSAGES]
+    if not messages or not packages:
+        return None, None
+
+    packages_by_id = {str(package["id"]): package for package in packages}
+    messages_by_digest = {str(message["digest"]): message for message in messages}
+    judgment = judge_operator_approval_messages(messages, packages, persist_judgment=persist_judgment)
+    if str(judgment.get("action") or "") != "approve_package":
+        return None, None
+    try:
+        confidence = float(judgment.get("confidence") or 0)
+    except (TypeError, ValueError):
+        return None, None
+    if confidence < OPERATOR_DECISION_CONFIDENCE_MIN:
+        return None, None
+    package = packages_by_id.get(str(judgment.get("package_id") or ""))
+    message = messages_by_digest.get(str(judgment.get("message_digest") or ""))
+    if not package or not message:
+        return None, None
+    return (
+        {
+            "approved_at": now_iso(),
+            "confidence": confidence,
+            "judge_reason_ja": str(judgment.get("reason_ja") or "")[:1200],
+            "judge_version": OPERATOR_DECISION_JUDGE_VERSION,
+            "message": str(message.get("text") or "")[-2000:],
+            "message_digest": message["digest"],
+            "operator_message_summary_ja": str(judgment.get("operator_message_summary_ja") or "")[:600],
+            "package_id": package["id"],
+            "package_key": package["key"],
+            "thread_id": message["thread_id"],
+            "type": "approve_package",
+        },
+        package,
+    )
+
+
+def record_operator_decision(decision: dict[str, Any], package: dict[str, Any], workorder_id: str) -> None:
+    """Persist an operator decision in state and approvals.json."""
+
+    state = state_payload()
+    section = state.setdefault("operator_decisions", {})
+    processed = [str(value) for value in section.get("processed_message_digests", []) if value]
+    if decision["message_digest"] not in processed:
+        processed.append(decision["message_digest"])
+    section["processed_message_digests"] = processed[-300:]
+    section["last_decision"] = {
+        **decision,
+        "package_title": package.get("title"),
+        "source_dirty_groups": package.get("source_dirty_groups", []),
+        "source_dirty_paths": package.get("source_dirty_paths", []),
+        "source_proposal_ids": package.get("source_proposal_ids", []),
+        "source_queue_ids": package.get("source_queue_ids", []),
+        "workorder_id": workorder_id,
+    }
+    section["last_decision_at"] = decision["approved_at"]
+    write_state_payload(state)
+
+    approvals = read_approvals()
+    package_approvals = approvals.setdefault("operator_package_approvals", [])
+    if not isinstance(package_approvals, list):
+        raise SystemExit("approvals.json field `operator_package_approvals` must be a list when present")
+    if not any(entry.get("message_digest") == decision["message_digest"] for entry in package_approvals if isinstance(entry, dict)):
+        package_approvals.append(
+            {
+                **decision,
+                "package_title": package.get("title"),
+                "source_dirty_groups": package.get("source_dirty_groups", []),
+                "source_dirty_paths": package.get("source_dirty_paths", []),
+                "source_proposal_ids": package.get("source_proposal_ids", []),
+                "source_queue_ids": package.get("source_queue_ids", []),
+                "workorder_id": workorder_id,
+            }
+        )
+    write_json(APPROVALS_PATH, approvals)
+
+
+def approval_package_pending_is_shadowed(queue: list[dict[str, Any]], item: dict[str, Any]) -> bool:
+    """Return whether an older pending approval package is superseded by active same-scope work."""
+
+    if item.get("kind") != APPROVAL_PACKAGE_WORKORDER_KIND or item.get("status") != "pending":
+        return False
+    package_key = str(item.get("approval_package_key") or "")
+    if not package_key:
+        return False
+    item_id = str(item.get("id") or "")
+    for other in queue:
+        if other.get("kind") != APPROVAL_PACKAGE_WORKORDER_KIND:
+            continue
+        if str(other.get("id") or "") == item_id:
+            continue
+        if str(other.get("approval_package_key") or "") != package_key:
+            continue
+        if other.get("status") not in CLOSED_QUEUE_STATUSES and other.get("status") != "pending":
+            return True
+    return False
+
+
+def approval_package_workorder_exists(queue: list[dict[str, Any]], package_id: str, package_key: str = "") -> dict[str, Any] | None:
+    """Return an existing active approval-package workorder for a package."""
+
+    same_key_active: dict[str, Any] | None = None
+    for item in queue:
+        if item.get("kind") != APPROVAL_PACKAGE_WORKORDER_KIND or item.get("status") in CLOSED_QUEUE_STATUSES:
+            continue
+        if item.get("approval_package_id") == package_id:
+            return item
+        if package_key and item.get("approval_package_key") == package_key and item.get("status") != "pending" and same_key_active is None:
+            same_key_active = item
+    return same_key_active
+
+
+def queue_item_from_approval_package(package: dict[str, Any], decision: dict[str, Any]) -> dict[str, Any]:
+    """Create a worker workorder from an approved operator package."""
+
+    timestamp = now_iso()
+    item_id = f"approved-{package['id']}-{decision['message_digest']}"
+    item = {
+        "approval": decision,
+        "approval_package_id": package["id"],
+        "approval_package_items": package.get("items", []),
+        "approval_package_key": package["key"],
+        "approval_package_recommendation": package.get("recommendation", ""),
+        "approval_package_title": package["title"],
+        "attempts": 0,
+        "created_at": timestamp,
+        "decision_surface": "control_plane",
+        "dispatch_owner_area": package["dispatch_owner_area"],
+        "dispatch_worker_lane": package["dispatch_worker_lane"],
+        "id": item_id,
+        "kind": APPROVAL_PACKAGE_WORKORDER_KIND,
+        "owner_area": package["owner_area"],
+        "source_dirty_groups": package.get("source_dirty_groups", []),
+        "source_dirty_paths": package.get("source_dirty_paths", []),
+        "source_proposal_ids": package.get("source_proposal_ids", []),
+        "source_queue_ids": package.get("source_queue_ids", []),
+        "status": "pending",
+        "summary": f"Operator approved package `{package['title']}` from the control-plane thread.",
+        "title": f"Approved package: {package['title']}",
+        "updated_at": timestamp,
+    }
+    enrich_item_worker_routing(item)
+    item["display_name"] = display_name_for_item(item)
+    return item
+
+
+def apply_operator_approval_to_source_items(queue: list[dict[str, Any]], package: dict[str, Any], decision: dict[str, Any], workorder_id: str) -> bool:
+    """Mark source queue items as approved so their waiting worker can be reused."""
+
+    changed = False
+    source_queue_ids = set(str(value) for value in package.get("source_queue_ids", []) if value)
+    timestamp = now_iso()
+    for item in queue:
+        if str(item.get("id") or "") not in source_queue_ids:
+            continue
+        before = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        item["approved_at"] = decision["approved_at"]
+        item["approved_by"] = "control-plane-thread"
+        item["approved_package_id"] = package["id"]
+        item["approved_package_workorder_id"] = workorder_id
+        item["needs_user"] = False
+        item["operator_decision_status"] = "approved"
+        item["operator_decision_thread_id"] = decision["thread_id"]
+        item["status"] = "approved_by_operator"
+        item["updated_at"] = timestamp
+        changed = before != json.dumps(item, ensure_ascii=False, sort_keys=True) or changed
+    return changed
+
+
+def dispatch_operator_approval_package(args: argparse.Namespace, decision: dict[str, Any], package: dict[str, Any]) -> dict[str, Any]:
+    """Queue and dispatch a worker turn for an approved package."""
+
+    queue = read_queue()
+    existing = approval_package_workorder_exists(queue, str(package["id"]), str(package.get("key") or ""))
+    if existing:
+        if existing.get("status") == "pending":
+            return dispatch_queue_item(
+                existing,
+                args,
+                action="operator_approval_dispatch",
+                notes=["Dispatched an existing operator-approved package workorder."],
+            )
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "operator_approval_waiting",
+            "selected_item": existing,
+            "operator_decision": decision,
+            "reason": f"approval package workorder is already {existing.get('status')}",
+        }
+
+    item = queue_item_from_approval_package(package, decision)
+    if args.dry_run:
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "operator_approval_dispatch",
+            "operator_decision": decision,
+            "selected_item": item,
+            "workorder_path": workspace_relative(workorder_path_for(item)),
+            "worker_prompt_sha256_16": compact_digest(worker_prompt_for_workorder(item, workorder_path_for(item))),
+        }
+
+    queue.append(item)
+    source_changed = apply_operator_approval_to_source_items(queue, package, decision, item["id"])
+    workers = load_workers()
+    workers_changed = reconcile_worker_waiting_state(queue, workers)
+    write_queue(queue)
+    if source_changed or workers_changed:
+        write_json(WORKERS_PATH, workers)
+    record_operator_decision(decision, package, item["id"])
+    return dispatch_queue_item(
+        item,
+        args,
+        action="operator_approval_dispatch",
+        notes=["Queued and dispatched an operator-approved package from the control-plane thread."],
+    )
+
+
 def multi_action_is_idle_digest(action: str, item: dict[str, Any] | None) -> bool:
     """Return whether a multi-action notification is only a status/digest reminder."""
 
@@ -5862,6 +7892,9 @@ def build_control_plane_digest() -> dict[str, Any]:
     routed_active_discoveries = [enrich_item_worker_routing(dict(item)) for item in active_discoveries]
     approval_proposals = [proposal for proposal in proposals if proposal.get("bucket") == "approval_needed"]
     unqueued_approval_proposals = [proposal for proposal in approval_proposals if not proposal_has_queue_item(queue, proposal)]
+    product_auto_status = product_worktree_auto_commit_status()
+    product_dirty_candidates = product_worktree_dirty_approval_candidates(product_auto_status)
+    approval_packages = build_approval_packages(queue, unqueued_approval_proposals, product_dirty_candidates)
     decision_workorders = [item for item in queue if item.get("kind") == DECISION_WORKORDER_KIND]
     dispatchable_proposals = [
         proposal
@@ -5875,6 +7908,8 @@ def build_control_plane_digest() -> dict[str, Any]:
     ]
     fix_candidates = reviewed_fix_candidates(queue, edit_excluded_routing_keys)
     next_discovery = next_discovery_candidate(queue, read_excluded_routing_keys)
+    product_status = product_worktree_status()
+    product_summary = product_worktree_digest_summary(product_status, product_auto_status)
     running_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == "running"]
     waiting_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]
     discovery_finding_count = len(
@@ -5894,6 +7929,8 @@ def build_control_plane_digest() -> dict[str, Any]:
             "safe_fix_candidates_unblocked": len(fix_candidates),
             "approval_needed_legacy": len(unqueued_approval_proposals),
             "approval_needed_legacy_total": len(approval_proposals),
+            "approval_packages": len(approval_packages),
+            "product_dirty_approval_groups": len(product_dirty_candidates),
             "decision_workorders": len(decision_workorders),
             "dispatchable_legacy_unqueued": len(dispatchable_proposals),
             "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
@@ -5946,6 +7983,8 @@ def build_control_plane_digest() -> dict[str, Any]:
             }
             for proposal in unqueued_approval_proposals
         ],
+        "approval_packages": approval_packages,
+        "product_dirty_approval_candidates": product_dirty_candidates,
         "dispatchable_legacy_unqueued": [
             {
                 "id": proposal.get("id"),
@@ -5978,6 +8017,7 @@ def build_control_plane_digest() -> dict[str, Any]:
             }
             for item in fix_candidates
         ],
+        "product_worktree": product_summary,
         "close_candidates": [
             {
                 "id": item.get("id"),
@@ -6013,6 +8053,67 @@ def build_control_plane_digest() -> dict[str, Any]:
     }
     digest["operator_inbox"] = build_operator_inbox(digest)
     return digest
+
+
+def product_worktree_digest_summary(status: dict[str, Any], auto_status: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return a compact operator-facing product worktree status."""
+
+    action = product_sync_action(status) or "none"
+    auto_status = auto_status or {}
+    blockers = [str(blocker) for blocker in status.get("control_blockers") or status.get("blockers") or [] if blocker]
+    product_dirty_files = list(status.get("product_dirty_files") or [])
+    canonical_dirty_files = list(status.get("canonical_dirty_files") or [])
+    integration_paths = list(status.get("integration_paths") or [])
+    dirty_groups = sorted({str(entry.get("group")) for entry in auto_status.get("blocked_entries") or [] if entry.get("group")})
+    dirty_group_suffix = f" 要判断グループ: {', '.join(dirty_groups)}。" if dirty_groups else ""
+    if action == "product_worktree_sync_blocked":
+        reason = blockers[0] if blockers else "unknown blocker"
+        message = (
+            "automation product worktree の同期が止まっています。"
+            f"主な理由: {reason}。"
+            f"worktree dirty {len(product_dirty_files)}件、canonical dirty {len(canonical_dirty_files)}件。"
+            f"{dirty_group_suffix}"
+            "この状態では worktree の最新化、統合、staging deploy 判定が先に進みにくくなります。"
+        )
+    elif action == "product_worktree_merge_resolution":
+        message = (
+            "automation product worktree の変更を develop に統合する前に conflict 確認が必要です。"
+            f"統合対象 {len(integration_paths)}件、worktree dirty {len(product_dirty_files)}件。"
+        )
+    elif action == "product_worktree_integrate":
+        message = (
+            "automation product worktree の commit を develop に統合できる候補があります。"
+            f"統合対象 {len(integration_paths)}件。"
+        )
+    elif action == "product_worktree_sync":
+        message = (
+            "automation product worktree を canonical develop に追従させる同期候補があります。"
+            f"develop との差分 source_ahead={status.get('source_ahead', 0)}。"
+        )
+    else:
+        message = "automation product worktree は、この digest 上では次の同期ブロッカーになっていません。"
+    return {
+        "action": action,
+        "blocked": bool(status.get("blocked")),
+        "needs_attention": bool(status.get("needs_attention")),
+        "message": message,
+        "source_branch": status.get("source_branch", ""),
+        "product_branch": status.get("product_branch", ""),
+        "canonical_head": status.get("canonical_head", ""),
+        "product_head": status.get("product_head", ""),
+        "source_ahead": int(status.get("source_ahead") or 0),
+        "product_ahead": int(status.get("product_ahead") or 0),
+        "blockers": blockers[:8],
+        "integration_blockers": list(status.get("integration_blockers") or [])[:8],
+        "product_dirty_count": len(product_dirty_files),
+        "canonical_dirty_count": len(canonical_dirty_files),
+        "integration_path_count": len(integration_paths),
+        "dirty_approval_group_count": len(dirty_groups),
+        "dirty_approval_groups": dirty_groups,
+        "product_dirty_examples": product_dirty_files[:8],
+        "canonical_dirty_examples": canonical_dirty_files[:8],
+        "integration_path_examples": integration_paths[:8],
+    }
 
 
 def operator_category_for_waiting_item(item: dict[str, Any]) -> str:
@@ -6069,14 +8170,58 @@ def operator_card_from_item(item: dict[str, Any], *, category: str, autonomous: 
     }
 
 
+def operator_card_from_package(package: dict[str, Any]) -> dict[str, Any]:
+    """Return one compact operator card for an approval package."""
+
+    items = package.get("items") if isinstance(package.get("items"), list) else []
+    sample = "; ".join(str(item.get("title") or item.get("id") or "") for item in items[:3] if isinstance(item, dict))
+    omitted = int(package.get("items_omitted") or 0)
+    if omitted:
+        sample = f"{sample}; 他 {omitted}件" if sample else f"他 {omitted}件"
+    message = f"{package.get('item_count', 0)}件をまとめています。{package.get('recommendation', '')}"
+    dirty_paths = package.get("source_dirty_paths") if isinstance(package.get("source_dirty_paths"), list) else []
+    if dirty_paths:
+        message = f"{message} product worktree 未コミット {len(dirty_paths)}件を含みます。"
+    if sample:
+        message = f"{message} 主な中身: {sample}"
+    return {
+        "area": package.get("dispatch_worker_lane") or package.get("owner_area") or "unknown",
+        "category": "判断パッケージ",
+        "decision_surface": "control_plane",
+        "display_index": package.get("display_index"),
+        "id": package.get("id"),
+        "item_count": package.get("item_count"),
+        "message": short_human_text(message, limit=360),
+        "package_key": package.get("key"),
+        "source_proposal_ids": package.get("source_proposal_ids", []),
+        "source_queue_ids": package.get("source_queue_ids", []),
+        "source_dirty_groups": package.get("source_dirty_groups", []),
+        "source_dirty_paths": dirty_paths,
+        "status": "needs_user",
+        "suggested_reply": f"{package.get('title')} を進めて、のようにこの control-plane スレッドへ自然文で返してください。",
+        "title": package.get("title"),
+        "worker_thread_archived": False,
+    }
+
+
 def next_autonomous_step_from_digest(digest: dict[str, Any]) -> str:
     """Return the next likely autonomous action in plain Japanese."""
 
     counts = digest.get("counts") or {}
+    product_worktree = digest.get("product_worktree") or {}
+    product_action = str(product_worktree.get("action") or "")
     if int(counts.get("unsynced_worker_results", 0)):
         return "完了済み worker result を queue に取り込み、修正候補か判断待ちかを仕分けます。"
     if int(counts.get("safe_fix_candidates_unblocked", 0)):
         return "安全に扱える修正候補を fix worker に渡します。"
+    if product_action == "product_worktree_sync_blocked":
+        return "automation product worktree の未コミット変更が同期を止めているため、まずそこを整理する必要があります。"
+    if product_action == "product_worktree_merge_resolution":
+        return "automation product worktree の統合 conflict を専用 worker に確認させます。"
+    if product_action == "product_worktree_integrate":
+        return "automation product worktree の commit を develop へ統合します。"
+    if product_action == "product_worktree_sync":
+        return "automation product worktree を canonical develop の最新状態に同期します。"
     if int(counts.get("close_candidates", 0)):
         return "閉じられそうな古い項目を整理し、再利用できる worker を戻します。"
     next_discovery = digest.get("next_discovery")
@@ -6087,11 +8232,41 @@ def next_autonomous_step_from_digest(digest: dict[str, Any]) -> str:
     return "現時点では新しく自動実行できる作業はありません。次回 heartbeat で再確認します。"
 
 
+def product_worktree_operator_card(summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a compact operator card when product worktree state blocks progress."""
+
+    action = str(summary.get("action") or "")
+    if action not in {
+        "product_worktree_sync_blocked",
+        "product_worktree_merge_resolution",
+        "product_worktree_integrate",
+        "product_worktree_sync",
+    }:
+        return None
+    category = "進行ブロッカー" if action == "product_worktree_sync_blocked" else "自動同期候補"
+    if action == "product_worktree_sync_blocked":
+        suggested = "下の判断 package から該当 change-set を選んで進めると、専用 worker が commit 可能部分と保留部分に分けます。"
+    else:
+        suggested = "返信不要です。次回以降の heartbeat が自動で次の処理へ進めます。"
+    return {
+        "area": "control-plane",
+        "category": category,
+        "decision_surface": "control_plane",
+        "id": f"product-worktree-{action}",
+        "message": short_human_text(str(summary.get("message") or ""), limit=360),
+        "status": "blocked" if action == "product_worktree_sync_blocked" else "pending",
+        "suggested_reply": suggested,
+        "title": "Automation product worktree",
+        "worker_thread_archived": False,
+    }
+
+
 def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
     """Build the compact operator inbox shown in Codex App JSON output."""
 
     waiting_items = list(digest.get("waiting_queue_items") or [])
     safe_items = list(digest.get("safe_fix_candidates") or [])
+    approval_packages = list(digest.get("approval_packages") or [])
     new_findings = [
         item
         for item in waiting_items
@@ -6102,8 +8277,13 @@ def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
         for item in waiting_items
         if item not in new_findings
     ]
+    product_card = product_worktree_operator_card(digest.get("product_worktree") or {})
+    system_blockers = [product_card] if product_card and product_card.get("category") == "進行ブロッカー" else []
+    system_actions = [product_card] if product_card and product_card.get("category") != "進行ブロッカー" else []
     return {
         "next_autonomous_step": next_autonomous_step_from_digest(digest),
+        "system_blockers": system_blockers,
+        "system_actions": system_actions,
         "new_findings": [
             operator_card_from_item(item, category="新規発見")
             for item in new_findings[:6]
@@ -6112,10 +8292,15 @@ def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
             operator_card_from_item(item, category="自動修正候補", autonomous=True)
             for item in safe_items[:6]
         ],
-        "operator_attention": [
-            operator_card_from_item(item, category=operator_category_for_waiting_item(item))
-            for item in attention_items[:8]
+        "approval_packages": [
+            operator_card_from_package(package)
+            for package in approval_packages[:8]
         ],
+        "operator_attention": [
+            operator_card_from_package(package)
+            for package in approval_packages[:8]
+        ],
+        "raw_operator_attention_omitted": max(0, len(attention_items) - 8),
         "close_candidates": [
             operator_card_from_item(item, category="閉じる候補", autonomous=True)
             for item in (digest.get("close_candidates") or [])[:6]
@@ -6127,19 +8312,28 @@ def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
     """Return stable digest fields for notification dedupe."""
 
     counts = digest.get("counts") or {}
+    product_worktree = digest.get("product_worktree") or {}
     waiting_ids = [str(item.get("id") or "") for item in digest.get("waiting_queue_items", [])]
     approval_ids = [str(item.get("id") or "") for item in digest.get("approval_needed_proposals", [])[:12]]
+    package_ids = [str(item.get("id") or "") for item in digest.get("approval_packages", [])[:12]]
     next_discovery = digest.get("next_discovery") or {}
     return [
         str(counts.get("waiting_queue_items", 0)),
         str(counts.get("unsynced_worker_results", 0)),
         str(counts.get("safe_fix_candidates_unblocked", 0)),
         str(counts.get("approval_needed_legacy", 0)),
+        str(counts.get("approval_packages", 0)),
+        str(counts.get("product_dirty_approval_groups", 0)),
         str(counts.get("dispatchable_legacy_unqueued", 0)),
         str(counts.get("active_discoveries", 0)),
+        str(product_worktree.get("action", "")),
+        str(product_worktree.get("product_dirty_count", "")),
+        str(product_worktree.get("source_ahead", "")),
+        str(product_worktree.get("product_ahead", "")),
         str(next_discovery.get("id", "")),
         *waiting_ids,
         *approval_ids,
+        *package_ids,
     ]
 
 
@@ -6164,21 +8358,28 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
         (
             f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
             f" / legacy承認待ち: {counts.get('approval_needed_legacy', 0)}件"
+            f" / 判断package: {counts.get('approval_packages', 0)}件"
+            f" / product dirty要判断group: {counts.get('product_dirty_approval_groups', 0)}件"
             f" / 判断用worker化済み: {counts.get('decision_workorders', 0)}件"
             f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
         ),
         f"- 新規探索の次候補: {(digest.get('next_discovery') or {}).get('title') or 'なし'}",
         f"- 次に自動で進むこと: {inbox.get('next_autonomous_step')}",
         "",
-        "### Worker確認済みの判断待ち",
-        "",
     ]
-    waiting_items = digest.get("waiting_queue_items", [])
-    if waiting_items:
-        for item in waiting_items[:item_limit]:
-            lines.append(f"- {item['summary']}")
-        if len(waiting_items) > item_limit:
-            lines.append(f"- ...他 {len(waiting_items) - item_limit} 件")
+    system_cards = list(inbox.get("system_blockers") or []) + list(inbox.get("system_actions") or [])
+    if system_cards:
+        lines.extend(["### いま詰まっていること / 同期状態", ""])
+        for item in system_cards[:item_limit]:
+            lines.append(f"- {item['title']}: {item['message']}")
+        lines.append("")
+    lines.extend(["### 判断パッケージ", ""])
+    approval_packages = digest.get("approval_packages", [])
+    if approval_packages:
+        for package in approval_packages[:item_limit]:
+            lines.append(f"- {package.get('display_index')}. {package['title']}: {package.get('item_count', 0)}件 / {package.get('recommendation', '')}")
+        if len(approval_packages) > item_limit:
+            lines.append(f"- ...他 {len(approval_packages) - item_limit} package")
     else:
         lines.append("- なし")
     fix_items = digest.get("safe_fix_candidates", [])
@@ -6233,11 +8434,17 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
             f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
             f"worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
+            f"判断package {counts.get('approval_packages', 0)}件、"
+            f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"判断用worker化済み {counts.get('decision_workorders', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
         )
     ]
     lines.append(f"次に自動で進むこと: {inbox.get('next_autonomous_step')}")
+    system_cards = list(inbox.get("system_blockers") or []) + list(inbox.get("system_actions") or [])
+    if system_cards:
+        lines.append("いま詰まっていること:")
+        lines.extend(f"- {item['title']}: {item['message']}" for item in system_cards[:item_limit])
     fix_items = inbox.get("safe_fix_candidates", [])
     if fix_items:
         lines.append("自動修正に回せる主な候補:")
@@ -6246,10 +8453,10 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
     if new_findings:
         lines.append("新しく見つかった主な問題:")
         lines.extend(f"- {item['title']}: {item['message']}" for item in new_findings[:item_limit])
-    attention_items = inbox.get("operator_attention", [])
-    if attention_items:
-        lines.append("Codex Appで判断しやすい主な項目:")
-        lines.extend(f"- {item['category']} / {item['title']}: {item['message']}" for item in attention_items[:item_limit])
+    approval_packages = inbox.get("approval_packages", [])
+    if approval_packages:
+        lines.append("Codex Appで判断しやすい主なpackage:")
+        lines.extend(f"- {item.get('display_index')}. {item['title']}: {item['message']}" for item in approval_packages[:item_limit])
     next_discovery = digest.get("next_discovery")
     if next_discovery:
         lines.append(f"次に起動できる新規探索: {next_discovery['title']} ({next_discovery['owner_area']})")
@@ -6275,10 +8482,24 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
             f"新規発見 {counts.get('new_discovery_findings', 0)}件、"
             f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
             f"判断待ち {counts.get('waiting_queue_items', 0)}件、"
+            f"判断package {counts.get('approval_packages', 0)}件、"
+            f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"実行中 worker {counts.get('running_workers', 0)}件。"
         ),
         f"次に自動で進むこと: {inbox.get('next_autonomous_step')}",
     ]
+
+    system_blockers = inbox.get("system_blockers") or []
+    system_actions = inbox.get("system_actions") or []
+    if system_blockers:
+        lines.extend(["", "いま詰まっていること:"])
+        for item in system_blockers[:3]:
+            lines.append(f"- {item['title']}: {item['message']}")
+            lines.append(f"  次の判断: {item['suggested_reply']}")
+    elif system_actions:
+        lines.extend(["", "次の同期/統合候補:"])
+        for item in system_actions[:3]:
+            lines.append(f"- {item['title']}: {item['message']}")
 
     fix_items = inbox.get("safe_fix_candidates") or []
     if fix_items:
@@ -6293,15 +8514,14 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
             session = f" / thread {item['session_id']}" if item.get("session_id") else ""
             lines.append(f"- {item['title']}{session}: {item['message']}")
 
-    attention_items = inbox.get("operator_attention") or []
-    if attention_items:
-        lines.extend(["", "あなたの判断があると進む項目:"])
-        for item in attention_items[:3]:
-            session = f" / thread {item['session_id']}" if item.get("session_id") else ""
-            lines.append(f"- {item['category']} / {item['title']}{session}: {item['message']}")
+    approval_packages = inbox.get("approval_packages") or []
+    if approval_packages:
+        lines.extend(["", "あなたの判断があると進むpackage:"])
+        for item in approval_packages[:4]:
+            lines.append(f"- {item.get('display_index')}. {item['title']}: {item['message']}")
             lines.append(f"  返信の目安: {item['suggested_reply']}")
 
-    if not fix_items and not new_findings and not attention_items:
+    if not fix_items and not new_findings and not approval_packages:
         lines.extend(["", "今すぐ人間が見るべき項目はありません。"])
 
     return "\n".join(lines)
@@ -6368,8 +8588,10 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 release_count += 1
             elif result_action == "worker_sync":
                 result_count += len((result.get("sync") or {}).get("synced") or [])
-            elif result_action == "request_worker_result":
+            elif result_action in {"request_worker_result", "request_worker_result_update"}:
                 result_request_count += 1
+            elif result_action == "operator_approval_dispatch":
+                dispatch_count += 1
             elif result_action == "worker_cleanup":
                 cleanup_count += int(result.get("applied_count") or 0)
             elif result_action in {"canonical_auto_commit", "product_worktree_auto_commit"}:
@@ -6380,7 +8602,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         if result_count:
             parts.append(f"worker result {result_count} 件の取り込み")
         if result_request_count:
-            parts.append(f"不足している result JSON を {result_request_count} 件依頼")
+            parts.append(f"不足または古い result JSON を {result_request_count} 件依頼")
         if cleanup_count:
             parts.append(f"終了済み worker thread を {cleanup_count} 件整理")
         if commit_count:
@@ -6436,6 +8658,16 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             f"今回見つかった archive 候補は {candidates} 件です。"
             "判断待ちや実行中の thread は残しています。"
         )
+    if action == "operator_approval_dispatch" and item:
+        return (
+            f"control-plane スレッドで承認された {item.get('approval_package_title') or item.get('title') or '判断package'} を、"
+            "該当 worker に続行依頼しました。worker は承認された範囲だけを扱い、範囲外に広がる場合は再度止まります。"
+        )
+    if action == "operator_approval_waiting" and item:
+        return (
+            f"{item.get('approval_package_title') or item.get('title') or '判断package'} は、すでに worker に渡されています。"
+            "次回 heartbeat で result を回収します。"
+        )
     if action == "product_worktree_sync_blocked" and item:
         blockers = item.get("blockers") or []
         detail = f" 理由は {str(blockers[0])} です。" if blockers else ""
@@ -6472,6 +8704,11 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 f"前回の {title} について、worker の result JSON がまだ見つからなかったため、"
                 "同じ worker に結果の書き出しだけを依頼しました。"
             )
+        if action == "request_worker_result_update":
+            return (
+                f"{title} は会話上は完了していそうですが、result JSON が古いままでした。"
+                "同じ worker thread に、実際の完了内容に合わせて result JSON を更新するよう依頼しました。"
+            )
         if action == "dispatch_release":
             return (
                 "staging deploy の作業を release worker に渡しました。"
@@ -6493,7 +8730,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "queue_and_dispatch_decision", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "release_candidate", "release_blocked", "multi_action"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "queue_and_dispatch_decision", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "request_worker_result_update", "release_candidate", "release_blocked", "multi_action"}
             else "詳しい状態は Codex App の表示と JSON 状態に残しています。"
         )
         sections = [operator_message]
@@ -6596,6 +8833,18 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
                 message,
                 runtime_reference_line(report),
                 decision_note,
+            ]
+        )
+    if action in {"operator_approval_dispatch", "operator_approval_waiting"} and item:
+        package_title = str(item.get("approval_package_title") or item.get("title") or "判断package")
+        source_count = len(item.get("source_queue_ids") or []) + len(item.get("source_proposal_ids") or [])
+        state_line = "該当 worker に続行依頼しました。" if action == "operator_approval_dispatch" else "すでに worker に渡されており、完了待ちです。"
+        return "\n\n".join(
+            [
+                f"control-plane スレッドの承認を受けて、{package_title} を処理対象にしました。",
+                f"{source_count} 件を同じ判断単位として扱います。{state_line}",
+                "worker は承認された package の範囲だけを扱い、範囲外に広がる場合は再度止まります。",
+                runtime_reference_line(report),
             ]
         )
     if action == "release_candidate" and item:
@@ -6880,6 +9129,9 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
                 "report_path": workspace_relative(report),
                 "selected_item": cleanup_item,
             }
+        result_update = semantic_result_update_evaluation(cleanup_payload.get("evaluations", []))
+        if result_update:
+            return request_worker_result_update(result_update, args)
     item = dispatched_without_result_item(queue)
     if item:
         item = enrich_item_worker_routing(item)
@@ -6896,7 +9148,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
                 "workorder_path": workspace_relative(workorder_path),
                 "worker_prompt_sha256_16": compact_digest(prompt),
             }
-        allow_product_commit = item.get("kind") == "legacy_finding_fix"
+        allow_product_commit = item.get("kind") in {"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND}
         allow_merge_resolution = item.get("kind") == MERGE_RESOLUTION_KIND
         dispatch_args = argparse.Namespace(
             allow_merge_resolution=allow_merge_resolution,
@@ -6951,6 +9203,13 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "reused_existing_worker": dispatch_result["reused_existing_worker"],
             "workorder_path": workspace_relative(workorder_path),
         }
+
+    approval_decision, approval_package = next_operator_approval_decision(
+        build_approval_packages(queue),
+        persist_judgment=not args.dry_run,
+    )
+    if approval_decision and approval_package:
+        return dispatch_operator_approval_package(args, approval_decision, approval_package)
 
     auto_status = auto_commit_status()
     if auto_status.get("committable") and not getattr(args, "disable_auto_commit", False):
@@ -7241,9 +9500,9 @@ def control_step_should_continue(result: dict[str, Any]) -> bool:
     """Return whether a multi-action heartbeat should immediately try another lane."""
 
     action = str(result.get("action") or "")
-    if action in {"dispatch_batch", "approval_needed", "no_op"}:
+    if action in {"dispatch_batch", "operator_approval_dispatch", "operator_approval_waiting", "approval_needed", "no_op"}:
         return False
-    if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate"}:
+    if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate", "request_worker_result_update"}:
         return False
     return bool(result.get("mutated"))
 
@@ -7338,7 +9597,7 @@ def next_worker_batch_item(
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, edit_excluded_routing_keys, kinds={"legacy_finding_fix"})
+    item = pending_queue_item(queue, edit_excluded_routing_keys, kinds={"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND})
     if item:
         return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
 
@@ -7731,6 +9990,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--max-fix-dispatches must be at least 0")
     if args.max_worker_archives < 0:
         raise SystemExit("--max-worker-archives must be at least 0")
+    if args.max_semantic_worker_cleanup < 0:
+        raise SystemExit("--max-semantic-worker-cleanup must be at least 0")
 
 
 def worker_list() -> dict[str, Any]:
@@ -7765,7 +10026,13 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     conflict_key = str(lane.get("conflict_key") or worker_lane)
     if requested_conflict_key and requested_conflict_key != conflict_key:
         raise SystemExit(f"conflict key `{requested_conflict_key}` does not match worker lane `{worker_lane}`")
-    existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area, conflict_key=conflict_key)
+    requested_session_id = str(getattr(args, "session_id", "") or "").strip()
+    if requested_session_id:
+        existing_worker = find_worker_by_session(workers, requested_session_id)
+        if not existing_worker:
+            raise SystemExit(f"worker session `{requested_session_id}` is not registered")
+    else:
+        existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area, conflict_key=conflict_key)
     workorder_id = args.workorder_id or f"manual-{worker_lane}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
     requested_display_name = str(args.display_name or "").strip()
@@ -7991,12 +10258,16 @@ def validate() -> dict[str, Any]:
     auto_commit_payload = auto_commit_status() if CANONICAL_PRODUCT_ROOT.exists() else {}
     product_auto_commit_payload = product_worktree_auto_commit_status() if PRODUCT_ROOT.exists() else {}
     digest = build_control_plane_digest() if not missing else {"counts": {}}
+    product_metadata_blocker = ""
+    if isinstance(product_sync_payload, dict):
+        product_metadata_blocker = product_git_metadata_blocker(product_sync_payload.get("product_git_metadata", {}))
     return {
-        "ok": not missing,
+        "ok": not missing and not product_metadata_blocker,
         "control_root": str(CONTROL_ROOT),
         "product_root": str(PRODUCT_ROOT),
         "canonical_product_root": str(CANONICAL_PRODUCT_ROOT),
         "missing": missing,
+        "product_git_metadata_blocker": product_metadata_blocker,
         "state_status": state.get("status"),
         "legacy_policy": state.get("legacy_policy"),
         "queue_items": len(queue),
@@ -8191,9 +10462,11 @@ def main() -> int:
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
     parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)
+    parser.add_argument("--max-semantic-worker-cleanup", type=int, default=SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)
     parser.add_argument("--apply-retention", action="store_true")
     parser.add_argument("--apply-worker-cleanup", action="store_true")
     parser.add_argument("--disable-worker-cleanup", action="store_true")
+    parser.add_argument("--disable-semantic-worker-cleanup", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":

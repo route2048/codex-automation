@@ -66,6 +66,15 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    and archive high-confidence finished worker threads when the worker is
    already retired, the queue item is closed or a close candidate, or a user
    explicitly said in a Codex thread that the worker/session/workorder is done.
+   If those rule-based signals are absent, cleanup may ask a read-only LLM judge
+   to classify the worker conversation as complete, integration-ready,
+   result-update-needed, still waiting, still working, or unclear. Conversation
+   completion alone is not enough: auto-archive still requires structured
+   result/queue evidence that the item is terminal, or a committed
+   fix/merge-result that can move to integration.
+   If a worker conversation appears complete but its result JSON is stale,
+   resume the same worker thread only to refresh the result JSON; do not start a
+   new implementation in the cleanup lane.
    It should archive these clear cases aggressively within the per-run cap, but
    must not archive running, needs-attention, protected control-plane, or
    unresolved judgment-waiting threads.
@@ -153,11 +162,20 @@ preview; only `--apply-worker-cleanup` writes queue/registry state or archives
 Codex App threads. Cleanup reads the Codex App thread DB, worker registry,
 queue, workorder result JSON, and recent thread text. It may archive a worker
 thread only when the evidence is high confidence: the worker is already retired,
-the queue item is a close candidate, or a user explicitly said the
-worker/session/workorder is complete. It marks the worker retired and sets the
-Codex App `threads.archived` flag. It does not archive the scheduled
-control-plane thread, the automation development thread, self-review threads,
-running workers, needs-attention workers, or unresolved judgment-waiting
+the queue item is a close candidate, a user explicitly said the
+worker/session/workorder is complete, or the semantic cleanup judge determines
+that the conversation is complete and the structured queue/result metadata is
+safe. If the worker appears to have finished implementation but the result JSON
+is stale, cleanup keeps the thread and reports that a result update is needed
+instead of silently closing it; the heartbeat may then resume the same worker
+thread with a narrow result-update prompt. If the result is a committed fix or
+merge result, cleanup may release the queue item to `commit_ready` so the normal
+integration lane can move it into canonical `develop`. If that commit is already
+contained in canonical `develop`, cleanup may close the queue item as completed
+and archive the worker thread instead of leaving a stale `commit_ready` item. It marks the worker
+retired and sets the Codex App `threads.archived` flag. It does not archive the
+scheduled control-plane thread, the automation development thread, self-review
+threads, running workers, needs-attention workers, or unresolved judgment-waiting
 threads.
 
 By default, worker dispatch is asynchronous and a run may take up to eight short
