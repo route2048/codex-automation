@@ -14,10 +14,12 @@ import re
 import shlex
 import shutil
 import sqlite3
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -126,7 +128,20 @@ RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
 READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
+WORKER_START_THREAD_KNOWN = "thread_known"
+WORKER_START_UNTRACKED = "runner_started_without_session"
+WORKER_START_COMPLETED = "worker_completed"
+WORKER_START_RESULT_ONLY_COMPLETED = "result_only_completed"
+WORKER_STATUS_RESULT_ONLY_COMPLETED = "result_only_completed"
 MERGE_RESOLUTION_KIND = "product_worktree_merge_resolution"
+WORKER_NETWORK_DNS_HOSTS = (
+    "sts.ap-southeast-1.amazonaws.com",
+    "route2048-stg-deploy-state.s3.ap-southeast-1.amazonaws.com",
+)
+WORKER_NETWORK_AWS_REGION = "ap-southeast-1"
+WORKER_NETWORK_S3_BUCKET = "route2048-stg-deploy-state"
+WORKER_NETWORK_S3_STATE_KEY = "envs/staging/state/current.json"
+WORKER_NETWORK_PREFLIGHT_FAILED = "network_preflight_failed"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 DEFAULT_MAX_DECISION_DISPATCHES = 1
 MAX_APPROVAL_PACKAGE_ITEMS = 8
@@ -864,6 +879,171 @@ def compact_digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+def codex_config_network_policy(sandbox: str) -> dict[str, Any]:
+    """Inspect the local Codex config that controls worker sandbox networking."""
+
+    config_path = CODEX_HOME / "config.toml"
+    payload: dict[str, Any] = {
+        "config_path": str(config_path),
+        "sandbox": sandbox,
+        "workspace_write_network_access": None,
+        "ok": True,
+    }
+    if sandbox != "workspace-write":
+        payload["note"] = "workspace-write network policy is not required for this sandbox"
+        return payload
+    if not config_path.is_file():
+        payload["ok"] = False
+        payload["error"] = "Codex config.toml is missing"
+        return payload
+    try:
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        payload["ok"] = False
+        payload["error"] = f"Codex config.toml parse error: {exc}"
+        return payload
+    workspace_write = config.get("sandbox_workspace_write", {})
+    enabled = bool(workspace_write.get("network_access"))
+    payload["workspace_write_network_access"] = enabled
+    if not enabled:
+        payload["ok"] = False
+        payload["error"] = "sandbox_workspace_write.network_access is not true"
+    return payload
+
+
+def worker_network_preflight_required(owner_area: str, worker_lane: str, allow_staging_release: bool) -> bool:
+    """Return whether this worker must have provider network access before dispatch."""
+
+    return bool(
+        allow_staging_release
+        or owner_area in {"deploy", RELEASE_OWNER_AREA}
+        or worker_lane in {"deploy-release-contract", "release-staging"}
+    )
+
+
+def redacted_stderr_tail(value: str, *, limit: int = 800) -> str:
+    """Return a compact stderr tail without obvious credential-looking tokens."""
+
+    text = value.strip()
+    text = re.sub(r"AKIA[0-9A-Z]{16}", "<redacted-access-key>", text)
+    text = re.sub(r"(?i)(aws_secret_access_key|secret_access_key)\s*=\s*\S+", r"\1=<redacted>", text)
+    text = re.sub(r"(?i)(token|secret|password)=\S+", r"\1=<redacted>", text)
+    return text[-limit:]
+
+
+def network_command_check(name: str, argv: list[str], *, env: dict[str, str], timeout_seconds: int = 20) -> dict[str, Any]:
+    """Run a short read-only network command and return sanitized evidence."""
+
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=WORKSPACE_ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"name": name, "ok": False, "error": f"timeout after {timeout_seconds}s"}
+    return {
+        "name": name,
+        "ok": completed.returncode == 0,
+        "exit_code": completed.returncode,
+        **({"stderr_tail": redacted_stderr_tail(completed.stderr)} if completed.returncode else {}),
+    }
+
+
+def worker_host_network_preflight(
+    *,
+    sandbox: str,
+    owner_area: str,
+    worker_lane: str,
+    allow_staging_release: bool,
+) -> dict[str, Any]:
+    """Check host and Codex config prerequisites before dispatching a network-dependent worker."""
+
+    required = worker_network_preflight_required(owner_area, worker_lane, allow_staging_release)
+    payload: dict[str, Any] = {
+        "checked_at": now_iso(),
+        "required": required,
+        "sandbox": sandbox,
+        "owner_area": owner_area,
+        "worker_lane": worker_lane,
+        "ok": True,
+        "config": codex_config_network_policy(sandbox),
+        "dns": [],
+        "aws": [],
+        "errors": [],
+    }
+    if not payload["config"].get("ok", False):
+        payload["ok"] = False
+        payload["errors"].append(payload["config"].get("error", "Codex network policy is not ready"))
+
+    for host in WORKER_NETWORK_DNS_HOSTS:
+        try:
+            socket.getaddrinfo(host, 443)
+            payload["dns"].append({"host": host, "ok": True})
+        except OSError as exc:
+            payload["ok"] = False
+            payload["dns"].append({"host": host, "ok": False, "error": str(exc)})
+            payload["errors"].append(f"DNS failed for {host}: {exc}")
+
+    if required:
+        aws_path = shutil.which("aws")
+        if not aws_path:
+            payload["ok"] = False
+            payload["errors"].append("aws CLI is not available")
+        else:
+            env = os.environ.copy()
+            env.update({"AWS_REGION": WORKER_NETWORK_AWS_REGION, "AWS_DEFAULT_REGION": WORKER_NETWORK_AWS_REGION})
+            payload["aws"].extend(
+                [
+                    network_command_check("aws-sts", [aws_path, "sts", "get-caller-identity"], env=env),
+                    network_command_check(
+                        "aws-s3-head-bucket",
+                        [aws_path, "s3api", "head-bucket", "--bucket", WORKER_NETWORK_S3_BUCKET, "--region", WORKER_NETWORK_AWS_REGION],
+                        env=env,
+                    ),
+                    network_command_check(
+                        "aws-s3-head-object",
+                        [
+                            aws_path,
+                            "s3api",
+                            "head-object",
+                            "--bucket",
+                            WORKER_NETWORK_S3_BUCKET,
+                            "--key",
+                            WORKER_NETWORK_S3_STATE_KEY,
+                            "--region",
+                            WORKER_NETWORK_AWS_REGION,
+                        ],
+                        env=env,
+                    ),
+                ]
+            )
+            for check in payload["aws"]:
+                if not check.get("ok", False):
+                    payload["ok"] = False
+                    payload["errors"].append(f"{check['name']} failed")
+    return payload
+
+
+def worker_network_preflight_prompt() -> str:
+    """Return worker prompt text that makes in-worker network failures explicit."""
+
+    return "\n".join(
+        [
+            "Worker startup network preflight:",
+            "- If this task uses internet/provider access, first verify from inside this worker that DNS/network access is available.",
+            f"- For deploy/release/AWS tasks, verify DNS for `{WORKER_NETWORK_DNS_HOSTS[0]}` and `{WORKER_NETWORK_DNS_HOSTS[1]}`, then run read-only AWS checks for STS, S3 head-bucket, and S3 head-object. Do not print AWS account ids, credentials, tokens, or secret values.",
+            "- If the preflight fails, stop before network-dependent work. Write the normal result JSON when the workorder has one, set needs_user true and next_action ask_user, and describe the failed preflight in natural Japanese.",
+            "- When you write a result JSON for a network-dependent task, include a compact `network_preflight` object with ok/fail booleans.",
+        ]
+    )
+
+
 def compact_display_fragment(value: str, *, limit: int = 48) -> str:
     """Return a short readable fragment for worker display names."""
 
@@ -1238,15 +1418,20 @@ def refresh_worker_runs() -> dict[str, Any]:
                 if not isinstance(result, dict):
                     raise SystemExit(f"worker runner result must be a JSON object: {workspace_relative(result_path)}")
                 status = "completed" if result.get("ok") else "failed"
+                result_session_id = str(result.get("session_id") or "")
+                known_session_id = result_session_id or str(dispatch.get("session_id") or worker.get("session_id") or "")
                 dispatch["runner_status"] = status
-                dispatch["worker_start_state"] = "worker_completed" if result.get("ok") else str(result.get("failure_phase") or "")
+                if result.get("ok"):
+                    dispatch["worker_start_state"] = WORKER_START_COMPLETED if known_session_id else WORKER_START_RESULT_ONLY_COMPLETED
+                else:
+                    dispatch["worker_start_state"] = str(result.get("failure_phase") or "")
                 dispatch["runner_finished_at"] = result.get("finished_at", now_iso())
                 dispatch["runner_exit_code"] = result.get("exit_code")
                 dispatch["duration_seconds"] = result.get("duration_seconds")
                 dispatch["output_bytes"] = result.get("output_bytes")
-                if result.get("session_id"):
-                    dispatch["session_id"] = result["session_id"]
-                    worker["session_id"] = result["session_id"]
+                if result_session_id:
+                    dispatch["session_id"] = result_session_id
+                    worker["session_id"] = result_session_id
                 if result.get("worker_lane"):
                     dispatch["worker_lane"] = result["worker_lane"]
                     worker["worker_lane"] = result["worker_lane"]
@@ -1265,7 +1450,13 @@ def refresh_worker_runs() -> dict[str, Any]:
                     worker.pop("current_run_id", None)
                     worker.pop("current_workorder_id", None)
                     worker.pop("runner_pid", None)
-                worker["status"] = "active" if result.get("ok") else "needs_attention"
+                worker["status"] = (
+                    "active"
+                    if result.get("ok") and known_session_id
+                    else WORKER_STATUS_RESULT_ONLY_COMPLETED
+                    if result.get("ok")
+                    else "needs_attention"
+                )
                 refreshed.append(
                     {
                         "ok": bool(result.get("ok")),
@@ -4167,6 +4358,8 @@ def build_worker_prompt(
             escalation_boundary,
             operation_boundary,
             "",
+            worker_network_preflight_prompt(),
+            "",
             "Task:",
             user_prompt.strip(),
             "",
@@ -6561,6 +6754,41 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
         write_queue(queue)
         raise
 
+    if not dispatch_result.get("ok", True):
+        updated_item = queue[item_index]
+        updated_item["attempts"] = int(updated_item.get("attempts", 0)) + 1
+        updated_item["conflict_key"] = item["conflict_key"]
+        updated_item["dispatch_worker_lane"] = item["dispatch_worker_lane"]
+        updated_item["display_name"] = dispatch_result["display_name"]
+        updated_item["reused_existing_worker"] = dispatch_result["reused_existing_worker"]
+        updated_item["session_id"] = dispatch_result.get("session_id", "")
+        updated_item["status"] = "needs_user"
+        updated_item["updated_at"] = now_iso()
+        updated_item["worker_run_status"] = dispatch_result.get("runner_status", WORKER_NETWORK_PREFLIGHT_FAILED)
+        updated_item["worker_start_state"] = dispatch_result.get("worker_start_state", WORKER_NETWORK_PREFLIGHT_FAILED)
+        updated_item["worker_network_preflight"] = dispatch_result.get("dispatch", {}).get("network_preflight", {})
+        updated_item["workorder_path"] = workspace_relative(workorder_path)
+        write_queue(queue)
+        report = write_run_report(action, updated_item, dispatch_result, notes)
+        notification = notify_gmail(
+            action=action,
+            item=updated_item,
+            dispatch_result=dispatch_result,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": action,
+            "dispatch": dispatch_result,
+            "notification": notification,
+            "report_path": workspace_relative(report),
+            "selected_item": updated_item,
+        }
+
     updated_item = queue[item_index]
     updated_item["attempts"] = int(updated_item.get("attempts", 0)) + 1
     updated_item["conflict_key"] = item["conflict_key"]
@@ -7103,6 +7331,13 @@ def notification_sent(fingerprint: str) -> bool:
 
     entry = notification_state().get("sent", {}).get(fingerprint)
     return isinstance(entry, dict) and bool(entry.get("sent_at"))
+
+
+def notification_sent_entry(fingerprint: str) -> dict[str, Any]:
+    """Return the previous delivered notification entry for a fingerprint."""
+
+    entry = notification_state().get("sent", {}).get(fingerprint)
+    return entry if isinstance(entry, dict) else {}
 
 
 def html_body_from_text(text: str, *, subject: str) -> str:
@@ -8125,6 +8360,13 @@ def build_control_plane_digest() -> dict[str, Any]:
     product_status = product_worktree_status()
     product_summary = product_worktree_digest_summary(product_status, product_auto_status)
     running_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == "running"]
+    running_workers_without_session = [
+        worker
+        for worker in running_workers
+        if not worker.get("session_id")
+        or any(dispatch.get("worker_start_state") == WORKER_START_UNTRACKED for dispatch in worker.get("dispatches", []))
+    ]
+    result_only_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_STATUS_RESULT_ONLY_COMPLETED]
     waiting_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]
     discovery_finding_count = len(
         [
@@ -8152,6 +8394,8 @@ def build_control_plane_digest() -> dict[str, Any]:
             "completed_discoveries": len(discovery_results),
             "waiting_workers": len(waiting_workers),
             "running_workers": len(running_workers),
+            "running_workers_without_session": len(running_workers_without_session),
+            "result_only_workers": len(result_only_workers),
         },
         "unsynced_worker_results": [workspace_relative(path) for path in pending_result_paths],
         "excluded_routing_keys": sorted(edit_excluded_routing_keys),
@@ -8563,7 +8807,9 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
             f"- 未同期worker結果: {counts.get('unsynced_worker_results', 0)}件"
             f" / 新規発見: {counts.get('new_discovery_findings', 0)}件"
             f" / 自動修正候補: {counts.get('safe_fix_candidates_unblocked', 0)}件"
-            f" / 実行中worker: {counts.get('running_workers', 0)}件"
+            f" / 実行中runner: {counts.get('running_workers', 0)}件"
+            f" / thread未確認runner: {counts.get('running_workers_without_session', 0)}件"
+            f" / 結果のみ完了runner: {counts.get('result_only_workers', 0)}件"
         ),
         (
             f"- read-only探索ブロックlane: {len(digest.get('read_excluded_routing_keys') or [])}件"
@@ -8651,7 +8897,8 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
             f"判断package {counts.get('approval_packages', 0)}件、"
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"判断用worker化済み {counts.get('decision_workorders', 0)}件、"
-            f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件。"
+            f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件、"
+            f"thread未確認runner {counts.get('running_workers_without_session', 0)}件。"
         )
     ]
     lines.append(f"次に自動で進むこと: {inbox.get('next_autonomous_step')}")
@@ -8698,7 +8945,9 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
             f"判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"判断package {counts.get('approval_packages', 0)}件、"
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
-            f"実行中 worker {counts.get('running_workers', 0)}件。"
+            f"実行中 runner {counts.get('running_workers', 0)}件"
+            f"（thread未確認 {counts.get('running_workers_without_session', 0)}件、"
+            f"結果回収待ち {counts.get('unsynced_worker_results', 0)}件）。"
         ),
         f"次に自動で進むこと: {inbox.get('next_autonomous_step')}",
     ]
@@ -9185,11 +9434,21 @@ def notify_gmail(
     """Preview or send a control-plane Gmail notification."""
 
     if action == "no_op" and not force:
-        return {"ok": True, "delivery": {"ok": True, "status": "skipped", "reason": "no useful status change"}}
+        return {
+            "ok": True,
+            "delivery": {"ok": True, "status": "skipped", "reason": "no useful status change"},
+            "delivery_status": "skipped",
+            "message_id": "",
+            "send_requested": send,
+            "sent": False,
+            "sent_at": "",
+            "thread_id": "",
+        }
     subject = notification_subject(action, item, dispatch_result)
     body = notification_body(action, item, dispatch_result, report)
     fingerprint = notification_fingerprint(action, item, report)
-    deduped = notification_sent(fingerprint) and not force
+    previous_delivery = notification_sent_entry(fingerprint)
+    deduped = bool(previous_delivery) and not force
     configure_gmail_transport_env()
     opsctl = load_opsctl()
     recipient = to_address or opsctl.gmail_recipient_header()
@@ -9198,15 +9457,27 @@ def notify_gmail(
         "body_preview": body[:2000],
         "deduped": deduped,
         "fingerprint": fingerprint,
+        "message_id": "",
+        "previous_message_id": "",
+        "previous_sent_at": "",
         "recipient_configured": bool(recipient),
         "report": workspace_relative(report),
         "send_requested": send,
+        "sent": False,
+        "sent_at": "",
         "subject": subject,
+        "thread_id": "",
     }
     if deduped:
+        result["delivery_status"] = "deduped"
+        result["previous_message_id"] = str(previous_delivery.get("message_id") or "")
+        result["previous_sent_at"] = str(previous_delivery.get("sent_at") or "")
+        result["message_id"] = str(previous_delivery.get("message_id") or "")
+        result["thread_id"] = str(previous_delivery.get("thread_id") or "")
         result["delivery"] = {"ok": True, "status": "deduped", "reason": "same notification already sent"}
         return result
     if not send:
+        result["delivery_status"] = "dry_run"
         result["delivery"] = {"ok": True, "status": "dry_run", "reason": "pass --send-gmail to deliver via Gmail"}
         return result
     if not recipient:
@@ -9218,12 +9489,23 @@ def notify_gmail(
         html_body=html_body_from_text(body, subject=subject),
     )
     result["delivery"] = delivery
+    sent_at = now_iso()
+    message_id = str(delivery.get("message_id") or "")
+    thread_id = str(delivery.get("thread_id") or "")
+    sent = bool(delivery.get("ok") and message_id)
+    result["delivery_status"] = "sent" if sent else "send_returned_without_message_id"
+    result["message_id"] = message_id
+    result["sent"] = sent
+    result["sent_at"] = sent_at if sent else ""
+    result["thread_id"] = thread_id
     update_notification_state(
         fingerprint,
         {
+            "delivery_status": result["delivery_status"],
             "message_id": delivery.get("message_id"),
             "report": workspace_relative(report),
-            "sent_at": now_iso(),
+            "sent": sent,
+            "sent_at": sent_at if sent else "",
             "subject": subject,
             "thread_id": delivery.get("thread_id"),
         },
@@ -9343,6 +9625,48 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         write_queue(queue)
     if workers_changed and not args.dry_run:
         write_json(WORKERS_PATH, refresh_payload["workers"])
+    unsynced_paths = unsynced_result_paths(queue)
+    if unsynced_paths:
+        sync_args = argparse.Namespace(
+            dry_run=args.dry_run,
+            force_sync=False,
+            result_file=None,
+            result_files=[str(path) for path in unsynced_paths],
+            workorder_id=None,
+            write_report=not args.dry_run,
+        )
+        sync_payload = worker_sync(sync_args)
+        notification_item = worker_sync_notification_item(sync_payload)
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "worker_sync",
+                "result_paths": [workspace_relative(path) for path in unsynced_paths],
+                "sync": sync_payload,
+            }
+        report = resolve_control_path(sync_payload["report_path"]) if sync_payload.get("report_path") else write_worker_sync_report(
+            sync_payload["synced"],
+            sync_payload["skipped"],
+            sync_payload["missing"],
+        )
+        notification = notify_gmail(
+            action="worker_sync",
+            item=notification_item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": sync_payload["mutated"],
+            "action": "worker_sync",
+            "notification": notification,
+            "report_path": workspace_relative(report),
+            "sync": sync_payload,
+        }
     infra_failures = unreported_worker_infra_failures(queue)
     if infra_failures:
         failure_item = {
@@ -9395,49 +9719,6 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "report_path": workspace_relative(report),
             "selected_item": failure_item,
         }
-    unsynced_paths = unsynced_result_paths(queue)
-    if unsynced_paths:
-        sync_args = argparse.Namespace(
-            dry_run=args.dry_run,
-            force_sync=False,
-            result_file=None,
-            result_files=[str(path) for path in unsynced_paths],
-            workorder_id=None,
-            write_report=not args.dry_run,
-        )
-        sync_payload = worker_sync(sync_args)
-        notification_item = worker_sync_notification_item(sync_payload)
-        if args.dry_run:
-            return {
-                "ok": True,
-                "mutated": False,
-                "action": "worker_sync",
-                "result_paths": [workspace_relative(path) for path in unsynced_paths],
-                "sync": sync_payload,
-            }
-        report = resolve_control_path(sync_payload["report_path"]) if sync_payload.get("report_path") else write_worker_sync_report(
-            sync_payload["synced"],
-            sync_payload["skipped"],
-            sync_payload["missing"],
-        )
-        notification = notify_gmail(
-            action="worker_sync",
-            item=notification_item,
-            dispatch_result=None,
-            report=report,
-            send=args.send_gmail,
-            force=args.force_notify,
-            to_address=args.to,
-        )
-        return {
-            "ok": True,
-            "mutated": sync_payload["mutated"],
-            "action": "worker_sync",
-            "notification": notification,
-            "report_path": workspace_relative(report),
-            "sync": sync_payload,
-        }
-
     if not getattr(args, "disable_worker_cleanup", False):
         cleanup_args = argparse.Namespace(**vars(args))
         cleanup_args.apply_worker_cleanup = not args.dry_run
@@ -9876,17 +10157,54 @@ def control_step_args(args: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(**payload)
 
 
+def critical_preflight_pending(args: argparse.Namespace) -> bool:
+    """Return whether state/result sync must run before housekeeping or dispatch."""
+
+    queue = read_queue()
+    if unsynced_result_paths(queue):
+        return True
+    if unreported_worker_infra_failures(queue):
+        return True
+    source_branch = release_config(args.deploy_env)["source_branch"]
+    sync_action = product_sync_action(product_worktree_status(source_branch))
+    return bool(sync_action)
+
+
+def housekeeping_args_for_run_once(args: argparse.Namespace) -> argparse.Namespace:
+    """Return args for the dedicated housekeeping lane."""
+
+    payload = vars(args).copy()
+    payload["send_gmail"] = False
+    payload["force_notify"] = False
+    payload["disable_worker_cleanup"] = False
+    return argparse.Namespace(**payload)
+
+
+def housekeeping_has_reportable_work(payload: dict[str, Any]) -> bool:
+    """Return whether a housekeeping payload should be included in the run actions."""
+
+    cleanup = payload.get("cleanup") or {}
+    result_update = payload.get("result_update") or {}
+    return bool(
+        payload.get("mutated")
+        or cleanup.get("candidate_count")
+        or result_update.get("selected_count")
+    )
+
+
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one heartbeat, allowing short management lanes to advance in sequence."""
 
     step_args = control_step_args(args)
     step_args.disable_worker_cleanup = True
+    housekeeping_args = housekeeping_args_for_run_once(args)
 
     if args.dry_run:
         actions = []
-        housekeeping = control_housekeeping(args)
-        if housekeeping.get("mutated") or (housekeeping.get("cleanup") or {}).get("candidate_count") or (housekeeping.get("result_update") or {}).get("selected_count"):
-            actions.append(housekeeping)
+        if not critical_preflight_pending(args):
+            housekeeping = control_housekeeping(housekeeping_args)
+            if housekeeping_has_reportable_work(housekeeping):
+                actions.append(housekeeping)
         next_step = control_run_one_step(step_args)
         actions.append(next_step)
         payload = {
@@ -9902,10 +10220,13 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     actions: list[dict[str, Any]] = []
     notes: list[str] = []
-    housekeeping = control_housekeeping(step_args)
-    if housekeeping.get("mutated") or (housekeeping.get("cleanup") or {}).get("candidate_count") or (housekeeping.get("result_update") or {}).get("selected_count"):
-        actions.append(housekeeping)
+    housekeeping_checked = False
     for _ in range(max(1, int(args.max_management_actions))):
+        if not housekeeping_checked and not critical_preflight_pending(args):
+            housekeeping_checked = True
+            housekeeping = control_housekeeping(housekeeping_args)
+            if housekeeping_has_reportable_work(housekeeping):
+                actions.append(housekeeping)
         result = control_run_one_step(step_args)
         actions.append(result)
         if not control_step_should_continue(result):
@@ -10454,8 +10775,36 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "allow_merge_resolution": allow_merge_resolution,
         "runner_run_id": run_id,
     }
+    network_preflight = (
+        {
+            "checked_at": now_iso(),
+            "required": worker_network_preflight_required(owner_area, worker_lane, allow_staging_release),
+            "skipped": True,
+            "reason": "dry_run",
+            "ok": True,
+        }
+        if args.dry_run
+        else worker_host_network_preflight(
+            sandbox=args.sandbox,
+            owner_area=owner_area,
+            worker_lane=worker_lane,
+            allow_staging_release=allow_staging_release,
+        )
+    )
+    dispatch["network_preflight"] = network_preflight
     if args.dry_run:
         return {"ok": True, "mutated": False, "dispatch": dispatch}
+    if network_preflight.get("required") and not network_preflight.get("ok"):
+        return {
+            "ok": False,
+            "mutated": False,
+            "dispatch": dispatch,
+            "display_name": display_name,
+            "session_id": resume_session_id or "",
+            "reused_existing_worker": existing_worker is not None,
+            "runner_status": WORKER_NETWORK_PREFLIGHT_FAILED,
+            "worker_start_state": WORKER_NETWORK_PREFLIGHT_FAILED,
+        }
 
     timestamp = now_iso()
     wait_for_worker = bool(getattr(args, "wait_workers", False))
@@ -10476,7 +10825,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "output_bytes": result["output_bytes"],
                 "dispatched_at": timestamp,
                 "runner_status": "completed",
-                "worker_start_state": "worker_completed",
+                "worker_start_state": WORKER_START_COMPLETED,
                 "thread_registration": thread_registration,
             }
         )
@@ -10507,7 +10856,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "dispatched_at": timestamp,
                 "dry_run": False,
                 "session_id": resume_session_id or "",
-                "worker_start_state": "thread_known" if resume_session_id else "runner_started",
+                "worker_start_state": WORKER_START_THREAD_KNOWN if resume_session_id else WORKER_START_UNTRACKED,
                 **runner,
             }
         )

@@ -42,7 +42,9 @@ configuration. If the automation worktree does not contain ignored Gmail
 runtime files, the control plane may read the operator-local Gmail config from
 the canonical `apps/route2048/deploy/ops/.runtime/gmail/` directory. Notification
 bodies must stay short enough to read from a phone and must point the user back
-to Codex App for decisions.
+to Codex App for decisions. Notification JSON must expose explicit delivery
+truth with `sent`, `delivery_status`, `message_id`, `thread_id`, and `sent_at`
+so Codex App summaries do not infer delivery from a preview or dedupe field.
 Control-plane notifications and Codex App output should start with natural
 operator prose that says what happened and what happens next. Internal action
 names, queue states, session ids, and workorder ids belong in JSON details, not
@@ -59,10 +61,19 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    but they do not allow product edits, deploys, provider mutations, or
    autonomous fixes.
 4. Refresh detached worker runner state from `workers/runs/`, then sync all
-   pending worker result JSON files in one short step. A heartbeat may take
-   several short state-management steps in sequence instead of stopping after
-   the first one.
-5. Run worker lifecycle cleanup after result sync. The control plane may retire
+   pending worker result JSON files before any housekeeping, release work,
+   integration, or new dispatch. Result JSON is the highest-priority source of
+   truth; if a result exists, the queue must stop showing that item as merely
+   running.
+5. Normalize worker runner state. A detached worker without a known Codex
+   session/thread is `runner_started_without_session`, not a normal confirmed
+   worker. If it later writes a valid result but still has no session id, treat
+   it as `result_only_completed`: consume the result, but do not reuse that
+   worker as an active App-visible thread.
+6. A heartbeat may take several short state-management steps in sequence
+   instead of stopping after the first one.
+7. Run worker lifecycle cleanup after result sync and source/worktree preflight
+   gates. The control plane may retire
    and archive high-confidence finished worker threads when the worker is
    already retired, the queue item is closed or a close candidate, or a user
    explicitly said in a Codex thread that the worker/session/workorder is done.
@@ -78,35 +89,42 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    It should archive these clear cases aggressively within the per-run cap, but
    must not archive running, needs-attention, protected control-plane, or
    unresolved judgment-waiting threads.
-6. If a dispatched worker has not written its result JSON and its detached
+8. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
-7. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-8. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it. If the automation product worktree is already at the canonical `develop` ref and has no committed worker changes to integrate, review-gated dirty leftovers do not globally stop the ref-based release lane.
-9. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind.
-10. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
-11. If no product sync or integration action is pending, evaluate the staging release lane.
-12. If a committed `develop` change is ready, dispatch at most one staging release worker.
-13. If no blocking source-sync or release gate is pending, dispatch a small
+9. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
+10. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it. If the automation product worktree is already at the canonical `develop` ref and has no committed worker changes to integrate, review-gated dirty leftovers do not globally stop the ref-based release lane.
+11. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind before any new worker dispatch.
+12. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
+13. If no product sync or integration action is pending, evaluate the staging release lane.
+14. If a committed `develop` change is ready, dispatch at most one staging release worker.
+15. Before dispatching a deploy/release/provider-network worker, run the
+   control-plane worker network preflight. For `workspace-write`, the local
+   Codex config must have `sandbox_workspace_write.network_access = true`.
+   The host-side preflight must resolve the route2048 AWS endpoints and, for
+   deploy/release lanes, pass read-only STS/S3 checks. If this fails, do not
+   start or reuse a worker for the network-dependent task; leave the item in
+   `needs_user` with the preflight evidence.
+16. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
-14. If an approval-gated legacy finding has no visible queue/workorder thread,
+17. If an approval-gated legacy finding has no visible queue/workorder thread,
    convert at most a small number of those items into read-only
    `legacy_finding_decision` workorders. A decision worker explains the issue in
    natural Japanese, writes a result JSON, and then waits in Codex App for the
    operator. It must not edit product files or infer approval from silence.
-15. If no legacy revalidation, safe fix candidate, or decision-thread dispatch
+18. If no legacy revalidation, safe fix candidate, or decision-thread dispatch
    can run, dispatch a read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
    files. If a discovery result is clearly small, local, low/medium risk, and
    has focused verification without product/security/auth/payments/deploy/DB/
    provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
    so the control plane can schedule an autonomous fix worker.
-16. Reuse an existing idle worker session when the validated conflict key
+19. Reuse an existing idle worker session when the validated conflict key
    matches.
-17. Create a new worker session only when there is no matching idle worker for
+20. Create a new worker session only when there is no matching idle worker for
    that conflict key.
-18. If a worker result needs human input, reserve that worker as
+21. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread. Waiting workers block
    edit/fix/release work in that lane, but they do not block unrelated
@@ -116,16 +134,16 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    retired, the archived thread is not reused, and the queue item stays in the
    control-plane `needs_user` backlog so the decision is still visible without
    spending tokens inside the worker thread.
-19. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-20. Include a natural-language Codex App operator view in `run-once --json`:
+22. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+23. Include a natural-language Codex App operator view in `run-once --json`:
    `codex_app_message`, `operator_message`, `operator_inbox`, and
    `digest_counts`. The heartbeat should report `codex_app_message` first.
    Paths, ids, queue states, and result paths are detail, not the primary
    operator surface.
-21. Include a natural-language digest in useful Gmail notifications:
+23. Include a natural-language digest in useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-22. Send Gmail only as a concise status notification when there is something useful for the user.
+24. Send Gmail only as a concise status notification when there is something useful for the user.
 
 Manual heartbeat-equivalent run:
 
@@ -168,13 +186,17 @@ complete, or the semantic cleanup judge determines that the conversation is
 complete and the structured queue/result metadata is safe.
 
 `run-once` treats cleanup as a housekeeping phase, not as the one selected
-control-plane action. Each heartbeat first runs worker lifecycle cleanup, can
+control-plane action. Cleanup must not run ahead of result sync or product
+worktree synchronization, but `run-once` must re-check housekeeping after each
+critical preflight action clears. The dedicated housekeeping pass must run with
+worker cleanup enabled even though the normal one-step lane disables inline
+cleanup to avoid duplicate cleanup selection. When no critical preflight is pending, a heartbeat can
 archive up to `--max-worker-archives`, and can ask up to
 `--max-result-update-requests` existing worker threads to refresh stale result
 JSON. Those result-update requests reuse the same worker threads and do not stop
-the heartbeat; after housekeeping, the normal sync, integration, release,
-discovery, and fix lanes still run. New discovery is therefore not paused just
-because old threads need cleanup.
+the heartbeat; after critical sync, integration, release, discovery, and fix
+lanes still run. New discovery is therefore not paused just because old threads
+need cleanup.
 
 Operator messages must distinguish runner reservation from confirmed work. A
 detached worker is only a runner reservation until a later heartbeat confirms
@@ -184,7 +206,9 @@ If a detached runner exits before producing a result JSON, classify the queue
 item as `worker_infra_failed`, keep `needs_user=false`, and surface it as an
 automation runner failure rather than a product/deploy failure. Common phases
 are `codex_update_prompt`, `failed_before_thread`, `failed_before_completion`,
-and `runner_lost_before_result`.
+and `runner_lost_before_result`. If a runner writes a valid result but the
+session id is still unknown, use `result_only_completed`: the result is
+authoritative, but the worker must not be reused as an active thread.
 
 If the worker appears to have finished implementation but the result JSON is
 stale, cleanup keeps the thread and resumes that same worker with a narrow
@@ -203,7 +227,10 @@ management actions before stopping. It may also start up to three independent
 workers after management lanes are clear. Use `--max-management-actions <n>` to
 tune short control-plane progress, `--max-worker-dispatches <n>` to tune worker
 batch size, and `--wait-workers` only for manual debugging where blocking until
-the sentinel is desired. Autonomous fix dispatch defaults to all available
+the sentinel is desired. Every worker prompt includes an in-worker startup
+network preflight instruction. Network-dependent result JSON files should record
+a compact `network_preflight` object, and workers must stop before
+network-dependent work if that preflight fails. Autonomous fix dispatch defaults to all available
 worker slots; use `--max-fix-dispatches <n>` only to deliberately reduce the
 product-editing fix lane for a run. Approval-gated legacy findings that have no
 visible worker thread are converted into read-only decision workorders with
