@@ -157,26 +157,46 @@ python3 apps/route2048/control_plane.py worker-cleanup --json
 python3 apps/route2048/control_plane.py worker-cleanup --apply-worker-cleanup --json
 ```
 
-Worker cleanup is intentionally conservative. The first command is a read-only
-preview; only `--apply-worker-cleanup` writes queue/registry state or archives
-Codex App threads. Cleanup reads the Codex App thread DB, worker registry,
-queue, workorder result JSON, and recent thread text. It may archive a worker
-thread only when the evidence is high confidence: the worker is already retired,
-the queue item is a close candidate, a user explicitly said the
-worker/session/workorder is complete, or the semantic cleanup judge determines
-that the conversation is complete and the structured queue/result metadata is
-safe. If the worker appears to have finished implementation but the result JSON
-is stale, cleanup keeps the thread and reports that a result update is needed
-instead of silently closing it; the heartbeat may then resume the same worker
-thread with a narrow result-update prompt. If the result is a committed fix or
-merge result, cleanup may release the queue item to `commit_ready` so the normal
-integration lane can move it into canonical `develop`. If that commit is already
-contained in canonical `develop`, cleanup may close the queue item as completed
-and archive the worker thread instead of leaving a stale `commit_ready` item. It marks the worker
-retired and sets the Codex App `threads.archived` flag. It does not archive the
-scheduled control-plane thread, the automation development thread, self-review
-threads, running workers, needs-attention workers, or unresolved judgment-waiting
-threads.
+Worker cleanup is intentionally conservative but aggressive enough to keep the
+Codex App usable. The first command is a read-only preview; only
+`--apply-worker-cleanup` writes queue/registry state or archives Codex App
+threads. Cleanup reads the Codex App thread DB, worker registry, queue, workorder
+result JSON, and recent thread text. It may archive a worker thread only when the
+evidence is high confidence: the worker is already retired, the queue item is a
+close candidate, a user explicitly said the worker/session/workorder is
+complete, or the semantic cleanup judge determines that the conversation is
+complete and the structured queue/result metadata is safe.
+
+`run-once` treats cleanup as a housekeeping phase, not as the one selected
+control-plane action. Each heartbeat first runs worker lifecycle cleanup, can
+archive up to `--max-worker-archives`, and can ask up to
+`--max-result-update-requests` existing worker threads to refresh stale result
+JSON. Those result-update requests reuse the same worker threads and do not stop
+the heartbeat; after housekeeping, the normal sync, integration, release,
+discovery, and fix lanes still run. New discovery is therefore not paused just
+because old threads need cleanup.
+
+Operator messages must distinguish runner reservation from confirmed work. A
+detached worker is only a runner reservation until a later heartbeat confirms
+the Codex thread/session, completion sentinel, and result JSON. Use language
+such as `worker runner を予約` for dispatch, not `worker を起動` or `作業完了`.
+If a detached runner exits before producing a result JSON, classify the queue
+item as `worker_infra_failed`, keep `needs_user=false`, and surface it as an
+automation runner failure rather than a product/deploy failure. Common phases
+are `codex_update_prompt`, `failed_before_thread`, `failed_before_completion`,
+and `runner_lost_before_result`.
+
+If the worker appears to have finished implementation but the result JSON is
+stale, cleanup keeps the thread and resumes that same worker with a narrow
+result-update prompt instead of silently closing it. If the result is a committed
+fix or merge result, cleanup may release the queue item to `commit_ready` so the
+normal integration lane can move it into canonical `develop`. If that commit is
+already contained in canonical `develop`, cleanup may close the queue item as
+completed and archive the worker thread instead of leaving a stale `commit_ready`
+item. It marks the worker retired and sets the Codex App `threads.archived` flag.
+It does not archive the scheduled control-plane thread, the automation
+development thread, self-review threads, running workers, needs-attention
+workers, or unresolved judgment-waiting threads.
 
 By default, worker dispatch is asynchronous and a run may take up to eight short
 management actions before stopping. It may also start up to three independent

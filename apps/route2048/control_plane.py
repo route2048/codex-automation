@@ -679,6 +679,7 @@ OPERATOR_DECISION_JUDGE_SCHEMA: dict[str, Any] = {
 SEMANTIC_WORKER_CLEANUP_VERSION = "semantic-worker-cleanup-v1"
 SEMANTIC_WORKER_CLEANUP_TIMEOUT_SECONDS = 120
 SEMANTIC_WORKER_CLEANUP_MAX_WORKERS = 12
+MAX_RESULT_UPDATE_REQUESTS_PER_RUN = 6
 SEMANTIC_WORKER_CLEANUP_CONFIDENCE_MIN = 0.82
 SEMANTIC_WORKER_CLEANUP_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1238,6 +1239,7 @@ def refresh_worker_runs() -> dict[str, Any]:
                     raise SystemExit(f"worker runner result must be a JSON object: {workspace_relative(result_path)}")
                 status = "completed" if result.get("ok") else "failed"
                 dispatch["runner_status"] = status
+                dispatch["worker_start_state"] = "worker_completed" if result.get("ok") else str(result.get("failure_phase") or "")
                 dispatch["runner_finished_at"] = result.get("finished_at", now_iso())
                 dispatch["runner_exit_code"] = result.get("exit_code")
                 dispatch["duration_seconds"] = result.get("duration_seconds")
@@ -1255,6 +1257,10 @@ def refresh_worker_runs() -> dict[str, Any]:
                     dispatch["thread_registration"] = result["thread_registration"]
                 if result.get("error"):
                     dispatch["runner_error"] = result["error"]
+                    dispatch["runner_failure_phase"] = result.get("failure_phase") or classify_worker_runner_failure(
+                        str(result["error"]),
+                        str(result.get("session_id") or worker.get("session_id") or ""),
+                    )
                 if worker.get("current_run_id") == dispatch.get("runner_run_id"):
                     worker.pop("current_run_id", None)
                     worker.pop("current_workorder_id", None)
@@ -1275,8 +1281,10 @@ def refresh_worker_runs() -> dict[str, Any]:
                 continue
             if not pid_is_running(dispatch.get("runner_pid")):
                 dispatch["runner_status"] = "lost"
+                dispatch["worker_start_state"] = "runner_lost_before_result"
                 dispatch["runner_finished_at"] = now_iso()
                 dispatch["runner_error"] = "runner process is not alive and no result file was written"
+                dispatch["runner_failure_phase"] = "runner_lost_before_result"
                 worker["status"] = "needs_attention"
                 refreshed.append(
                     {
@@ -1296,6 +1304,20 @@ def refresh_worker_runs() -> dict[str, Any]:
     if changed:
         write_json(WORKERS_PATH, workers)
     return {"mutated": changed, "refreshed": refreshed, "workers": workers}
+
+
+def classify_worker_runner_failure(error: str, session_id: str) -> str:
+    """Return a stable machine-readable detached worker failure phase."""
+
+    if not error:
+        return ""
+    if "Update available" in error or "npm install -g @openai/codex" in error or "CODEX" in error and "Update" in error:
+        return "codex_update_prompt"
+    if "could not determine Codex worker session id" in error or not session_id:
+        return "failed_before_thread"
+    if "before emitting the completion sentinel" in error:
+        return "failed_before_completion"
+    return "worker_runner_failed"
 
 
 def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, Any]) -> bool:
@@ -1323,8 +1345,64 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
             item["worker_run_status"] = runner_status
             item["updated_at"] = now_iso()
             changed = True
+        if dispatch.get("worker_start_state") and item.get("worker_start_state") != dispatch["worker_start_state"]:
+            item["worker_start_state"] = dispatch["worker_start_state"]
+            changed = True
+        if runner_status in {"failed", "lost"}:
+            error = str(dispatch.get("runner_error") or "")
+            session_id = str(dispatch.get("session_id") or worker.get("session_id") or "")
+            failure_phase = str(dispatch.get("runner_failure_phase") or "") or classify_worker_runner_failure(error, session_id)
+            if item.get("status") != "worker_infra_failed":
+                item["status"] = "worker_infra_failed"
+                item["needs_user"] = False
+                item["next_action"] = "retry_worker"
+                item["recommendation"] = "retry_worker"
+                item["updated_at"] = now_iso()
+                changed = True
+            if item.get("worker_failure_phase") != failure_phase:
+                item["worker_failure_phase"] = failure_phase
+                changed = True
+            if error and item.get("worker_infra_error") != error[:2000]:
+                item["worker_infra_error"] = error[:2000]
+                changed = True
+            if not item.get("worker_infra_failed_at"):
+                item["worker_infra_failed_at"] = now_iso()
+                changed = True
         if dispatch.get("runner_run_id") and item.get("worker_run_id") != dispatch["runner_run_id"]:
             item["worker_run_id"] = dispatch["runner_run_id"]
+            changed = True
+    return changed
+
+
+def unreported_worker_infra_failures(queue: list[dict[str, Any]], *, limit: int = 8) -> list[dict[str, Any]]:
+    """Return worker runner failures that have not been surfaced to the operator yet."""
+
+    failures: list[dict[str, Any]] = []
+    for item in queue:
+        if item.get("status") != "worker_infra_failed":
+            continue
+        if item.get("worker_infra_reported_at"):
+            continue
+        failures.append(item)
+        if len(failures) >= limit:
+            break
+    return failures
+
+
+def mark_worker_infra_failures_reported(queue: list[dict[str, Any]], failures: list[dict[str, Any]]) -> bool:
+    """Mark worker infrastructure failures as reported."""
+
+    failure_ids = {str(item.get("id") or "") for item in failures if item.get("id")}
+    if not failure_ids:
+        return False
+    now = now_iso()
+    changed = False
+    for item in queue:
+        if str(item.get("id") or "") not in failure_ids:
+            continue
+        if not item.get("worker_infra_reported_at"):
+            item["worker_infra_reported_at"] = now
+            item["updated_at"] = now
             changed = True
     return changed
 
@@ -2315,8 +2393,7 @@ def worker_cleanup_payload(args: argparse.Namespace, *, write_report: bool) -> d
         "reason": "semantic worker cleanup disabled or unnecessary",
     }
     if (
-        not candidates
-        and not getattr(args, "disable_semantic_worker_cleanup", False)
+        not getattr(args, "disable_semantic_worker_cleanup", False)
         and int(getattr(args, "max_semantic_worker_cleanup", SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)) > 0
     ):
         semantic_payload = semantic_worker_cleanup_judgments(
@@ -2371,12 +2448,38 @@ def semantic_result_update_evaluation(evaluations: list[dict[str, Any]]) -> dict
         semantic = evaluation.get("semantic_cleanup") or {}
         if semantic.get("action") != "request_result_update":
             continue
+        if evaluation.get("archive_candidate"):
+            continue
         if evaluation.get("worker_status") != WORKER_WAITING_STATUS:
             continue
         if not evaluation.get("session_id") or not evaluation.get("workorder_id"):
             continue
         return evaluation
     return None
+
+
+def semantic_result_update_evaluations(evaluations: list[dict[str, Any]], *, max_updates: int) -> list[dict[str, Any]]:
+    """Return workers that should refresh stale result metadata."""
+
+    selected: list[dict[str, Any]] = []
+    seen_sessions: set[str] = set()
+    for evaluation in evaluations:
+        if len(selected) >= max(0, max_updates):
+            break
+        semantic = evaluation.get("semantic_cleanup") or {}
+        if semantic.get("action") != "request_result_update":
+            continue
+        if evaluation.get("archive_candidate"):
+            continue
+        if evaluation.get("worker_status") != WORKER_WAITING_STATUS:
+            continue
+        session_id = str(evaluation.get("session_id") or "")
+        workorder_id = str(evaluation.get("workorder_id") or "")
+        if not session_id or not workorder_id or session_id in seen_sessions:
+            continue
+        selected.append(evaluation)
+        seen_sessions.add(session_id)
+    return selected
 
 
 def worker_result_update_prompt(item: dict[str, Any], workorder_path: Path, evaluation: dict[str, Any]) -> str:
@@ -2485,6 +2588,7 @@ def request_worker_result_update(evaluation: dict[str, Any], args: argparse.Name
     item["status"] = "result_requested"
     item["updated_at"] = timestamp
     item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+    item["worker_start_state"] = dispatch_result.get("worker_start_state", "")
     item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
     item["workorder_path"] = workspace_relative(workorder_path)
     queue[item_index] = item
@@ -2512,7 +2616,79 @@ def request_worker_result_update(evaluation: dict[str, Any], args: argparse.Name
         "report_path": workspace_relative(report),
         "selected_item": item,
         "session_id": dispatch_result["session_id"],
+        "worker_run_status": dispatch_result.get("runner_status", ""),
+        "worker_start_state": dispatch_result.get("worker_start_state", ""),
         "workorder_path": workspace_relative(workorder_path),
+    }
+
+
+def request_worker_result_updates_batch(
+    evaluations: list[dict[str, Any]],
+    args: argparse.Namespace,
+    *,
+    max_updates: int,
+) -> dict[str, Any]:
+    """Request stale result JSON updates from multiple existing worker threads."""
+
+    selected = semantic_result_update_evaluations(evaluations, max_updates=max_updates)
+    if args.dry_run:
+        return {
+            "mutated": False,
+            "requested": [],
+            "request_count": 0,
+            "selected": [
+                {
+                    "session_id": item.get("session_id"),
+                    "workorder_id": item.get("workorder_id"),
+                    "owner_area": item.get("owner_area"),
+                    "display_name": item.get("display_name"),
+                    "reason": (item.get("semantic_cleanup") or {}).get("reason_ja") or item.get("reason"),
+                }
+                for item in selected
+            ],
+            "selected_count": len(selected),
+            "skipped": [],
+        }
+
+    requested: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for evaluation in selected:
+        try:
+            result = request_worker_result_update(evaluation, args)
+        except SystemExit as exc:
+            skipped.append(
+                {
+                    "session_id": evaluation.get("session_id"),
+                    "workorder_id": evaluation.get("workorder_id"),
+                    "reason": str(exc),
+                }
+            )
+            continue
+        if result.get("mutated"):
+            requested.append(result)
+        else:
+            skipped.append(
+                {
+                    "session_id": evaluation.get("session_id"),
+                    "workorder_id": evaluation.get("workorder_id"),
+                    "reason": result.get("reason", "request did not mutate"),
+                }
+            )
+    return {
+        "mutated": bool(requested),
+        "requested": requested,
+        "request_count": len(requested),
+        "selected": [
+            {
+                "session_id": item.get("session_id"),
+                "workorder_id": item.get("workorder_id"),
+                "owner_area": item.get("owner_area"),
+                "display_name": item.get("display_name"),
+            }
+            for item in selected
+        ],
+        "selected_count": len(selected),
+        "skipped": skipped,
     }
 
 
@@ -4069,6 +4245,18 @@ proc submit_prompt_once {} {
 
 spawn {*}$cmd
 expect {
+    -re "Update available!" {
+        append transcript $expect_out(0,string)
+        send -- "2\r"
+        after 500
+        exp_continue
+    }
+    -re "Update now.*Skip" {
+        append transcript $expect_out(0,string)
+        send -- "2\r"
+        after 500
+        exp_continue
+    }
     -exact "\033\[6n" {
         send "\033\[1;1R"
         exp_continue
@@ -4274,14 +4462,17 @@ def worker_runner(args: argparse.Namespace) -> dict[str, Any]:
         write_json(result_path, output)
         return output
     except BaseException as exc:
+        session_id = str(payload.get("resume_session_id", ""))
+        error = str(exc)
         output = {
             "ok": False,
-            "error": str(exc),
+            "error": error,
+            "failure_phase": classify_worker_runner_failure(error, session_id),
             "finished_at": now_iso(),
             "conflict_key": payload.get("conflict_key", ""),
             "owner_area": payload.get("owner_area", ""),
             "run_id": payload.get("run_id", ""),
-            "session_id": payload.get("resume_session_id", ""),
+            "session_id": session_id,
             "started_at": started_at,
             "worker_lane": payload.get("worker_lane", ""),
             "workorder_id": payload.get("workorder_id", ""),
@@ -6066,6 +6257,8 @@ def write_run_report(action: str, item: dict[str, Any] | None, dispatch_result: 
                 f"- session_id: {dispatch_result.get('session_id', '')}",
                 f"- display_name: {dispatch_result.get('display_name', '')}",
                 f"- reused_existing_worker: {dispatch_result.get('reused_existing_worker', False)}",
+                f"- runner_status: {dispatch_result.get('runner_status', '')}",
+                f"- worker_start_state: {dispatch_result.get('worker_start_state', '')}",
                 f"- workorder_id: {dispatch_result.get('dispatch', {}).get('workorder_id', '')}",
             ]
         )
@@ -6081,11 +6274,22 @@ def action_result_summary(result: dict[str, Any]) -> str:
     """Return a compact human-readable summary for a control-plane action result."""
 
     action = str(result.get("action") or "unknown")
+    if action == "housekeeping":
+        cleanup = result.get("cleanup") or {}
+        result_update = result.get("result_update") or {}
+        return (
+            "worker housekeeping を実行しました: "
+            f"archive {cleanup.get('applied_count', 0)} 件、"
+            f"古い result 更新依頼 {result_update.get('request_count', 0)} 件。"
+        )
     if action == "worker_sync":
         sync = result.get("sync") or {}
         return f"worker result を {len(sync.get('synced') or [])} 件取り込みました。"
     if action == "worker_cleanup":
         return f"worker thread を {result.get('applied_count', 0)} 件整理し、archive候補 {result.get('candidate_count', 0)} 件を確認しました。"
+    if action == "worker_infra_failed":
+        item = result.get("selected_item") or {}
+        return f"worker runner の作業前/完了前失敗を {item.get('failure_count', 0)} 件検出しました。"
     if action == "request_worker_result":
         item = result.get("selected_item") or {}
         return f"worker に result JSON の書き出しを依頼しました: {item.get('title') or item.get('id') or '-'}"
@@ -6119,15 +6323,15 @@ def action_result_summary(result: dict[str, Any]) -> str:
         return f"重なった変更は merge-resolution worker の完了待ちです: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_release":
         item = result.get("selected_item") or {}
-        return f"staging release worker を起動しました: {item.get('title') or item.get('id') or '-'}"
+        return f"staging release worker runner を予約しました: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_batch":
-        return f"調査または修正 worker を {result.get('dispatch_count', 0)} 件起動しました。"
+        return f"調査または修正 worker runner を {result.get('dispatch_count', 0)} 件予約しました。"
     if action == "queue_and_dispatch_discovery":
         item = result.get("selected_item") or {}
-        return f"新規探索 worker を起動しました: {item.get('title') or item.get('id') or '-'}"
+        return f"新規探索 worker runner を予約しました: {item.get('title') or item.get('id') or '-'}"
     if action == "queue_and_dispatch_decision":
         item = result.get("selected_item") or {}
-        return f"判断待ち finding を worker thread に渡しました: {item.get('title') or item.get('id') or '-'}"
+        return f"判断待ち finding を worker runner に予約しました: {item.get('title') or item.get('id') or '-'}"
     if action == "approval_needed":
         return f"判断待ち item が {approval_needed_count()} 件あります。"
     if action == "no_op":
@@ -6176,7 +6380,12 @@ def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -
             lines.extend(["Dispatches:", ""])
             for dispatch in result["dispatches"]:
                 dispatch_item = dispatch.get("selected_item") or {}
-                lines.append(f"- {dispatch.get('action')}: {dispatch_item.get('title') or dispatch_item.get('id') or '-'} / session {dispatch.get('session_id') or '-'}")
+                lines.append(
+                    f"- {dispatch.get('action')}: {dispatch_item.get('title') or dispatch_item.get('id') or '-'}"
+                    f" / session {dispatch.get('session_id') or '-'}"
+                    f" / runner_status {dispatch.get('worker_run_status') or dispatch.get('runner_status') or '-'}"
+                    f" / start_state {dispatch.get('worker_start_state') or '-'}"
+                )
             lines.append("")
     lines.extend(["## Notes", ""])
     if notes:
@@ -6363,6 +6572,7 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
     updated_item["status"] = "dispatched"
     updated_item["updated_at"] = now_iso()
     updated_item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+    updated_item["worker_start_state"] = dispatch_result.get("worker_start_state", "")
     updated_item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
     updated_item["workorder_path"] = workspace_relative(workorder_path)
     write_queue(queue)
@@ -6385,6 +6595,8 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
         "selected_item": updated_item,
         "session_id": dispatch_result["session_id"],
         "reused_existing_worker": dispatch_result["reused_existing_worker"],
+        "worker_run_status": dispatch_result.get("runner_status", ""),
+        "worker_start_state": dispatch_result.get("worker_start_state", ""),
         "workorder_path": workspace_relative(workorder_path),
     }
 
@@ -6968,6 +7180,8 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
         return f"[route2048自動化] worker結果: {display_name}"
     if action == "worker_cleanup" and item:
         return f"[route2048自動化] worker整理: archive {item.get('applied_count', 0)}件"
+    if action == "worker_infra_failed" and item:
+        return f"[route2048自動化] worker実行基盤エラー: {item.get('failure_count', 0)}件"
     if action == "operator_approval_dispatch" and item:
         label = compact_display_fragment(str(item.get("approval_package_title") or item.get("title") or "判断package"), limit=64)
         return f"[route2048自動化] 承認packageをworkerへ: {label}"
@@ -6987,14 +7201,14 @@ def notification_subject(action: str, item: dict[str, Any] | None, dispatch_resu
         if action == "request_worker_result":
             return f"[route2048自動化] 結果書き出しを依頼: {label}"
         if action == "dispatch_merge_resolution":
-            return f"[route2048自動化] 統合調査を開始: {label}"
+            return f"[route2048自動化] 統合調査を予約: {label}"
         if action == "dispatch_release":
-            return f"[route2048自動化] staging deployを依頼: {label}"
+            return f"[route2048自動化] staging deploy worker予約: {label}"
         if action == "queue_and_dispatch_decision":
-            return f"[route2048自動化] 判断用スレッドを開始: {label}"
+            return f"[route2048自動化] 判断用worker予約: {label}"
         if dispatch_result.get("reused_existing_worker"):
             return f"[route2048自動化] 調査を継続依頼: {label}"
-        return f"[route2048自動化] 調査を開始: {label}"
+        return f"[route2048自動化] 調査worker予約: {label}"
     return "[route2048自動化] 待機中: 自動対象なし"
 
 
@@ -8542,6 +8756,7 @@ def attach_operator_view(payload: dict[str, Any], *, command: str) -> dict[str, 
                 "session_id": payload.get("session_id", ""),
                 "reused_existing_worker": payload.get("reused_existing_worker", False),
                 "runner_status": payload.get("worker_run_status", ""),
+                "worker_start_state": payload.get("worker_start_state", ""),
             }
             if payload.get("session_id") or payload.get("reused_existing_worker")
             else None
@@ -8573,6 +8788,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         result_count = 0
         result_request_count = 0
         cleanup_count = 0
+        infra_failed_count = 0
         merge_resolution_count = 0
         for result in actions:
             result_action = result.get("action")
@@ -8594,6 +8810,11 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 dispatch_count += 1
             elif result_action == "worker_cleanup":
                 cleanup_count += int(result.get("applied_count") or 0)
+            elif result_action == "housekeeping":
+                cleanup_count += int((result.get("cleanup") or {}).get("applied_count") or 0)
+                result_request_count += int((result.get("result_update") or {}).get("request_count") or 0)
+            elif result_action == "worker_infra_failed":
+                infra_failed_count += int((result.get("selected_item") or {}).get("failure_count") or 0)
             elif result_action in {"canonical_auto_commit", "product_worktree_auto_commit"}:
                 commit_count += len((result.get("auto_commit") or {}).get("commits") or [])
             elif result_action in {"product_worktree_sync", "product_worktree_integrate"}:
@@ -8605,6 +8826,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             parts.append(f"不足または古い result JSON を {result_request_count} 件依頼")
         if cleanup_count:
             parts.append(f"終了済み worker thread を {cleanup_count} 件整理")
+        if infra_failed_count:
+            parts.append(f"worker runner の作業前/完了前失敗を {infra_failed_count} 件検出")
         if commit_count:
             parts.append(f"安全な変更を {commit_count} 件 commit")
         if sync_count:
@@ -8612,17 +8835,23 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         if merge_resolution_count:
             parts.append(f"重なった変更の統合調査 worker を {merge_resolution_count} 件起動")
         if release_count:
-            parts.append(f"staging release worker を {release_count} 件起動")
+            parts.append(f"staging release worker runner を {release_count} 件予約")
         if decision_count:
-            parts.append(f"判断用 worker thread を {decision_count} 件起動")
+            parts.append(f"判断用 worker runner を {decision_count} 件予約")
         if dispatch_count:
-            parts.append(f"調査/修正 worker を {dispatch_count} 件起動")
+            parts.append(f"調査/修正 worker runner を {dispatch_count} 件予約")
         if not parts:
             parts.append("状態を確認")
+        reserved_worker_count = result_request_count + merge_resolution_count + release_count + decision_count + dispatch_count
+        followup = (
+            "予約した worker は待たずに裏で進め、次回 heartbeat で thread 開始・result JSON・完了状態を確認します。"
+            if reserved_worker_count
+            else "worker 作業を新たに予約したわけではありません。次回 heartbeat で状態を再確認します。"
+        )
         return (
             f"今回の heartbeat では {len(actions)} 件の control-plane 処理を進めました。"
             + "、".join(parts)
-            + "しました。長時間かかる worker は待たずに裏で進め、次回 heartbeat で結果を回収します。"
+            + f"しました。{followup}"
         )
     if action == "canonical_auto_commit" and item:
         commit_count = int(item.get("commit_count") or 0)
@@ -8657,6 +8886,27 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             f"終了済みまたは閉じられる worker thread を確認し、{archived} 件を整理しました。"
             f"今回見つかった archive 候補は {candidates} 件です。"
             "判断待ちや実行中の thread は残しています。"
+        )
+    if action == "worker_infra_failed" and item:
+        failure_count = int(item.get("failure_count") or 0)
+        failures = item.get("failures") or []
+        first_phase = str((failures[0] or {}).get("worker_failure_phase") or "worker_runner_failed") if failures else "worker_runner_failed"
+        return (
+            f"前回予約した worker runner のうち {failure_count} 件が、作業結果を出す前に失敗しました。"
+            f"最初の失敗分類は {first_phase} です。"
+            "これは route2048 の調査・修正・deploy が失敗したという意味ではなく、"
+            "Codex CLI runner 側の実行基盤の失敗として扱います。"
+        )
+    if action == "housekeeping" and item:
+        archived = int(item.get("applied_count") or 0)
+        result_updates = int(item.get("result_update_count") or 0)
+        candidates = int(item.get("candidate_count") or 0)
+        update_candidates = int(item.get("result_update_candidate_count") or 0)
+        return (
+            "worker thread の整理を通常処理とは別枠で実行しました。"
+            f"archive 済みは {archived} 件、archive 候補は {candidates} 件、"
+            f"古い result JSON の更新依頼は {result_updates} 件、更新候補は {update_candidates} 件です。"
+            "この整理だけで heartbeat は止めず、続けて同期・統合・探索を進めます。"
         )
     if action == "operator_approval_dispatch" and item:
         return (
@@ -8711,13 +8961,17 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             )
         if action == "dispatch_release":
             return (
-                "staging deploy の作業を release worker に渡しました。"
-                "control-plane は deploy の詳細作業をここで抱えず、次の heartbeat で結果を回収します。"
+                "staging deploy の作業を release worker runner に予約しました。"
+                "まだ deploy 成功ではありません。次の heartbeat で thread 開始、result JSON、smoke 結果を確認します。"
             )
         worker_phrase = "既存" if reused else "新しい"
-        progress_phrase = "worker は裏で進むので、control-plane は完了を待たずに終了します。" if runner_status == "running" else "worker の実行結果は記録済みです。"
+        progress_phrase = (
+            "runner は裏で進むので、control-plane は作業開始と完了を次回 heartbeat で確認します。"
+            if runner_status == "running"
+            else "worker の実行結果は記録済みです。"
+        )
         return (
-            f"今回は {title} を {owner_area} 領域の{worker_phrase} worker に任せました。"
+            f"今回は {title} を {owner_area} 領域の{worker_phrase} worker runner に予約しました。"
             f"{progress_phrase}次の heartbeat で結果を拾い、修正できるものか、判断が必要なものかを知らせます。"
         )
     return ""
@@ -8730,7 +8984,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
     if operator_message and action != "worker_sync":
         followup = (
             "判断や承認が必要な場合は、このメールではなく Codex App の該当スレッドで返してください。"
-            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "queue_and_dispatch_decision", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "request_worker_result_update", "release_candidate", "release_blocked", "multi_action"}
+            if action in {"approval_needed", "dispatch_pending", "queue_and_dispatch", "queue_and_dispatch_fix", "queue_and_dispatch_discovery", "queue_and_dispatch_decision", "dispatch_merge_resolution", "dispatch_release", "request_worker_result", "request_worker_result_update", "release_candidate", "release_blocked", "worker_infra_failed", "multi_action"}
             else "詳しい状態は Codex App の表示と JSON 状態に残しています。"
         )
         sections = [operator_message]
@@ -9027,6 +9281,57 @@ def queue_or_dispatch_merge_resolution(
     )
 
 
+def control_housekeeping(args: argparse.Namespace) -> dict[str, Any]:
+    """Run non-blocking worker lifecycle cleanup before normal lane selection."""
+
+    if getattr(args, "disable_worker_cleanup", False):
+        return {
+            "ok": True,
+            "mutated": False,
+            "action": "housekeeping",
+            "disabled": True,
+            "cleanup": {"applied_count": 0, "candidate_count": 0},
+            "result_update": {"request_count": 0, "selected_count": 0},
+        }
+
+    cleanup_args = argparse.Namespace(**vars(args))
+    cleanup_args.apply_worker_cleanup = not args.dry_run
+    cleanup_payload = worker_cleanup_payload(cleanup_args, write_report=not args.dry_run)
+    result_update_payload = request_worker_result_updates_batch(
+        cleanup_payload.get("evaluations", []),
+        args,
+        max_updates=int(getattr(args, "max_result_update_requests", MAX_RESULT_UPDATE_REQUESTS_PER_RUN)),
+    )
+    selected_item = {
+        "id": f"housekeeping-{run_timestamp()}",
+        "kind": "housekeeping",
+        "owner_area": "control-plane",
+        "status": "completed" if (cleanup_payload.get("applied_count") or result_update_payload.get("request_count")) else "checked",
+        "title": "Worker housekeeping",
+        "applied_count": cleanup_payload.get("applied_count", 0),
+        "candidate_count": cleanup_payload.get("candidate_count", 0),
+        "result_update_count": result_update_payload.get("request_count", 0),
+        "result_update_candidate_count": result_update_payload.get("selected_count", 0),
+    }
+    return {
+        "ok": True,
+        "mutated": bool(cleanup_payload.get("mutated") or result_update_payload.get("mutated")),
+        "action": "housekeeping",
+        "cleanup": {
+            "applied": cleanup_payload.get("applied", []),
+            "applied_count": cleanup_payload.get("applied_count", 0),
+            "archive_candidates": cleanup_payload.get("archive_candidates", []),
+            "candidate_count": cleanup_payload.get("candidate_count", 0),
+            "report_path": cleanup_payload.get("report_path"),
+            "semantic_cleanup": cleanup_payload.get("semantic_cleanup", {}),
+        },
+        "dispatches": result_update_payload.get("requested", []),
+        "dry_run": args.dry_run,
+        "result_update": result_update_payload,
+        "selected_item": selected_item,
+    }
+
+
 def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     """Run one control-plane lane step."""
 
@@ -9038,6 +9343,58 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         write_queue(queue)
     if workers_changed and not args.dry_run:
         write_json(WORKERS_PATH, refresh_payload["workers"])
+    infra_failures = unreported_worker_infra_failures(queue)
+    if infra_failures:
+        failure_item = {
+            "id": f"worker-infra-failed-{compact_digest(json.dumps([item.get('id') for item in infra_failures], sort_keys=True))}",
+            "kind": "worker_infra_failed_batch",
+            "owner_area": "control-plane",
+            "status": "needs_retry",
+            "title": "Worker runners failed before completing work",
+            "failure_count": len(infra_failures),
+            "failures": [
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "worker_run_id": item.get("worker_run_id"),
+                    "worker_failure_phase": item.get("worker_failure_phase"),
+                    "worker_infra_error": item.get("worker_infra_error"),
+                    "session_id": item.get("session_id", ""),
+                }
+                for item in infra_failures
+            ],
+        }
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "worker_infra_failed",
+                "selected_item": failure_item,
+            }
+        if mark_worker_infra_failures_reported(queue, infra_failures):
+            write_queue(queue)
+        notes = [
+            "Detached worker runner(s) failed before producing a result JSON.",
+            "This is an automation infrastructure failure, not evidence that the product work failed.",
+        ]
+        report = write_run_report("worker_infra_failed", failure_item, None, notes)
+        notification = notify_gmail(
+            action="worker_infra_failed",
+            item=failure_item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": "worker_infra_failed",
+            "notification": notification,
+            "report_path": workspace_relative(report),
+            "selected_item": failure_item,
+        }
     unsynced_paths = unsynced_result_paths(queue)
     if unsynced_paths:
         sync_args = argparse.Namespace(
@@ -9179,6 +9536,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         item["status"] = "result_requested"
         item["updated_at"] = now_iso()
         item["worker_run_status"] = dispatch_result.get("runner_status", "completed")
+        item["worker_start_state"] = dispatch_result.get("worker_start_state", "")
         item["worker_run_id"] = dispatch_result.get("dispatch", {}).get("runner_run_id", "")
         item["workorder_path"] = workspace_relative(workorder_path)
         write_queue(queue)
@@ -9201,6 +9559,8 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "selected_item": item,
             "session_id": dispatch_result["session_id"],
             "reused_existing_worker": dispatch_result["reused_existing_worker"],
+            "worker_run_status": dispatch_result.get("runner_status", ""),
+            "worker_start_state": dispatch_result.get("worker_start_state", ""),
             "workorder_path": workspace_relative(workorder_path),
         }
 
@@ -9519,15 +9879,32 @@ def control_step_args(args: argparse.Namespace) -> argparse.Namespace:
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one heartbeat, allowing short management lanes to advance in sequence."""
 
+    step_args = control_step_args(args)
+    step_args.disable_worker_cleanup = True
+
     if args.dry_run:
-        payload = control_run_one_step(args)
-        payload["batch_mode"] = "single_step_preview"
+        actions = []
+        housekeeping = control_housekeeping(args)
+        if housekeeping.get("mutated") or (housekeeping.get("cleanup") or {}).get("candidate_count") or (housekeeping.get("result_update") or {}).get("selected_count"):
+            actions.append(housekeeping)
+        next_step = control_run_one_step(step_args)
+        actions.append(next_step)
+        payload = {
+            "ok": True,
+            "mutated": False,
+            "action": "multi_action",
+            "actions": actions,
+            "action_count": len(actions),
+            "batch_mode": "housekeeping_preview",
+        }
         payload["max_management_actions"] = args.max_management_actions
         return payload
 
-    step_args = control_step_args(args)
     actions: list[dict[str, Any]] = []
     notes: list[str] = []
+    housekeeping = control_housekeeping(step_args)
+    if housekeeping.get("mutated") or (housekeeping.get("cleanup") or {}).get("candidate_count") or (housekeeping.get("result_update") or {}).get("selected_count"):
+        actions.append(housekeeping)
     for _ in range(max(1, int(args.max_management_actions))):
         result = control_run_one_step(step_args)
         actions.append(result)
@@ -9992,6 +10369,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--max-worker-archives must be at least 0")
     if args.max_semantic_worker_cleanup < 0:
         raise SystemExit("--max-semantic-worker-cleanup must be at least 0")
+    if args.max_result_update_requests < 0:
+        raise SystemExit("--max-result-update-requests must be at least 0")
 
 
 def worker_list() -> dict[str, Any]:
@@ -10097,6 +10476,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "output_bytes": result["output_bytes"],
                 "dispatched_at": timestamp,
                 "runner_status": "completed",
+                "worker_start_state": "worker_completed",
                 "thread_registration": thread_registration,
             }
         )
@@ -10127,6 +10507,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "dispatched_at": timestamp,
                 "dry_run": False,
                 "session_id": resume_session_id or "",
+                "worker_start_state": "thread_known" if resume_session_id else "runner_started",
                 **runner,
             }
         )
@@ -10182,6 +10563,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "session_id": session_id,
         "reused_existing_worker": existing_worker is not None,
         "runner_status": dispatch.get("runner_status", "completed"),
+        "worker_start_state": dispatch.get("worker_start_state", ""),
     }
     if thread_registration:
         payload["thread_registration"] = thread_registration
@@ -10463,6 +10845,7 @@ def main() -> int:
     parser.add_argument("--max-management-actions", type=int, default=8)
     parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)
     parser.add_argument("--max-semantic-worker-cleanup", type=int, default=SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)
+    parser.add_argument("--max-result-update-requests", type=int, default=MAX_RESULT_UPDATE_REQUESTS_PER_RUN)
     parser.add_argument("--apply-retention", action="store_true")
     parser.add_argument("--apply-worker-cleanup", action="store_true")
     parser.add_argument("--disable-worker-cleanup", action="store_true")
