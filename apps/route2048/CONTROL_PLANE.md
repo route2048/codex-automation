@@ -145,11 +145,21 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    The operator JSON output intentionally omits nested `actions[].notification`
    so the heartbeat cannot mistake a sub-action preview for the run-level Gmail
    delivery.
-23. Include a natural-language digest in useful Gmail notifications:
+24. For heartbeat execution, pass `--progress-jsonl` together with
+   `--operator-json`. Progress events are written as JSONL to stderr, while the
+   final compact operator JSON remains on stdout. Operators and supervising LLMs
+   should use these progress events instead of probing `ps` while a run is still
+   active. The final operator JSON includes `phase_timings` so slow phases are
+   visible after completion.
+25. Interactive worker runners must suppress or skip Codex CLI update prompts
+   before sending the work prompt. A worker is only considered started after the
+   runner writes a result file with a session id or the next heartbeat refresh
+   confirms the session.
+26. Include a natural-language digest in useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
-24. Send Gmail only as a concise status notification when there is something useful for the user.
-25. Before returning a non-dry-run heartbeat result, refresh detached worker
+27. Send Gmail only as a concise status notification when there is something useful for the user.
+28. Before returning a non-dry-run heartbeat result, refresh detached worker
    runner state one final time and mirror any completed/lost runner status into
    `queue.jsonl` and `workers/registry.json`. This keeps App output from saying a
    just-finished detached worker is still running until the next heartbeat.
@@ -157,7 +167,7 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
 Manual heartbeat-equivalent run:
 
 ```bash
-python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --operator-json --json
+python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --progress-jsonl --operator-json --json
 ```
 
 Manual digest preview:
@@ -236,7 +246,9 @@ management actions before stopping. It may also start up to three independent
 workers after management lanes are clear. Use `--max-management-actions <n>` to
 tune short control-plane progress, `--max-worker-dispatches <n>` to tune worker
 batch size, and `--wait-workers` only for manual debugging where blocking until
-the sentinel is desired. Every worker prompt includes an in-worker startup
+the sentinel is desired. Use `--progress-jsonl` during scheduled and manual
+heartbeat-equivalent runs when a supervising LLM needs live visibility into
+current phase and elapsed time. Every worker prompt includes an in-worker startup
 network preflight instruction. Network-dependent result JSON files should record
 a compact `network_preflight` object, and workers must stop before
 network-dependent work if that preflight fails. Autonomous fix dispatch defaults to all available

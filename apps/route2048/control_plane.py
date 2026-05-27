@@ -874,6 +874,68 @@ def now_iso() -> str:
     return dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
+class ProgressRecorder:
+    """Emit optional JSONL progress without contaminating the final stdout JSON."""
+
+    def __init__(self, *, enabled: bool, command: str) -> None:
+        self.enabled = enabled
+        self.command = command
+        self.started_monotonic = time.monotonic()
+        self.sequence = 0
+        self.timings: list[dict[str, Any]] = []
+
+    def emit(self, phase: str, status: str, **fields: Any) -> None:
+        """Write one progress event to stderr when progress output is enabled."""
+
+        if not self.enabled:
+            return
+        self.sequence += 1
+        event = {
+            "event": "control_plane_progress",
+            "command": self.command,
+            "phase": phase,
+            "seq": self.sequence,
+            "status": status,
+            "timestamp": now_iso(),
+            **fields,
+        }
+        print(json.dumps(event, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
+
+    def start(self, phase: str, **fields: Any) -> dict[str, Any]:
+        """Record and optionally emit the start of a control-plane phase."""
+
+        token = {"phase": phase, "started_monotonic": time.monotonic(), "fields": fields}
+        self.emit(phase, "start", **fields)
+        return token
+
+    def end(self, token: dict[str, Any], status: str = "done", **fields: Any) -> None:
+        """Record and optionally emit the end of a control-plane phase."""
+
+        duration_ms = int((time.monotonic() - float(token["started_monotonic"])) * 1000)
+        timing = {
+            "phase": str(token["phase"]),
+            "status": status,
+            "duration_ms": duration_ms,
+            **fields,
+        }
+        self.timings.append(timing)
+        self.emit(str(token["phase"]), status, duration_ms=duration_ms, **fields)
+
+    def fail(self, token: dict[str, Any], error: BaseException) -> None:
+        """Record and optionally emit a failed phase."""
+
+        self.end(token, "failed", error=str(error)[-1000:])
+
+    def summary(self) -> dict[str, Any]:
+        """Return compact run timing data for the operator JSON."""
+
+        return {
+            "enabled": self.enabled,
+            "total_duration_ms": int((time.monotonic() - self.started_monotonic) * 1000),
+            "phases": self.timings,
+        }
+
+
 def compact_digest(value: str) -> str:
     """Return a short stable digest for registry audit fields."""
 
@@ -4401,6 +4463,12 @@ def build_codex_argv(
 
     base = [
         "codex",
+        "-c",
+        "check_for_update_on_startup=false",
+        "-c",
+        "tui.check_for_update_on_startup=false",
+        "-c",
+        "updates.check_for_update_on_startup=false",
         "-C",
         codex_cd_arg(),
     ]
@@ -4447,6 +4515,7 @@ set startup_timeout 20
 set idle_timeout 120
 set prompt_sent 0
 set exit_sent 0
+set update_skip_sent 0
 set timeout $startup_timeout
 set stty_init "rows 24 columns 80"
 
@@ -4463,18 +4532,37 @@ proc submit_prompt_once {} {
     }
 }
 
+proc maybe_skip_update_prompt {} {
+    global transcript update_skip_sent timeout
+    if {$update_skip_sent != 0} {
+        return
+    }
+    if {[string first "Update" $transcript] < 0 && [string first "update" $transcript] < 0} {
+        return
+    }
+    if {[string first "Skip until next version" $transcript] >= 0} {
+        send -- "3\r"
+        set update_skip_sent 1
+        set timeout 20
+        return
+    }
+    if {[string first "Skip" $transcript] >= 0 && [string first "Press enter to continue" $transcript] >= 0} {
+        send -- "2\r"
+        set update_skip_sent 1
+        set timeout 20
+    }
+}
+
 spawn {*}$cmd
 expect {
     -re "Update available!" {
         append transcript $expect_out(0,string)
-        send -- "2\r"
-        after 500
+        maybe_skip_update_prompt
         exp_continue
     }
     -re "Update now.*Skip" {
         append transcript $expect_out(0,string)
-        send -- "2\r"
-        after 500
+        maybe_skip_update_prompt
         exp_continue
     }
     -exact "\033\[6n" {
@@ -4522,6 +4610,7 @@ expect {
         if {[string length $transcript] > 20000} {
             set transcript [string range $transcript end-20000 end]
         }
+        maybe_skip_update_prompt
         if {$prompt_sent == 0} {
             after 1000
             submit_prompt_once
@@ -4542,6 +4631,13 @@ expect {
     env["COLORTERM"] = "truecolor"
     env["COLUMNS"] = "80"
     env["LINES"] = "24"
+    env["CI"] = "1"
+    env["NO_COLOR"] = "1"
+    env["NO_UPDATE_NOTIFIER"] = "1"
+    env["CODEX_DISABLE_AUTO_UPDATE"] = "1"
+    env["CODEX_DISABLE_UPDATE_CHECK"] = "1"
+    env["CODEX_NO_UPDATE_NOTIFIER"] = "1"
+    env["GH_PROMPT_DISABLED"] = "1"
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".expect", delete=False) as script_file:
             script_file.write(script)
@@ -7077,7 +7173,10 @@ def unsynced_result_paths(queue: list[dict[str, Any]]) -> list[Path]:
 
     paths: list[Path] = []
     for path in sorted(WORKORDERS_ROOT.glob("*.result.json")):
-        result = normalize_worker_result(read_json(path))
+        try:
+            result = normalize_worker_result(read_json(path))
+        except (OSError, json.JSONDecodeError, SystemExit):
+            continue
         item_index = find_queue_item_index(queue, result["workorder_id"])
         if item_index is None:
             paths.append(path)
@@ -7085,6 +7184,84 @@ def unsynced_result_paths(queue: list[dict[str, Any]]) -> list[Path]:
         if queue[item_index].get("result_digest") != result_digest(result):
             paths.append(path)
     return paths
+
+
+def raw_worker_result_workorder_id(path: Path) -> str:
+    """Return the best-effort workorder id from a result file that may be invalid."""
+
+    try:
+        payload = read_json(path)
+    except Exception:
+        return path.name.removesuffix(".result.json")
+    if isinstance(payload, dict):
+        value = str(payload.get("workorder_id") or "").strip()
+        if value:
+            return value
+    return path.name.removesuffix(".result.json")
+
+
+def raw_file_digest(path: Path) -> str:
+    """Return a digest for any local file contents."""
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def invalid_worker_result_records(queue: list[dict[str, Any]], *, limit: int = 8) -> list[dict[str, Any]]:
+    """Return invalid worker result files that have not already been reported."""
+
+    records: list[dict[str, Any]] = []
+    for path in sorted(WORKORDERS_ROOT.glob("*.result.json")):
+        try:
+            normalize_worker_result(read_json(path))
+            continue
+        except SystemExit as exc:
+            error = str(exc)
+        except (OSError, json.JSONDecodeError) as exc:
+            error = f"worker result JSON is unreadable: {exc}"
+        digest = raw_file_digest(path)
+        workorder_id = raw_worker_result_workorder_id(path)
+        item_index = find_queue_item_index(queue, workorder_id)
+        item = queue[item_index] if item_index is not None else {}
+        if item.get("worker_result_invalid_digest") == digest and item.get("worker_infra_reported_at"):
+            continue
+        records.append(
+            {
+                "digest": digest,
+                "error": error,
+                "path": workspace_relative(path),
+                "queue_index": item_index,
+                "title": item.get("title") or item.get("display_name") or workorder_id,
+                "workorder_id": workorder_id,
+            }
+        )
+        if len(records) >= limit:
+            break
+    return records
+
+
+def mark_invalid_worker_results_reported(queue: list[dict[str, Any]], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mark invalid worker result files as infrastructure failures in the queue."""
+
+    reported: list[dict[str, Any]] = []
+    now = now_iso()
+    for record in records:
+        index = record.get("queue_index")
+        if not isinstance(index, int) or index < 0 or index >= len(queue):
+            continue
+        item = queue[index]
+        item["status"] = "worker_infra_failed"
+        item["needs_user"] = False
+        item["next_action"] = "retry_worker"
+        item["recommendation"] = "retry_worker"
+        item["updated_at"] = now
+        item["worker_failure_phase"] = "invalid_worker_result"
+        item["worker_infra_error"] = str(record["error"])[:2000]
+        item["worker_infra_failed_at"] = item.get("worker_infra_failed_at") or now
+        item["worker_infra_reported_at"] = now
+        item["worker_result_invalid_digest"] = record["digest"]
+        item["worker_result_invalid_path"] = record["path"]
+        reported.append(item)
+    return reported
 
 
 def next_unsynced_result_path(queue: list[dict[str, Any]]) -> Path | None:
@@ -7219,7 +7396,26 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         if not path.exists():
             missing.append(workspace_relative(path))
             continue
-        result = normalize_worker_result(read_json(path), expected_workorder_id=args.workorder_id)
+        try:
+            result = normalize_worker_result(read_json(path), expected_workorder_id=args.workorder_id)
+        except SystemExit as exc:
+            skipped.append(
+                {
+                    "path": workspace_relative(path),
+                    "reason": "invalid_result_schema",
+                    "error": str(exc),
+                }
+            )
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            skipped.append(
+                {
+                    "path": workspace_relative(path),
+                    "reason": "invalid_result_json",
+                    "error": str(exc),
+                }
+            )
+            continue
         validate_sync_result_path(path, result["workorder_id"], dry_run=args.dry_run)
         digest = result_digest(result)
         item_index = find_queue_item_index(queue, result["workorder_id"])
@@ -9240,6 +9436,7 @@ def operator_json_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "gmail_summary": payload.get("gmail_summary") if isinstance(payload.get("gmail_summary"), dict) else None,
         "digest_counts": payload.get("digest_counts", {}),
         "operator_inbox_counts": operator_inbox_counts(inbox),
+        "phase_timings": payload.get("phase_timings") if isinstance(payload.get("phase_timings"), dict) else {},
         "report_path": payload.get("report_path") or "",
         "state_reference": RUNTIME_STATE_REFERENCE,
     }
@@ -9855,6 +10052,60 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         write_queue(queue)
     if workers_changed and not args.dry_run:
         write_json(WORKERS_PATH, refresh_payload["workers"])
+    invalid_results = invalid_worker_result_records(queue)
+    if invalid_results:
+        failure_item = {
+            "id": f"worker-result-invalid-{compact_digest(json.dumps([item.get('path') for item in invalid_results], sort_keys=True))}",
+            "kind": "worker_infra_failed_batch",
+            "owner_area": "control-plane",
+            "status": "needs_retry",
+            "title": "Worker result JSON schema failures",
+            "failure_count": len(invalid_results),
+            "failures": [
+                {
+                    "id": item.get("workorder_id"),
+                    "title": item.get("title"),
+                    "worker_failure_phase": "invalid_worker_result",
+                    "worker_infra_error": item.get("error"),
+                    "result_path": item.get("path"),
+                    "session_id": "",
+                }
+                for item in invalid_results
+            ],
+        }
+        if args.dry_run:
+            return {
+                "ok": True,
+                "mutated": False,
+                "action": "worker_infra_failed",
+                "selected_item": failure_item,
+            }
+        reported_items = mark_invalid_worker_results_reported(queue, invalid_results)
+        write_queue(queue)
+        notes = [
+            "Worker result JSON failed schema validation before it could be synced.",
+            "This is treated as an automation worker/result-contract failure, not a product failure.",
+        ]
+        report = write_run_report("worker_result_invalid", failure_item, None, notes)
+        notification = notify_gmail(
+            action="worker_infra_failed",
+            item=failure_item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+        if reported_items:
+            write_queue(queue)
+        return {
+            "ok": True,
+            "mutated": True,
+            "action": "worker_infra_failed",
+            "notification": notification,
+            "report_path": workspace_relative(report),
+            "selected_item": failure_item,
+        }
     unsynced_paths = unsynced_result_paths(queue)
     if unsynced_paths:
         sync_args = argparse.Namespace(
@@ -10457,17 +10708,49 @@ def final_worker_refresh() -> dict[str, Any]:
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one heartbeat, allowing short management lanes to advance in sequence."""
 
+    progress = ProgressRecorder(enabled=bool(getattr(args, "progress_jsonl", False)), command="run-once")
+    progress.emit(
+        "run",
+        "start",
+        dry_run=bool(args.dry_run),
+        max_management_actions=int(args.max_management_actions),
+        max_worker_dispatches=int(args.max_worker_dispatches),
+    )
     step_args = control_step_args(args)
     step_args.disable_worker_cleanup = True
     housekeeping_args = housekeeping_args_for_run_once(args)
 
     if args.dry_run:
         actions = []
-        if not critical_preflight_pending(args):
-            housekeeping = control_housekeeping(housekeeping_args)
+        token = progress.start("critical_preflight", dry_run=True)
+        try:
+            preflight_pending = critical_preflight_pending(args)
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        progress.end(token, pending=preflight_pending)
+        if not preflight_pending:
+            token = progress.start("housekeeping", dry_run=True)
+            try:
+                housekeeping = control_housekeeping(housekeeping_args)
+            except BaseException as exc:
+                progress.fail(token, exc)
+                raise
+            progress.end(
+                token,
+                mutated=bool(housekeeping.get("mutated")),
+                candidate_count=int((housekeeping.get("cleanup") or {}).get("candidate_count") or 0),
+                result_update_count=int((housekeeping.get("result_update") or {}).get("request_count") or 0),
+            )
             if housekeeping_has_reportable_work(housekeeping):
                 actions.append(housekeeping)
-        next_step = control_run_one_step(step_args)
+        token = progress.start("control_step", dry_run=True, step=1)
+        try:
+            next_step = control_run_one_step(step_args)
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        progress.end(token, action=next_step.get("action", ""), mutated=bool(next_step.get("mutated")))
         actions.append(next_step)
         payload = {
             "ok": True,
@@ -10479,56 +10762,122 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         }
         mark_sub_action_notification_previews(actions)
         payload["max_management_actions"] = args.max_management_actions
+        payload["phase_timings"] = progress.summary()
+        progress.emit("run", "done", action=payload["action"], action_count=len(actions))
         return payload
 
     actions: list[dict[str, Any]] = []
     notes: list[str] = []
     housekeeping_checked = False
-    for _ in range(max(1, int(args.max_management_actions))):
-        if not housekeeping_checked and not critical_preflight_pending(args):
-            housekeeping_checked = True
-            housekeeping = control_housekeeping(housekeeping_args)
-            if housekeeping_has_reportable_work(housekeeping):
-                actions.append(housekeeping)
-        result = control_run_one_step(step_args)
+    for step_index in range(max(1, int(args.max_management_actions))):
+        if not housekeeping_checked:
+            token = progress.start("critical_preflight", step=step_index + 1)
+            try:
+                preflight_pending = critical_preflight_pending(args)
+            except BaseException as exc:
+                progress.fail(token, exc)
+                raise
+            progress.end(token, pending=preflight_pending)
+            if not preflight_pending:
+                housekeeping_checked = True
+                token = progress.start("housekeeping", step=step_index + 1)
+                try:
+                    housekeeping = control_housekeeping(housekeeping_args)
+                except BaseException as exc:
+                    progress.fail(token, exc)
+                    raise
+                progress.end(
+                    token,
+                    mutated=bool(housekeeping.get("mutated")),
+                    candidate_count=int((housekeeping.get("cleanup") or {}).get("candidate_count") or 0),
+                    result_update_count=int((housekeeping.get("result_update") or {}).get("request_count") or 0),
+                )
+                if housekeeping_has_reportable_work(housekeeping):
+                    actions.append(housekeeping)
+        token = progress.start("control_step", step=step_index + 1)
+        try:
+            result = control_run_one_step(step_args)
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        progress.end(
+            token,
+            action=result.get("action", ""),
+            mutated=bool(result.get("mutated")),
+            worker_run_status=result.get("worker_run_status", ""),
+        )
         actions.append(result)
         if not control_step_should_continue(result):
             break
 
     if not actions:
-        final_refresh_payload = final_worker_refresh()
-        report = write_run_report("no_op", None, None, ["No control-plane action was selected."])
-        notification = notify_gmail(
-            action="no_op",
-            item=None,
-            dispatch_result=None,
-            report=report,
-            send=args.send_gmail,
-            force=args.force_notify,
-            to_address=args.to,
-        )
-        return {
+        token = progress.start("final_worker_refresh")
+        try:
+            final_refresh_payload = final_worker_refresh()
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        progress.end(token, mutated=bool(final_refresh_payload["mutated"]), refreshed_count=final_refresh_payload["refreshed_count"])
+        token = progress.start("write_report", action="no_op")
+        try:
+            report = write_run_report("no_op", None, None, ["No control-plane action was selected."])
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        progress.end(token, report_path=workspace_relative(report))
+        token = progress.start("gmail_notification", action="no_op", send=bool(args.send_gmail))
+        try:
+            notification = notify_gmail(
+                action="no_op",
+                item=None,
+                dispatch_result=None,
+                report=report,
+                send=args.send_gmail,
+                force=args.force_notify,
+                to_address=args.to,
+            )
+        except BaseException as exc:
+            progress.fail(token, exc)
+            raise
+        gmail_summary = gmail_summary_from_notification(notification)
+        progress.end(token, delivery_status=str(gmail_summary.get("delivery_status") or ""))
+        payload = {
             "ok": True,
             "mutated": bool(final_refresh_payload["mutated"]),
             "action": "no_op",
             "final_refresh": final_refresh_payload,
             "notification": notification,
-            "gmail_summary": gmail_summary_from_notification(notification),
+            "gmail_summary": gmail_summary,
             "report_path": workspace_relative(report),
         }
+        payload["phase_timings"] = progress.summary()
+        progress.emit("run", "done", action=payload["action"], action_count=0)
+        return payload
 
     if len(actions) >= int(args.max_management_actions) and control_step_should_continue(actions[-1]):
         notes.append(f"Stopped after max_management_actions={args.max_management_actions}; more lanes may remain for the next heartbeat.")
 
     mark_sub_action_notification_previews(actions)
-    final_refresh_payload = final_worker_refresh()
+    token = progress.start("final_worker_refresh")
+    try:
+        final_refresh_payload = final_worker_refresh()
+    except BaseException as exc:
+        progress.fail(token, exc)
+        raise
+    progress.end(token, mutated=bool(final_refresh_payload["mutated"]), refreshed_count=final_refresh_payload["refreshed_count"])
     if final_refresh_payload["mutated"]:
         notes.append(
             "Final worker runner refresh updated "
             f"{final_refresh_payload['refreshed_count']} detached runner state(s) before notification."
         )
 
-    report = write_multi_action_report(actions, notes)
+    token = progress.start("write_report", action="multi_action", action_count=len(actions))
+    try:
+        report = write_multi_action_report(actions, notes)
+    except BaseException as exc:
+        progress.fail(token, exc)
+        raise
+    progress.end(token, report_path=workspace_relative(report))
     batch_item = {
         "id": f"control-plane-multi-action-{run_timestamp()}",
         "kind": "control_plane_multi_action",
@@ -10537,16 +10886,23 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         "title": f"{len(actions)} control-plane actions",
         "actions": actions,
     }
-    notification = notify_gmail(
-        action="multi_action",
-        item=batch_item,
-        dispatch_result=None,
-        report=report,
-        send=args.send_gmail,
-        force=args.force_notify,
-        to_address=args.to,
-    )
-    return {
+    token = progress.start("gmail_notification", action="multi_action", send=bool(args.send_gmail))
+    try:
+        notification = notify_gmail(
+            action="multi_action",
+            item=batch_item,
+            dispatch_result=None,
+            report=report,
+            send=args.send_gmail,
+            force=args.force_notify,
+            to_address=args.to,
+        )
+    except BaseException as exc:
+        progress.fail(token, exc)
+        raise
+    gmail_summary = gmail_summary_from_notification(notification)
+    progress.end(token, delivery_status=str(gmail_summary.get("delivery_status") or ""))
+    payload = {
         "ok": True,
         "mutated": any(bool(action.get("mutated")) for action in actions) or bool(final_refresh_payload["mutated"]),
         "action": "multi_action",
@@ -10554,9 +10910,12 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         "action_count": len(actions),
         "final_refresh": final_refresh_payload,
         "notification": notification,
-        "gmail_summary": gmail_summary_from_notification(notification),
+        "gmail_summary": gmail_summary,
         "report_path": workspace_relative(report),
     }
+    payload["phase_timings"] = progress.summary()
+    progress.emit("run", "done", action=payload["action"], action_count=len(actions))
+    return payload
 
 
 def next_worker_batch_item(
@@ -11452,6 +11811,7 @@ def main() -> int:
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--operator-json", action="store_true")
+    parser.add_argument("--progress-jsonl", action="store_true")
     parser.add_argument("--owner-area")
     parser.add_argument("--worker-lane")
     parser.add_argument("--conflict-key")
