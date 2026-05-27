@@ -135,20 +135,29 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    control-plane `needs_user` backlog so the decision is still visible without
    spending tokens inside the worker thread.
 22. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
-23. Include a natural-language Codex App operator view in `run-once --json`:
+23. Include a natural-language Codex App operator view in `run-once --operator-json --json`:
    `codex_app_message`, `operator_message`, `operator_inbox`, and
    `digest_counts`. The heartbeat should report `codex_app_message` first.
    Paths, ids, queue states, and result paths are detail, not the primary
-   operator surface.
+   operator surface. `gmail_summary` is the authoritative Gmail delivery field
+   for the run; nested action notifications are previews because sub-actions
+   suppress Gmail and must not be used to say whether the heartbeat sent mail.
+   The operator JSON output intentionally omits nested `actions[].notification`
+   so the heartbeat cannot mistake a sub-action preview for the run-level Gmail
+   delivery.
 23. Include a natural-language digest in useful Gmail notifications:
    worker-confirmed decision items, approval-gated legacy candidates,
    close-candidates, and the next discovery lane.
 24. Send Gmail only as a concise status notification when there is something useful for the user.
+25. Before returning a non-dry-run heartbeat result, refresh detached worker
+   runner state one final time and mirror any completed/lost runner status into
+   `queue.jsonl` and `workers/registry.json`. This keeps App output from saying a
+   just-finished detached worker is still running until the next heartbeat.
 
 Manual heartbeat-equivalent run:
 
 ```bash
-python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --json
+python3 apps/route2048/control_plane.py run-once --sandbox workspace-write --allow-staging-deploy --operator-json --json
 ```
 
 Manual digest preview:
@@ -415,7 +424,11 @@ The staging release worker may update the `staging` branch ref from `develop`
 without switching the editor checkout away from `develop`. It then runs the
 route2048 deploy contract through the workspace-deploy runner. The worker
 thread belongs to the Codex App `codex-automation` project, but every deploy
-command must explicitly target `/Users/takatoshi/workspace`.
+command must explicitly target `/Users/takatoshi/workspace`. Release workers
+still start with `-C codex-automation`; only the release lane receives an extra
+Codex writable root for `/Users/takatoshi/workspace/apps/route2048`, so staging
+branch promotion and deploy evidence can touch the canonical product checkout
+without moving the thread out of the automation project.
 
 ```bash
 git -C /Users/takatoshi/workspace/apps/route2048 branch -f staging develop
@@ -432,9 +445,11 @@ Production release automation is approval-only. The control plane may report a
 prod release candidate, but it must not fast-forward `master` or run prod
 `release apply` without explicit human approval in this thread.
 
-Gmail notification preview is included in the `run-once` JSON output. To send a
-real notification, pass `--send-gmail`; use `--force-notify` only when a
-deduped notification must be resent.
+Gmail notification preview is included in the full `run-once` JSON output. For
+heartbeat/operator use, prefer `--operator-json` and read only
+`gmail_status_line` / `gmail_summary`; do not inspect nested sub-action
+notifications. To send a real notification, pass `--send-gmail`; use
+`--force-notify` only when a deduped notification must be resent.
 
 ## Worker Dispatch
 
@@ -459,6 +474,10 @@ back under `workers/runs/`. The next heartbeat refreshes
 
 `workers/runs/` is ignored runtime state. The durable state remains the queue,
 workorders, result JSON, and worker registry.
+
+Release worker dispatches include `--add-dir /Users/takatoshi/workspace/apps/route2048`.
+Investigation and fix workers do not receive that extra writable root; they keep
+product edits in `codex-automation/.worktrees/route2048`.
 
 After every successful dispatch, the helper also registers the worker's
 `display_name` in Codex local thread metadata (`state_5.sqlite` and

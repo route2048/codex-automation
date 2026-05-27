@@ -30,6 +30,7 @@ AUTOMATION_ROOT = CONTROL_ROOT.parents[1]
 PRODUCT_ROOT = AUTOMATION_ROOT / ".worktrees" / "route2048"
 CANONICAL_PRODUCT_ROOT = WORKSPACE_ROOT / "apps" / "route2048"
 PRODUCT_WORKTREE_BRANCH = "codex/automation-route2048"
+RELEASE_WORKER_WRITABLE_ROOTS = (CANONICAL_PRODUCT_ROOT,)
 STATE_PATH = CONTROL_ROOT / "state.json"
 QUEUE_PATH = CONTROL_ROOT / "queue.jsonl"
 WORKERS_PATH = CONTROL_ROOT / "workers" / "registry.json"
@@ -4295,6 +4296,14 @@ def codex_cd_arg() -> str:
     return str(AUTOMATION_ROOT.relative_to(WORKSPACE_ROOT))
 
 
+def worker_extra_writable_roots(*, allow_staging_release: bool) -> list[Path]:
+    """Return extra Codex writable roots required by a worker lane."""
+
+    if allow_staging_release:
+        return list(RELEASE_WORKER_WRITABLE_ROOTS)
+    return []
+
+
 def build_worker_prompt(
     user_prompt: str,
     done_token: str,
@@ -4310,6 +4319,11 @@ def build_worker_prompt(
         raise SystemExit("worker done token must use the configured prefix")
     done_suffix = done_token.removeprefix(WORKER_DONE_PREFIX)
     if allow_staging_release:
+        product_boundary = (
+            "- Release worker exception: keep control-plane files under codex-automation/apps/route2048, but the staging "
+            "release may use /Users/takatoshi/workspace/apps/route2048 for branch-ref promotion and workspace-deploy evidence. "
+            "Do not make arbitrary product edits there."
+        )
         escalation_boundary = (
             "- Stop and ask before touching auth, security, payments, billing, provider state, DB schema, migrations, secrets, "
             "dependency updates, destructive cleanup, broad refactors, cross-service behavior, ambiguous product/UX specifications, "
@@ -4322,6 +4336,10 @@ def build_worker_prompt(
             "or arbitrary deploy commands."
         )
     elif allow_merge_resolution:
+        product_boundary = (
+            "- Keep product investigation and edits under codex-automation/.worktrees/route2048 unless the merge-resolution "
+            "workorder explicitly requires carrying forward existing canonical dirty edits."
+        )
         escalation_boundary = (
             "- Stop and ask before touching auth, security, payments, billing, deploy/provider state, DB schema, "
             "migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, "
@@ -4336,6 +4354,7 @@ def build_worker_prompt(
             "or use git add ."
         )
     elif allow_product_commit:
+        product_boundary = "- Keep product investigation and edits under codex-automation/.worktrees/route2048."
         escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
         operation_boundary = (
             "- Fix worker exception: product edits and explicit-path git commit are allowed only inside "
@@ -4343,6 +4362,7 @@ def build_worker_prompt(
             "run migrations, destroy resources, change Auth0, change secrets, mutate provider state, push, or edit apps/route2048 directly."
         )
     else:
+        product_boundary = "- Keep product investigation and edits under codex-automation/.worktrees/route2048."
         escalation_boundary = "- Stop and ask before touching auth, security, payments, billing, deploy, provider state, DB schema, migrations, secrets, dependency updates, destructive cleanup, broad refactors, cross-service behavior, or ambiguous product/UX specifications."
         operation_boundary = "- Do not deploy, run Docker, run migrations, destroy resources, change Auth0, change secrets, mutate provider state, stage, commit, or push."
     return "\n".join(
@@ -4353,7 +4373,7 @@ def build_worker_prompt(
             "",
             "Boundaries:",
             "- Keep control-plane state, queue, workorders, result JSON, and registry under codex-automation/apps/route2048.",
-            "- Keep product investigation and edits under codex-automation/.worktrees/route2048.",
+            product_boundary,
             "- Do not edit apps/route2048 unless the workorder is an explicit promotion or merge-resolution task.",
             escalation_boundary,
             operation_boundary,
@@ -4375,6 +4395,7 @@ def build_codex_argv(
     resume_session_id: str | None,
     sandbox: str,
     approval_policy: str,
+    extra_writable_roots: list[Path] | None = None,
 ) -> list[str]:
     """Build an interactive Codex CLI command, not `codex exec`."""
 
@@ -4382,12 +4403,18 @@ def build_codex_argv(
         "codex",
         "-C",
         codex_cd_arg(),
-        "-s",
-        sandbox,
-        "-a",
-        approval_policy,
-        "--no-alt-screen",
     ]
+    for root in extra_writable_roots or []:
+        base.extend(["--add-dir", str(root)])
+    base.extend(
+        [
+            "-s",
+            sandbox,
+            "-a",
+            approval_policy,
+            "--no-alt-screen",
+        ]
+    )
     if resume_session_id:
         return [*base, "resume", resume_session_id]
     return base
@@ -5511,6 +5538,7 @@ def build_release_workorder(item: dict[str, Any]) -> dict[str, Any]:
             "deploy_app": "route2048",
             "deploy_env": env,
             "isolated_release_apply": True,
+            "release_worker_writable_roots": [str(path) for path in RELEASE_WORKER_WRITABLE_ROOTS],
         },
         "result_path": workspace_relative(result_path),
         "result_schema": {
@@ -6532,6 +6560,51 @@ def action_result_summary(result: dict[str, Any]) -> str:
     item = result.get("selected_item") or {}
     title = item.get("title") or item.get("id") or "-"
     return f"{action}: {title}"
+
+
+def gmail_summary_from_notification(notification: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the authoritative top-level Gmail delivery summary for operator output."""
+
+    notification = notification or {}
+    delivery = notification.get("delivery") if isinstance(notification.get("delivery"), dict) else {}
+    delivery_status = str(notification.get("delivery_status") or delivery.get("status") or "unknown")
+    message_id = str(notification.get("message_id") or delivery.get("message_id") or "")
+    thread_id = str(notification.get("thread_id") or delivery.get("thread_id") or "")
+    sent = bool(notification.get("sent") or (delivery_status == "sent" and message_id))
+    return {
+        "delivery_status": delivery_status,
+        "deduped": bool(notification.get("deduped")),
+        "message_id": message_id,
+        "previous_message_id": str(notification.get("previous_message_id") or ""),
+        "previous_sent_at": str(notification.get("previous_sent_at") or ""),
+        "send_requested": bool(notification.get("send_requested")),
+        "sent": sent,
+        "sent_at": str(notification.get("sent_at") or ""),
+        "subject": str(notification.get("subject") or ""),
+        "thread_id": thread_id,
+    }
+
+
+def gmail_summary_line(summary: dict[str, Any] | None) -> str:
+    """Return one truthful Gmail line for Codex App messages."""
+
+    if not summary:
+        return ""
+    status = str(summary.get("delivery_status") or "unknown")
+    message_id = str(summary.get("message_id") or "")
+    if summary.get("sent"):
+        suffix = f" message_id={message_id}" if message_id else ""
+        return f"Gmail: 送信済み{suffix}"
+    if status == "deduped":
+        suffix = f" message_id={message_id}" if message_id else ""
+        return f"Gmail: 同一通知済みのため再送なし{suffix}"
+    if status == "skipped":
+        return "Gmail: 通知する新しい状態がないため送信なし"
+    if status == "dry_run":
+        return "Gmail: previewのみ、実送信なし"
+    if status == "send_returned_without_message_id":
+        return "Gmail: 送信APIは戻りましたが message_id 未確認"
+    return f"Gmail: {status}"
 
 
 def write_multi_action_report(actions: list[dict[str, Any]], notes: list[str]) -> Path:
@@ -8987,6 +9060,10 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
     if not fix_items and not new_findings and not approval_packages:
         lines.extend(["", "今すぐ人間が見るべき項目はありません。"])
 
+    gmail_line = gmail_summary_line(payload.get("gmail_summary") if isinstance(payload.get("gmail_summary"), dict) else None)
+    if gmail_line:
+        lines.extend(["", gmail_line])
+
     return "\n".join(lines)
 
 
@@ -9014,6 +9091,10 @@ def attach_operator_view(payload: dict[str, Any], *, command: str) -> dict[str, 
         operator_message = "現在の control-plane 状態を Codex App 向けに整理しました。"
     else:
         operator_message = control_plane_operator_message(action, item, dispatch_result) or action_result_summary(payload)
+    if "gmail_summary" not in payload and isinstance(payload.get("notification"), dict):
+        payload["gmail_summary"] = gmail_summary_from_notification(payload["notification"])
+    if isinstance(payload.get("gmail_summary"), dict):
+        payload["gmail_status_line"] = gmail_summary_line(payload["gmail_summary"])
     payload["operator_message"] = operator_message
     payload["digest_counts"] = digest.get("counts", {})
     payload["operator_inbox"] = digest.get("operator_inbox") or build_operator_inbox(digest)
@@ -9022,6 +9103,155 @@ def attach_operator_view(payload: dict[str, Any], *, command: str) -> dict[str, 
     if command == "digest":
         payload["digest"] = digest
     return payload
+
+
+def compact_operator_item(item: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a small selected-item summary safe for heartbeat display."""
+
+    if not isinstance(item, dict):
+        return {}
+    keys = (
+        "id",
+        "kind",
+        "title",
+        "display_name",
+        "owner_area",
+        "dispatch_owner_area",
+        "status",
+        "session_id",
+        "workorder_path",
+    )
+    return {key: item[key] for key in keys if item.get(key) not in (None, "", [])}
+
+
+def compact_operator_dispatch(dispatch: dict[str, Any] | None) -> dict[str, Any]:
+    """Return dispatch details without nested prompts or notification previews."""
+
+    if not isinstance(dispatch, dict):
+        return {}
+    keys = (
+        "mode",
+        "owner_area",
+        "worker_lane",
+        "conflict_key",
+        "display_name",
+        "workorder_id",
+        "session_id",
+        "runner_status",
+        "worker_start_state",
+        "runner_run_id",
+        "extra_writable_roots",
+        "allow_staging_release",
+        "allow_product_commit",
+        "allow_merge_resolution",
+    )
+    compact = {key: dispatch[key] for key in keys if dispatch.get(key) not in (None, "", [])}
+    network_preflight = dispatch.get("network_preflight")
+    if isinstance(network_preflight, dict):
+        compact["network_preflight"] = {
+            key: network_preflight.get(key)
+            for key in ("required", "ok", "skipped", "reason")
+            if network_preflight.get(key) not in (None, "")
+        }
+    command = str(dispatch.get("command") or "")
+    if command:
+        compact["command"] = command
+    return compact
+
+
+def compact_operator_action(result: dict[str, Any]) -> dict[str, Any]:
+    """Return one compact action summary for operator JSON."""
+
+    compact: dict[str, Any] = {
+        "action": result.get("action", "unknown"),
+        "mutated": bool(result.get("mutated")),
+        "summary": action_result_summary(result),
+    }
+    for key in ("report_path", "session_id", "worker_run_status", "worker_start_state", "workorder_path"):
+        if result.get(key) not in (None, "", []):
+            compact[key] = result[key]
+    selected_item = compact_operator_item(result.get("selected_item") if isinstance(result.get("selected_item"), dict) else None)
+    if selected_item:
+        compact["selected_item"] = selected_item
+    dispatch = compact_operator_dispatch(result.get("dispatch") if isinstance(result.get("dispatch"), dict) else None)
+    if dispatch:
+        compact["dispatch"] = dispatch
+    if isinstance(result.get("dispatches"), list):
+        compact["dispatches"] = [
+            compact_operator_action(dispatch_result)
+            for dispatch_result in result["dispatches"]
+            if isinstance(dispatch_result, dict)
+        ]
+    if isinstance(result.get("sync"), dict):
+        sync = result["sync"]
+        compact["sync"] = {
+            "synced_count": len(sync.get("synced") or []),
+            "missing_count": len(sync.get("missing") or []),
+            "skipped_count": len(sync.get("skipped") or []),
+        }
+    if isinstance(result.get("auto_commit"), dict):
+        auto_commit = result["auto_commit"]
+        compact["auto_commit"] = {
+            "commit_count": len(auto_commit.get("commits") or []),
+            "blocked_count": len(auto_commit.get("blocked_entries") or []),
+            "skipped_count": len(auto_commit.get("skipped_groups") or []),
+        }
+    if isinstance(result.get("cleanup"), dict):
+        cleanup = result["cleanup"]
+        compact["cleanup"] = {
+            "applied_count": cleanup.get("applied_count", 0),
+            "candidate_count": cleanup.get("candidate_count", 0),
+        }
+    if isinstance(result.get("result_update"), dict):
+        result_update = result["result_update"]
+        compact["result_update"] = {
+            "request_count": result_update.get("request_count", 0),
+            "selected_count": result_update.get("selected_count", 0),
+        }
+    return compact
+
+
+def operator_inbox_counts(inbox: dict[str, Any]) -> dict[str, int]:
+    """Return counts for the compact operator inbox."""
+
+    keys = (
+        "system_blockers",
+        "system_actions",
+        "safe_fix_candidates",
+        "new_findings",
+        "approval_packages",
+        "close_candidates",
+    )
+    return {key: len(inbox.get(key) or []) for key in keys}
+
+
+def operator_json_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact heartbeat payload that omits nested sub-action notifications."""
+
+    inbox = payload.get("operator_inbox") if isinstance(payload.get("operator_inbox"), dict) else {}
+    compact: dict[str, Any] = {
+        "ok": payload.get("ok", True),
+        "mutated": bool(payload.get("mutated")),
+        "action": payload.get("action", ""),
+        "action_count": int(payload.get("action_count") or len(payload.get("actions") or [])),
+        "operator_message": payload.get("operator_message", ""),
+        "codex_app_message": payload.get("codex_app_message", ""),
+        "gmail_status_line": payload.get("gmail_status_line", ""),
+        "gmail_summary": payload.get("gmail_summary") if isinstance(payload.get("gmail_summary"), dict) else None,
+        "digest_counts": payload.get("digest_counts", {}),
+        "operator_inbox_counts": operator_inbox_counts(inbox),
+        "report_path": payload.get("report_path") or "",
+        "state_reference": RUNTIME_STATE_REFERENCE,
+    }
+    if isinstance(payload.get("final_refresh"), dict):
+        compact["final_refresh"] = payload["final_refresh"]
+    actions = payload.get("actions")
+    if isinstance(actions, list):
+        compact["actions"] = [compact_operator_action(action) for action in actions if isinstance(action, dict)]
+    selected_item = compact_operator_item(payload.get("selected_item") if isinstance(payload.get("selected_item"), dict) else None)
+    if selected_item:
+        compact["selected_item"] = selected_item
+    return compact
 
 
 def control_plane_operator_message(action: str, item: dict[str, Any] | None, dispatch_result: dict[str, Any] | None) -> str:
@@ -10192,6 +10422,38 @@ def housekeeping_has_reportable_work(payload: dict[str, Any]) -> bool:
     )
 
 
+def mark_sub_action_notification_previews(actions: list[dict[str, Any]]) -> None:
+    """Mark nested action notifications as non-authoritative heartbeat previews."""
+
+    for result in actions:
+        notification = result.get("notification")
+        if isinstance(notification, dict):
+            notification["authoritative_for_run"] = False
+            notification["scope"] = "sub_action_preview"
+
+
+def final_worker_refresh() -> dict[str, Any]:
+    """Refresh detached worker state once more before reporting heartbeat output."""
+
+    refresh_payload = refresh_worker_runs()
+    workers = refresh_payload["workers"]
+    queue = read_queue()
+    queue_changed = sync_queue_worker_run_state(queue, workers)
+    waiting_changed = reconcile_worker_waiting_state(queue, workers)
+    if queue_changed:
+        write_queue(queue)
+    if waiting_changed:
+        write_json(WORKERS_PATH, workers)
+    return {
+        "mutated": bool(refresh_payload["mutated"] or queue_changed or waiting_changed),
+        "queue_changed": queue_changed,
+        "refreshed": refresh_payload["refreshed"],
+        "refreshed_count": len(refresh_payload["refreshed"]),
+        "waiting_changed": waiting_changed,
+        "worker_registry_changed": bool(refresh_payload["mutated"] or waiting_changed),
+    }
+
+
 def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     """Run one heartbeat, allowing short management lanes to advance in sequence."""
 
@@ -10215,6 +10477,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             "action_count": len(actions),
             "batch_mode": "housekeeping_preview",
         }
+        mark_sub_action_notification_previews(actions)
         payload["max_management_actions"] = args.max_management_actions
         return payload
 
@@ -10233,6 +10496,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             break
 
     if not actions:
+        final_refresh_payload = final_worker_refresh()
         report = write_run_report("no_op", None, None, ["No control-plane action was selected."])
         notification = notify_gmail(
             action="no_op",
@@ -10245,14 +10509,24 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
         )
         return {
             "ok": True,
-            "mutated": False,
+            "mutated": bool(final_refresh_payload["mutated"]),
             "action": "no_op",
+            "final_refresh": final_refresh_payload,
             "notification": notification,
+            "gmail_summary": gmail_summary_from_notification(notification),
             "report_path": workspace_relative(report),
         }
 
     if len(actions) >= int(args.max_management_actions) and control_step_should_continue(actions[-1]):
         notes.append(f"Stopped after max_management_actions={args.max_management_actions}; more lanes may remain for the next heartbeat.")
+
+    mark_sub_action_notification_previews(actions)
+    final_refresh_payload = final_worker_refresh()
+    if final_refresh_payload["mutated"]:
+        notes.append(
+            "Final worker runner refresh updated "
+            f"{final_refresh_payload['refreshed_count']} detached runner state(s) before notification."
+        )
 
     report = write_multi_action_report(actions, notes)
     batch_item = {
@@ -10274,11 +10548,13 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "mutated": any(bool(action.get("mutated")) for action in actions),
+        "mutated": any(bool(action.get("mutated")) for action in actions) or bool(final_refresh_payload["mutated"]),
         "action": "multi_action",
         "actions": actions,
         "action_count": len(actions),
+        "final_refresh": final_refresh_payload,
         "notification": notification,
+        "gmail_summary": gmail_summary_from_notification(notification),
         "report_path": workspace_relative(report),
     }
 
@@ -10663,6 +10939,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--dry-run is only valid with auto-commit, legacy-import, product-auto-commit, product-sync, release-status, retention, run-once, worker-cleanup, worker-dispatch, or worker-sync")
     if args.command != "legacy-import" and args.compact:
         raise SystemExit("--compact is only valid with legacy-import --dry-run")
+    if args.command not in {"digest", "run-once"} and args.operator_json:
+        raise SystemExit("--operator-json is only valid with digest or run-once")
     if args.command == "legacy-import" and not args.dry_run:
         raise SystemExit("legacy-import currently supports --dry-run only")
     if args.compact and not args.dry_run:
@@ -10737,9 +11015,13 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
     requested_display_name = str(args.display_name or "").strip()
     display_name = requested_display_name or (existing_worker.get("display_name") if existing_worker else "") or display_name_for_owner(worker_lane)
-    allow_staging_release = bool(getattr(args, "allow_staging_release", False))
+    allow_staging_release = bool(
+        getattr(args, "allow_staging_release", False)
+        or (owner_area == RELEASE_OWNER_AREA and getattr(args, "allow_staging_deploy", False))
+    )
     allow_product_commit = bool(getattr(args, "allow_product_commit", False))
     allow_merge_resolution = bool(getattr(args, "allow_merge_resolution", False))
+    extra_writable_roots = worker_extra_writable_roots(allow_staging_release=allow_staging_release)
     prompt = build_worker_prompt(
         args.prompt,
         done_token,
@@ -10752,6 +11034,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         resume_session_id=existing_worker.get("session_id") if existing_worker else None,
         sandbox=args.sandbox,
         approval_policy=args.approval_policy,
+        extra_writable_roots=extra_writable_roots,
     )
     mode = "resume" if existing_worker else "new"
     prompt_digest = compact_digest(prompt)
@@ -10770,6 +11053,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "cwd": str(WORKSPACE_ROOT.relative_to(WORKSPACE_ROOT) or "."),
         "codex_cd": codex_cd_arg(),
         "dry_run": args.dry_run,
+        "extra_writable_roots": [str(path) for path in extra_writable_roots],
         "allow_staging_release": allow_staging_release,
         "allow_product_commit": allow_product_commit,
         "allow_merge_resolution": allow_merge_resolution,
@@ -10839,6 +11123,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "argv": argv,
                 "display_name": display_name,
                 "done_token": done_token,
+                "extra_writable_roots": [str(path) for path in extra_writable_roots],
                 "owner_area": owner_area,
                 "worker_lane": worker_lane,
                 "conflict_key": conflict_key,
@@ -11166,6 +11451,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--operator-json", action="store_true")
     parser.add_argument("--owner-area")
     parser.add_argument("--worker-lane")
     parser.add_argument("--conflict-key")
@@ -11234,6 +11520,8 @@ def main() -> int:
         payload = validate()
     if args.command in {"digest", "run-once"}:
         payload = attach_operator_view(payload, command=args.command)
+    if args.operator_json:
+        payload = operator_json_payload(payload)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     else:
