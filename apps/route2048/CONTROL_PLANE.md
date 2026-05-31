@@ -64,7 +64,10 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    pending worker result JSON files before any housekeeping, release work,
    integration, or new dispatch. Result JSON is the highest-priority source of
    truth; if a result exists, the queue must stop showing that item as merely
-   running.
+   running. A valid deterministic `workorders/<id>.result.json` is enough to
+   complete a detached runner even if the Codex TUI never emitted the sentinel;
+   after that result is observed, the control plane terminates the stale runner
+   process and treats the result file as authoritative.
 5. Normalize worker runner state. A detached worker without a known Codex
    session/thread is `runner_started_without_session`, not a normal confirmed
    worker. If it later writes a valid result but still has no session id, treat
@@ -92,19 +95,27 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
 8. If a dispatched worker has not written its result JSON and its detached
    runner is no longer running, resume that worker and request the missing
    result.
-9. Classify dirty files in the canonical checkout. Safe groups are auto-committed on `develop`; high-risk entries are recorded but do not globally stop ref-based automation.
-10. Classify dirty files in `codex-automation/.worktrees/route2048`. Safe worker leftovers are auto-committed on `codex/automation-route2048`; high-risk entries are recorded and left for review. The shared worktree commit window stays closed while a running product-edit worker still owns it. If the automation product worktree is already at the canonical `develop` ref and has no committed worker changes to integrate, review-gated dirty leftovers do not globally stop the ref-based release lane.
+9. Classify dirty files in the canonical checkout. Dirty groups are presumed to be AI-agent commit leftovers and are auto-committed on `develop` unless Git conflict status, ignored/generated paths, or secret/runtime-looking paths make commit itself unsafe. Auth, payments, DB migration, dependency, deploy, and provider paths remain execution-gated after commit; deploy, provider mutation, Auth0 changes, dependency rollout, and migration execution still require their normal gates.
+10. Classify dirty files in `codex-automation/.worktrees/route2048`. Worker leftovers are presumed to be commit leftovers and are auto-committed on `codex/automation-route2048` unless Git conflict status, ignored/generated paths, secret/runtime-looking paths, broken git metadata, or a running product-edit worker makes commit itself unsafe. Execution-gated surfaces remain gated after commit. If the automation product worktree is already at the canonical `develop` ref and has no committed worker changes to integrate, unrelated commit-unsafe leftovers do not globally stop the ref-based release lane.
 11. Sync `codex-automation/.worktrees/route2048` to the canonical `develop` ref when it is behind before any new worker dispatch.
 12. If the automation product worktree has committed worker changes ahead of `develop`, integrate them into canonical `develop` with fast-forward/rebase gates.
 13. If no product sync or integration action is pending, evaluate the staging release lane.
 14. If a committed `develop` change is ready, dispatch at most one staging release worker.
+   Release dispatch requires a stable source snapshot. If the same heartbeat
+   just auto-committed canonical files, auto-committed product-worktree files,
+   synced the product worktree, or integrated product-worktree commits into
+   canonical `develop`, stop after that source-changing action and let the next
+   heartbeat evaluate release from the final ref.
 15. Before dispatching a deploy/release/provider-network worker, run the
-   control-plane worker network preflight. For `workspace-write`, the local
-   Codex config must have `sandbox_workspace_write.network_access = true`.
-   The host-side preflight must resolve the route2048 AWS endpoints and, for
-   deploy/release lanes, pass read-only STS/S3 checks. If this fails, do not
-   start or reuse a worker for the network-dependent task; leave the item in
-   `needs_user` with the preflight evidence.
+   control-plane worker network preflight. Network-dependent workers must get a
+   single effective network contract: the runner adds the Codex CLI override
+   `sandbox_workspace_write.network_access=true` for that worker, and the
+   host-side preflight evaluates that effective setting instead of only the
+   global config file. The host-side preflight must resolve the route2048 AWS
+   endpoints and, for deploy/release lanes, pass read-only STS/S3 checks. If
+   this fails, do not start or reuse a worker for the network-dependent task;
+   leave the item in `needs_user` with the preflight evidence and say that the
+   worker was not started.
 16. If no blocking source-sync or release gate is pending, dispatch a small
    batch of independent workers and then stop; the control plane does not wait
    for worker completion.
@@ -135,6 +146,10 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    control-plane `needs_user` backlog so the decision is still visible without
    spending tokens inside the worker thread.
 22. Record every worker dispatch in `workorders/` and update `workers/registry.json`.
+   The registry is normalized by `(session_id, worker_lane)` during refresh so
+   one Codex App thread has one live worker record. Older release workorders for
+   the same lane are marked `superseded` once `develop` moves to a newer release
+   head, rather than continuing to look like active operator decisions.
 23. Include a natural-language Codex App operator view in `run-once --operator-json --json`:
    `codex_app_message`, `operator_message`, `operator_inbox`, and
    `digest_counts`. The heartbeat should report `codex_app_message` first.
@@ -145,6 +160,10 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
    The operator JSON output intentionally omits nested `actions[].notification`
    so the heartbeat cannot mistake a sub-action preview for the run-level Gmail
    delivery.
+   Before creating the final operator JSON, re-read the current canonical
+   checkout, automation product worktree, and `develop...staging` refs. Include
+   that final snapshot in `current_state` and the human message so the App view
+   is anchored to the latest observed state, not just the first selected action.
 24. For heartbeat execution, pass `--progress-jsonl` together with
    `--operator-json`. Progress events are written as JSONL to stderr, while the
    final compact operator JSON remains on stdout. Operators and supervising LLMs
@@ -269,20 +288,22 @@ python3 apps/route2048/control_plane.py auto-commit --json
 `run-once` first syncs pending worker results through repeated short steps. If
 no result file is waiting but a dispatched worker has not written its result, it
 resumes that worker and asks for the missing result JSON. If no worker result is
-pending, it classifies dirty files in canonical `apps/route2048`. Safe dirty groups are
-committed on `develop` with explicit pathspecs and JSON state updates; `.env`, secrets,
-auth, payments, DB migrations, dependency manifests, provider state, and other
-approval-gated paths are left uncommitted and recorded as blocked entries. Dirty
-canonical files are not deployed directly. The same heartbeat may then sync or
-integrate the automation product worktree against the committed `develop` ref,
-evaluate staging release, and dispatch a worker batch when no blocking gate
-remains.
+pending, it classifies dirty files in canonical `apps/route2048`. Dirty groups are
+committed on `develop` with explicit pathspecs and JSON state updates unless
+commit itself is unsafe: conflicts, ignored/generated paths, or secret/runtime-looking
+paths stay blocked. Auth, payments, DB migrations, dependency manifests, deploy
+manifests, and provider state are no longer commit blockers; they are recorded as
+execution-gated entries so migration execution, dependency rollout, deploy,
+provider mutation, Auth0 changes, and secret changes still require their normal
+gates. Dirty canonical files are not deployed directly. After a canonical auto-commit, the
+heartbeat stops before release or worker dispatch so the next run starts from a
+fresh, final source snapshot.
 
 If the automation product worktree is behind `develop`, a syncable worktree is
-fast-forwarded and the same heartbeat may continue to release evaluation or
-worker dispatch. If the automation product worktree has committed worker changes ahead of
+fast-forwarded and then the heartbeat stops; release evaluation and new worker
+dispatch happen on the next heartbeat. If the automation product worktree has committed worker changes ahead of
 `develop`, the control plane rebases it onto current `develop` when needed, then
-fast-forwards canonical `develop`. Dirty canonical checkout files do not block
+fast-forwards canonical `develop` and stops before release dispatch. Dirty canonical checkout files do not block
 this integration when their paths are disjoint from the committed worker-change
 paths. Dirty automation product worktree files also do not block integration
 when they are only unrelated leftovers and do not overlap the committed
@@ -291,14 +312,14 @@ Codex App / JSON state item instead of silently resolving semantics.
 
 If both the canonical checkout and automation product worktree are dirty, the
 control plane handles them in deterministic lanes instead of mixing them. It
-auto-commits safe canonical groups first, opens a short shared-worktree commit
-window when no product-edit worker is still running, auto-commits safe
+auto-commits canonical groups first, opens a short shared-worktree commit
+window when no product-edit worker is still running, auto-commits
 automation worktree groups next, then integrates committed worker changes even
-if unrelated blocked leftovers remain dirty. It stops only when canonical or
+if unrelated commit-unsafe leftovers remain dirty. It stops only when canonical or
 product dirty paths overlap the integration paths. A
-`package.json` change is safe only when JSON comparison proves the top-level
-`scripts` object is the only changed dependency-manifest field; dependency,
-package manager, workspace, engine, or lockfile changes remain blocked.
+`package.json` script-only change carries no dependency execution gate; dependency,
+package manager, workspace, engine, or lockfile changes are committed but marked
+execution-gated until dependency install/test/deploy gates pass.
 Paths matched by gitignore rules are also blocked from autonomous commit even
 when they are already tracked. The control plane must not use `git add -f` for
 generated or ignored paths such as `client/src-tauri/gen/`; those
@@ -312,12 +333,15 @@ before notification.
 Auto-commit classification uses inferred change-sets, not only file owner
 groups. The control plane extracts bounded path/diff terms such as
 `llm-accounting-outbox`, `shared-engine`, `native-shell`, `search`, and
-`copilot`; when a blocked anchor such as a DB migration, secret/runtime-looking
-file, dependency manifest, or approval-gated path exists, directly related
-files in the same inferred change-set are held back with it. Unrelated safe
-change-sets may still be committed so one blocked decision does not stop the
+`copilot`; when a commit-unsafe anchor such as a secret/runtime-looking file,
+ignored/generated path, or conflict exists, directly related files in the same
+inferred change-set are held back with it. Execution-gated anchors such as DB
+migrations, auth/payments/deploy/provider paths, or dependency manifests are
+committed and recorded as execution gates instead of holding back the change-set.
+Unrelated commit-safe change-sets may still be committed so one blocked decision does not stop the
 whole automation loop.
-High-risk paths remain review-gated. Overlapping dirty paths no longer remain a
+High-risk executions remain review-gated; high-risk completed edits are not left
+as dirty files merely because the path is sensitive. Overlapping dirty paths no longer remain a
 silent dead end: the control plane creates a `git-merge-resolution` workorder
 that asks a dedicated worker to read both `apps/route2048` and
 `codex-automation/.worktrees/route2048`, compare the canonical dirty diff with
@@ -328,12 +352,15 @@ provider/DB/migration/secret/dependency/destructive/broad-refactor/spec
 decisions, and writes a result JSON like other workers. The control plane then
 continues the normal commit/integration loop on the next heartbeat.
 
-If the product worktree is current, the control plane checks the release lane
-before new investigation work. A staging release worker is created when
+If the product worktree is current and the current heartbeat has not just
+changed the source snapshot, the control plane checks the release lane before
+new investigation work. A staging release worker is created when
 `develop` is ahead of `staging`, `staging` is not ahead of `develop`, the visible
-checkout is not currently on `staging`, and the target is `staging`. Canonical
-dirty files are warnings, not blockers, because release apply uses `--ref
-staging --isolated` and excludes uncommitted files. The release worker
+checkout is not currently on `staging`, the target is `staging`, and the
+`staging..develop` diff does not include DB migration paths that would require
+running migrations or destructive reset. Canonical dirty files are warnings, not
+blockers, because release apply uses `--ref staging --isolated` and excludes
+uncommitted files. The release worker
 fast-forwards the `staging` ref from `develop`, deploys `--ref staging`, runs
 smoke checks, and writes a structured result JSON under
 `codex-automation/apps/route2048/workorders/`. If no release is pending, the
@@ -462,6 +489,14 @@ heartbeat/operator use, prefer `--operator-json` and read only
 `gmail_status_line` / `gmail_summary`; do not inspect nested sub-action
 notifications. To send a real notification, pass `--send-gmail`; use
 `--force-notify` only when a deduped notification must be resent.
+Gmail is notification-only: token refresh failures, revoked OAuth grants,
+missing recipients, or provider send errors must be reported in
+`gmail_summary.delivery_status=failed` and `gmail_status_line`, but they must
+not prevent `run-once` from returning the final operator JSON.
+The auto-commit lane may deterministically normalize UTF-8 text files selected
+for that same safe commit group when `git diff --check` reports only trailing
+whitespace or extra EOF blank lines. This keeps low-risk report/doc artifacts
+from repeatedly blocking later product-worktree sync.
 
 ## Worker Dispatch
 

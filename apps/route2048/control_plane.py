@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import socket
 import subprocess
@@ -143,9 +144,29 @@ WORKER_NETWORK_AWS_REGION = "ap-southeast-1"
 WORKER_NETWORK_S3_BUCKET = "route2048-stg-deploy-state"
 WORKER_NETWORK_S3_STATE_KEY = "envs/staging/state/current.json"
 WORKER_NETWORK_PREFLIGHT_FAILED = "network_preflight_failed"
+WORKER_NETWORK_CONFIG_OVERRIDE = "sandbox_workspace_write.network_access=true"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 DEFAULT_MAX_DECISION_DISPATCHES = 1
+DEFAULT_MAX_DISCOVERY_DISPATCHES = 4
+DEFAULT_MAX_WORKER_DISPATCHES = 6
+DISCOVERY_PLANNER_MAX_CANDIDATES = 12
+DISCOVERY_PLANNER_TIMEOUT_SECONDS = 90
+DISCOVERY_PLANNER_VERSION = "discovery-planner-llm-v1"
+DISCOVERY_PLANNER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "selected_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "reason_ja": {"type": "string"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+    "required": ["selected_ids", "reason_ja", "confidence"],
+}
 MAX_APPROVAL_PACKAGE_ITEMS = 8
+READ_STALE_NEEDS_ATTENTION_HOURS = 12
 RETENTION_REPORT_KEEP_DAYS = 14
 RETENTION_WORKER_RUN_KEEP_DAYS = 7
 RETENTION_ARCHIVE_ROOT = AUTOMATION_ROOT / ".archive" / "route2048-runtime-retention"
@@ -156,6 +177,7 @@ RUNTIME_STATE_REFERENCE = (
     "codex-automation/apps/route2048/workorders/, "
     "codex-automation/apps/route2048/workers/registry.json"
 )
+ROLLOUT_MESSAGE_TAIL_BYTES = 2 * 1024 * 1024
 MAX_WORKER_ARCHIVES_PER_RUN = 24
 PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER = "automation product worktree has uncommitted changes"
 PRODUCT_WORKTREE_RELEASE_NON_BLOCKING_BLOCKERS = {PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER}
@@ -165,9 +187,11 @@ CLOSED_QUEUE_STATUSES = {
     "closed_by_user",
     "completed",
     "done",
+    "superseded",
 }
 MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS = "needs_user"
 MANUAL_ARCHIVE_RETIRE_STATUS = "retired_by_manual_archive"
+STALE_DECISION_REVALIDATION_KINDS = {"legacy_finding_import", "discovery_scan"}
 PROTECTED_THREAD_IDS = {
     "019e49f1-d13d-72e0-93f7-2eda2e345376",
     "019e53e5-688b-7003-8da3-5eee69a056bc",
@@ -562,7 +586,7 @@ AUTO_COMMIT_SECRET_PATTERNS = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH |)?PRIVATE KEY"),
     re.compile(r"\bAWS_SECRET_ACCESS_KEY\b"),
     re.compile(r"\bAUTH0_[A-Z0-9_]*SECRET\b"),
-    re.compile(r"\bOPENAI_API_KEY\s*="),
+    re.compile(r"\bsk-(?:proj|svcacct|admin|user)?-[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{12,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
 )
@@ -838,6 +862,62 @@ def workspace_relative(path: Path) -> str:
         return str(path)
 
 
+def result_path_replacement_roots() -> list[Path]:
+    """Return known absolute roots that can be safely rewritten in worker results."""
+
+    roots = [PRODUCT_ROOT, CANONICAL_PRODUCT_ROOT, CONTROL_ROOT, AUTOMATION_ROOT, WORKSPACE_ROOT]
+    unique: dict[str, Path] = {}
+    for root in roots:
+        unique[str(root)] = root
+    return sorted(unique.values(), key=lambda path: len(str(path)), reverse=True)
+
+
+def known_absolute_path_replacements() -> list[tuple[str, str]]:
+    """Return absolute path replacement pairs for worker result text."""
+
+    pairs: list[tuple[str, str]] = []
+    for root in result_path_replacement_roots():
+        root_text = str(root)
+        relative = workspace_relative(root)
+        if relative == ".":
+            pairs.extend(
+                [
+                    (f"file://{root_text}/", ""),
+                    (f"{root_text}/", ""),
+                    (f"file://{root_text}", "."),
+                    (root_text, "."),
+                ]
+            )
+        else:
+            pairs.extend(
+                [
+                    (f"file://{root_text}/", f"{relative}/"),
+                    (f"{root_text}/", f"{relative}/"),
+                    (f"file://{root_text}", relative),
+                    (root_text, relative),
+                ]
+            )
+    return pairs
+
+
+ABSOLUTE_FILESYSTEM_PATH_RE = re.compile(
+    r"(?<![\w.:/-])(?:file://)?/(?:Users|private|var|tmp|opt|etc|Volumes|app)/[^\s`'\"),\]}]+"
+)
+FILE_URI_RE = re.compile(r"file://[^\s`'\"),\]}]+")
+
+
+def sanitize_worker_result_text(value: str, *, redact_unknown_absolute: bool) -> str:
+    """Rewrite unsafe local path text from worker result evidence."""
+
+    text = value
+    for before, after in known_absolute_path_replacements():
+        text = text.replace(before, after)
+    if redact_unknown_absolute:
+        text = ABSOLUTE_FILESYSTEM_PATH_RE.sub("<absolute-path-redacted>", text)
+        text = FILE_URI_RE.sub("<file-uri-redacted>", text)
+    return text
+
+
 def runtime_report_reference_path() -> Path:
     """Return the stable state file used when Markdown runtime reports are retired."""
 
@@ -872,6 +952,34 @@ def now_iso() -> str:
     """Return the current local timestamp in ISO-8601 format."""
 
     return dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def parse_iso_timestamp(value: Any) -> dt.datetime | None:
+    """Parse an ISO timestamp into an aware datetime when possible."""
+
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+    return parsed
+
+
+def timestamp_age_hours(value: Any) -> float | None:
+    """Return the age of an ISO timestamp in local hours."""
+
+    parsed = parse_iso_timestamp(value)
+    if not parsed:
+        return None
+    return max(0.0, (dt.datetime.now().astimezone() - parsed.astimezone()).total_seconds() / 3600)
 
 
 class ProgressRecorder:
@@ -942,18 +1050,24 @@ def compact_digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def codex_config_network_policy(sandbox: str) -> dict[str, Any]:
+def codex_config_network_policy(sandbox: str, *, network_access_override: bool = False) -> dict[str, Any]:
     """Inspect the local Codex config that controls worker sandbox networking."""
 
     config_path = CODEX_HOME / "config.toml"
     payload: dict[str, Any] = {
         "config_path": str(config_path),
         "sandbox": sandbox,
+        "workspace_write_network_access_override": bool(network_access_override),
         "workspace_write_network_access": None,
         "ok": True,
     }
     if sandbox != "workspace-write":
         payload["note"] = "workspace-write network policy is not required for this sandbox"
+        return payload
+    if network_access_override:
+        payload["workspace_write_network_access"] = True
+        payload["source"] = "worker_argv_override"
+        payload["override"] = WORKER_NETWORK_CONFIG_OVERRIDE
         return payload
     if not config_path.is_file():
         payload["ok"] = False
@@ -1024,6 +1138,7 @@ def worker_host_network_preflight(
     owner_area: str,
     worker_lane: str,
     allow_staging_release: bool,
+    network_access_override: bool = False,
 ) -> dict[str, Any]:
     """Check host and Codex config prerequisites before dispatching a network-dependent worker."""
 
@@ -1035,7 +1150,7 @@ def worker_host_network_preflight(
         "owner_area": owner_area,
         "worker_lane": worker_lane,
         "ok": True,
-        "config": codex_config_network_policy(sandbox),
+        "config": codex_config_network_policy(sandbox, network_access_override=network_access_override),
         "dns": [],
         "aws": [],
         "errors": [],
@@ -1324,7 +1439,12 @@ def find_active_worker(workers: dict[str, Any], owner_area: str, *, conflict_key
 
     expected_key = conflict_key or default_worker_lane(owner_area)
     for worker in workers["workers"]:
-        if worker.get("status") == "active" and worker.get("owner_area") == owner_area and worker_routing_key(worker) == expected_key:
+        if (
+            worker.get("status") == "active"
+            and worker.get("owner_area") == owner_area
+            and worker_routing_key(worker) == expected_key
+            and worker_session_id(worker)
+        ):
             return worker
     return None
 
@@ -1333,7 +1453,7 @@ def find_worker_by_session(workers: dict[str, Any], session_id: str) -> dict[str
     """Find a worker by session id."""
 
     for worker in workers["workers"]:
-        if worker.get("session_id") == session_id:
+        if worker_session_id(worker) == session_id:
             return worker
     return None
 
@@ -1371,7 +1491,30 @@ def clear_worker_waiting_state(worker: dict[str, Any]) -> None:
 def worker_is_retired(worker: dict[str, Any]) -> bool:
     """Return whether a worker has been explicitly retired."""
 
-    return worker.get("status") == "retired" or bool(worker.get("retired_at"))
+    return str(worker.get("status") or "").startswith("retired") or bool(worker.get("retired_at"))
+
+
+def worker_is_release_staging_record(worker: dict[str, Any]) -> bool:
+    """Return whether a worker registry record belongs to the staging release lane."""
+
+    if worker.get("worker_lane") == "release-staging":
+        return True
+    if str(worker.get("last_workorder_id") or "").startswith("release-staging-"):
+        return True
+    return any(
+        str(dispatch.get("workorder_id") or "").startswith("release-staging-")
+        for dispatch in worker.get("dispatches", [])
+        if isinstance(dispatch, dict)
+    )
+
+
+def worker_has_only_completed_dispatches(worker: dict[str, Any]) -> bool:
+    """Return whether every recorded runner dispatch is terminal and completed."""
+
+    dispatches = [dispatch for dispatch in worker.get("dispatches", []) if isinstance(dispatch, dict)]
+    if not dispatches:
+        return False
+    return all(str(dispatch.get("runner_status") or "") == "completed" for dispatch in dispatches)
 
 
 def mark_worker_waiting_for_user(
@@ -1444,6 +1587,44 @@ def reconcile_worker_waiting_state(queue: list[dict[str, Any]], workers: dict[st
     return changed
 
 
+def retire_sessionless_completed_release_workers(queue: list[dict[str, Any]], workers: dict[str, Any]) -> bool:
+    """Retire completed release-runner registry records that never produced an App thread id."""
+
+    queue_by_id = queue_item_by_id(queue)
+    changed = False
+    retired_at = now_iso()
+    for worker in workers.get("workers", []):
+        if worker_session_id(worker) or worker_is_retired(worker):
+            continue
+        if not worker_is_release_staging_record(worker):
+            continue
+        if worker.get("current_run_id") or worker.get("current_workorder_id") or worker_has_running_dispatch(worker):
+            continue
+        if not worker_has_only_completed_dispatches(worker):
+            continue
+        workorder_ids = [
+            str(dispatch.get("workorder_id") or "")
+            for dispatch in worker.get("dispatches", [])
+            if isinstance(dispatch, dict) and str(dispatch.get("workorder_id") or "").startswith("release-staging-")
+        ]
+        if not workorder_ids:
+            continue
+        queue_items = [queue_by_id.get(workorder_id) for workorder_id in workorder_ids]
+        if not all(item and item.get("status") in CLOSED_QUEUE_STATUSES for item in queue_items):
+            continue
+        before = json.dumps(worker, ensure_ascii=False, sort_keys=True)
+        clear_worker_waiting_state(worker)
+        for key in ("current_run_id", "current_workorder_id", "runner_pid"):
+            worker.pop(key, None)
+        worker["status"] = "retired_after_queue_closed"
+        worker["retired_at"] = retired_at
+        worker["retired_by"] = "worker_registry_cleanup"
+        worker["retired_reason"] = "sessionless release-staging runner record has only completed dispatches and closed queue items"
+        worker["thread_archive_reason"] = "no Codex App session id was recorded for this detached runner"
+        changed = before != json.dumps(worker, ensure_ascii=False, sort_keys=True) or changed
+    return changed
+
+
 def pid_is_running(pid: Any) -> bool:
     """Return whether a local process id is still alive."""
 
@@ -1462,18 +1643,190 @@ def pid_is_running(pid: Any) -> bool:
     return True
 
 
+def terminate_worker_runner_process(pid: Any) -> dict[str, Any]:
+    """Terminate a detached worker runner after a valid workorder result is present."""
+
+    try:
+        process_id = int(pid)
+    except (TypeError, ValueError):
+        return {"ok": False, "pid": pid, "reason": "invalid_pid"}
+    if process_id <= 0:
+        return {"ok": False, "pid": process_id, "reason": "invalid_pid"}
+    if not pid_is_running(process_id):
+        return {"ok": True, "pid": process_id, "terminated": False, "reason": "already_exited"}
+    try:
+        os.killpg(os.getpgid(process_id), signal.SIGTERM)
+    except ProcessLookupError:
+        return {"ok": True, "pid": process_id, "terminated": False, "reason": "already_exited"}
+    except PermissionError as exc:
+        return {"ok": False, "pid": process_id, "terminated": False, "reason": f"permission_denied: {exc}"}
+    except OSError as exc:
+        return {"ok": False, "pid": process_id, "terminated": False, "reason": str(exc)}
+    return {"ok": True, "pid": process_id, "terminated": True, "signal": "SIGTERM"}
+
+
+def valid_workorder_result_for_dispatch(dispatch: dict[str, Any]) -> tuple[Path, dict[str, Any]] | None:
+    """Return a valid deterministic workorder result for a running dispatch, if present."""
+
+    workorder_id = str(dispatch.get("workorder_id") or "").strip()
+    if not workorder_id:
+        return None
+    path = result_path_for_workorder_id(workorder_id)
+    if not path.exists():
+        return None
+    try:
+        result = normalize_worker_result(read_json(path), expected_workorder_id=workorder_id)
+    except (OSError, json.JSONDecodeError, SystemExit):
+        return None
+    return path, result
+
+
+def runner_result_path_for_dispatch(dispatch: dict[str, Any]) -> Path | None:
+    """Return the detached runner result path for a dispatch when one is recorded."""
+
+    path_value = str(dispatch.get("runner_result_path") or "").strip()
+    if not path_value:
+        return None
+    return resolve_control_path(path_value)
+
+
+def runner_result_for_dispatch(dispatch: dict[str, Any]) -> dict[str, Any]:
+    """Read a detached runner result for a dispatch when it exists."""
+
+    result_path = runner_result_path_for_dispatch(dispatch)
+    if not result_path or not result_path.exists():
+        return {}
+    try:
+        result = read_json(result_path)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+def runner_session_id_for_dispatch(dispatch: dict[str, Any]) -> str:
+    """Return the Codex session id captured by the detached runner."""
+
+    return str(runner_result_for_dispatch(dispatch).get("session_id") or "").strip()
+
+
+def backfill_worker_sessions_from_runner_results(workers: dict[str, Any]) -> bool:
+    """Copy session ids from detached runner results into dispatch and worker records."""
+
+    changed = False
+    for worker in workers.get("workers", []):
+        if not isinstance(worker, dict):
+            continue
+        for dispatch in worker.get("dispatches", []):
+            if not isinstance(dispatch, dict):
+                continue
+            session_id = str(dispatch.get("session_id") or "").strip() or runner_session_id_for_dispatch(dispatch)
+            if not session_id:
+                continue
+            if dispatch.get("session_id") != session_id:
+                dispatch["session_id"] = session_id
+                changed = True
+            if not worker.get("session_id"):
+                worker["session_id"] = session_id
+                changed = True
+            if worker.get("status") == WORKER_STATUS_RESULT_ONLY_COMPLETED and not worker_is_retired(worker):
+                worker["status"] = "active"
+                changed = True
+            runner_result = runner_result_for_dispatch(dispatch)
+            if runner_result.get("thread_registration") and dispatch.get("thread_registration") != runner_result["thread_registration"]:
+                dispatch["thread_registration"] = runner_result["thread_registration"]
+                changed = True
+    return changed
+
+
+def backfill_result_session_id_from_worker(result: dict[str, Any], workers: dict[str, Any]) -> dict[str, Any]:
+    """Return a result with a missing session id filled from its worker runner state."""
+
+    if result.get("session_id"):
+        return result
+    worker, dispatch = find_worker_dispatch_by_workorder(workers, str(result.get("workorder_id") or ""))
+    if not worker or not dispatch:
+        return result
+    session_id = str(dispatch.get("session_id") or "").strip() or str(worker.get("session_id") or "").strip()
+    if not session_id:
+        session_id = runner_session_id_for_dispatch(dispatch)
+    if not session_id:
+        return result
+    backfilled = dict(result)
+    backfilled["session_id"] = session_id
+    return backfilled
+
+
+def mark_dispatch_completed_from_workorder_result(
+    worker: dict[str, Any],
+    dispatch: dict[str, Any],
+    result_path: Path,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Mark a runner complete when the worker wrote the authoritative result JSON."""
+
+    timestamp = now_iso()
+    result_session_id = str(result.get("session_id") or "").strip() or runner_session_id_for_dispatch(dispatch)
+    if result_session_id and not result.get("session_id"):
+        result = dict(result)
+        result["session_id"] = result_session_id
+    known_session_id = result_session_id or str(dispatch.get("session_id") or worker.get("session_id") or "")
+    digest = result_digest(result)
+    dispatch["runner_status"] = "completed"
+    dispatch["runner_finished_at"] = timestamp
+    dispatch["worker_start_state"] = WORKER_START_COMPLETED if known_session_id else WORKER_START_RESULT_ONLY_COMPLETED
+    dispatch["runner_completed_from"] = "workorder_result"
+    dispatch["workorder_result_path"] = workspace_relative(result_path)
+    dispatch["workorder_result_digest"] = digest
+    dispatch["result_path"] = workspace_relative(result_path)
+    dispatch["result_digest"] = digest
+    dispatch["result_status"] = result["status"]
+    if result_session_id:
+        dispatch["session_id"] = result_session_id
+        worker["session_id"] = result_session_id
+    termination = terminate_worker_runner_process(dispatch.get("runner_pid"))
+    dispatch["runner_termination"] = termination
+    if worker.get("current_run_id") == dispatch.get("runner_run_id"):
+        worker.pop("current_run_id", None)
+        worker.pop("current_workorder_id", None)
+        worker.pop("runner_pid", None)
+    worker["last_result_digest"] = digest
+    worker["last_result_path"] = workspace_relative(result_path)
+    worker["last_result_status"] = result["status"]
+    worker["last_result_workorder_id"] = result["workorder_id"]
+    worker["last_result_observed_at"] = timestamp
+    worker["status"] = "active" if known_session_id else WORKER_STATUS_RESULT_ONLY_COMPLETED
+    return {
+        "ok": True,
+        "owner_area": worker.get("owner_area", ""),
+        "worker_lane": worker.get("worker_lane", ""),
+        "conflict_key": worker.get("conflict_key", ""),
+        "session_id": worker.get("session_id", ""),
+        "status": "completed",
+        "workorder_id": dispatch.get("workorder_id", ""),
+        "completed_from": "workorder_result",
+        "result_path": workspace_relative(result_path),
+        "runner_termination": termination,
+    }
+
+
 def refresh_worker_runs() -> dict[str, Any]:
     """Refresh worker registry status from detached runner result files."""
 
     workers = load_workers()
     refreshed: list[dict[str, Any]] = []
-    changed = False
+    changed = backfill_worker_sessions_from_runner_results(workers)
     for worker in workers.get("workers", []):
         worker_has_running_dispatch = False
         for dispatch in worker.get("dispatches", []):
             if dispatch.get("runner_status") != "running":
                 continue
             worker_has_running_dispatch = True
+            workorder_result = valid_workorder_result_for_dispatch(dispatch)
+            if workorder_result:
+                result_path, result = workorder_result
+                refreshed.append(mark_dispatch_completed_from_workorder_result(worker, dispatch, result_path, result))
+                changed = True
+                continue
             result_path_value = dispatch.get("runner_result_path")
             result_path = resolve_control_path(str(result_path_value)) if result_path_value else None
             if result_path and result_path.exists():
@@ -1555,6 +1908,7 @@ def refresh_worker_runs() -> dict[str, Any]:
         if worker.get("status") == "running" and not worker_has_running_dispatch:
             worker["status"] = "active"
             changed = True
+    changed = normalize_worker_registry_records(workers, read_queue()) or changed
     if changed:
         write_json(WORKERS_PATH, workers)
     return {"mutated": changed, "refreshed": refreshed, "workers": workers}
@@ -1602,7 +1956,7 @@ def sync_queue_worker_run_state(queue: list[dict[str, Any]], workers: dict[str, 
         if dispatch.get("worker_start_state") and item.get("worker_start_state") != dispatch["worker_start_state"]:
             item["worker_start_state"] = dispatch["worker_start_state"]
             changed = True
-        if runner_status in {"failed", "lost"}:
+        if runner_status in {"failed", "lost"} and item.get("status") not in CLOSED_QUEUE_STATUSES:
             error = str(dispatch.get("runner_error") or "")
             session_id = str(dispatch.get("session_id") or worker.get("session_id") or "")
             failure_phase = str(dispatch.get("runner_failure_phase") or "") or classify_worker_runner_failure(error, session_id)
@@ -1672,6 +2026,131 @@ def worker_session_id(worker: dict[str, Any]) -> str:
     return ""
 
 
+def timestamp_sort_key(value: Any) -> str:
+    """Return a stable sortable timestamp string."""
+
+    return str(value or "")
+
+
+def worker_latest_dispatch(worker: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the newest dispatch recorded on a worker."""
+
+    dispatches = [dispatch for dispatch in worker.get("dispatches", []) if isinstance(dispatch, dict)]
+    if not dispatches:
+        return None
+    return max(dispatches, key=lambda dispatch: timestamp_sort_key(dispatch.get("dispatched_at")))
+
+
+def dispatch_identity(dispatch: dict[str, Any]) -> str:
+    """Return a stable key for deduplicating dispatch history."""
+
+    for key in ("runner_run_id", "workorder_id"):
+        value = str(dispatch.get(key) or "")
+        if value:
+            return f"{key}:{value}"
+    return compact_digest(json.dumps(dispatch, ensure_ascii=False, sort_keys=True))
+
+
+def normalize_worker_registry_records(workers: dict[str, Any], queue: list[dict[str, Any]] | None = None) -> bool:
+    """Merge duplicate registry records for the same App thread and worker lane."""
+
+    records = workers.get("workers", [])
+    if not isinstance(records, list):
+        return False
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for worker in records:
+        if not isinstance(worker, dict):
+            continue
+        session_id = worker_session_id(worker)
+        if not session_id:
+            continue
+        lane = str(worker.get("worker_lane") or worker.get("conflict_key") or worker.get("owner_area") or "")
+        if not lane:
+            continue
+        groups.setdefault((session_id, lane), []).append(worker)
+
+    queue_by_id = {str(item.get("id") or ""): item for item in (queue or []) if isinstance(item, dict)}
+    changed = False
+    remove_ids: set[int] = set()
+    for (_session_id, _lane), group in groups.items():
+        if len(group) < 2:
+            continue
+        live_group = [worker for worker in group if not worker_is_retired(worker)]
+        if not live_group:
+            continue
+        canonical = max(
+            live_group,
+            key=lambda worker: timestamp_sort_key(
+                (worker_latest_dispatch(worker) or {}).get("dispatched_at")
+                or worker.get("last_dispatch_at")
+                or worker.get("created_at")
+            ),
+        )
+        dispatches_by_key: dict[str, dict[str, Any]] = {}
+        merged_audit: list[dict[str, Any]] = list(canonical.get("merged_registry_records") or [])
+        for worker in group:
+            for dispatch in worker.get("dispatches", []):
+                if isinstance(dispatch, dict):
+                    dispatches_by_key[dispatch_identity(dispatch)] = dispatch
+            if worker is canonical:
+                continue
+            merged_audit.append(
+                {
+                    "display_name": worker.get("display_name", ""),
+                    "last_workorder_id": worker.get("last_workorder_id", ""),
+                    "owner_area": worker.get("owner_area", ""),
+                    "status": worker.get("status", ""),
+                    "merged_at": now_iso(),
+                }
+            )
+            remove_ids.add(id(worker))
+        merged_dispatches = sorted(dispatches_by_key.values(), key=lambda dispatch: timestamp_sort_key(dispatch.get("dispatched_at")))
+        latest_dispatch = merged_dispatches[-1] if merged_dispatches else {}
+        canonical["dispatches"] = merged_dispatches
+        if merged_audit:
+            canonical["merged_registry_records"] = merged_audit[-50:]
+        for key in ("display_name", "owner_area", "worker_lane", "conflict_key"):
+            if latest_dispatch.get(key):
+                canonical[key] = latest_dispatch[key]
+        if latest_dispatch.get("workorder_id"):
+            canonical["last_workorder_id"] = latest_dispatch["workorder_id"]
+        if latest_dispatch.get("dispatched_at"):
+            canonical["last_dispatch_at"] = latest_dispatch["dispatched_at"]
+        if latest_dispatch.get("session_id"):
+            canonical["session_id"] = latest_dispatch["session_id"]
+
+        latest_workorder_id = str(canonical.get("last_workorder_id") or "")
+        latest_queue_item = queue_by_id.get(latest_workorder_id)
+        latest_runner_status = str(latest_dispatch.get("runner_status") or "")
+        if latest_runner_status == "running":
+            clear_worker_waiting_state(canonical)
+            canonical["status"] = "running"
+            canonical["current_run_id"] = latest_dispatch.get("runner_run_id", "")
+            canonical["current_workorder_id"] = latest_workorder_id
+            canonical["runner_pid"] = latest_dispatch.get("runner_pid")
+        elif latest_queue_item and latest_queue_item.get("status") == "needs_user":
+            mark_worker_waiting_for_user(
+                canonical,
+                workorder_id=latest_workorder_id,
+                item=latest_queue_item,
+                synced_at=str(latest_queue_item.get("updated_at") or now_iso()),
+            )
+        elif latest_runner_status in {"failed", "lost"}:
+            clear_worker_waiting_state(canonical)
+            canonical["status"] = "needs_attention"
+        else:
+            clear_worker_waiting_state(canonical)
+            canonical["status"] = "active"
+            for key in ("current_run_id", "current_workorder_id", "runner_pid"):
+                canonical.pop(key, None)
+        changed = True
+
+    if remove_ids:
+        workers["workers"] = [worker for worker in records if id(worker) not in remove_ids]
+        changed = True
+    return changed
+
+
 def read_codex_thread_record(session_id: str) -> dict[str, Any] | None:
     """Read a Codex App thread record from the local state DB."""
 
@@ -1692,6 +2171,93 @@ def read_codex_thread_record(session_id: str) -> dict[str, Any] | None:
     except sqlite3.Error:
         return None
     return dict(row) if row else None
+
+
+def cached_codex_thread_record(session_id: str, cache: dict[str, dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Read a Codex thread record through a caller-owned cache."""
+
+    if not session_id:
+        return None
+    if session_id not in cache:
+        cache[session_id] = read_codex_thread_record(session_id)
+    return cache[session_id]
+
+
+def queue_item_has_archived_worker_thread(
+    item: dict[str, Any],
+    *,
+    thread_cache: dict[str, dict[str, Any] | None] | None = None,
+) -> bool:
+    """Return whether a queue item's worker thread is already archived."""
+
+    if item.get("worker_thread_archived"):
+        return True
+    session_id = str(item.get("session_id") or "")
+    if not session_id or session_id in PROTECTED_THREAD_IDS:
+        return False
+    cache = thread_cache if thread_cache is not None else {}
+    record = cached_codex_thread_record(session_id, cache)
+    return bool(record and record.get("archived"))
+
+
+def queue_item_is_stale_decision(
+    item: dict[str, Any],
+    *,
+    thread_cache: dict[str, dict[str, Any] | None] | None = None,
+) -> bool:
+    """Return whether a needs_user item is stale because its worker thread is archived."""
+
+    return item.get("status") == "needs_user" and queue_item_has_archived_worker_thread(item, thread_cache=thread_cache)
+
+
+def reconcile_stale_decision_queue_items(queue: list[dict[str, Any]]) -> dict[str, Any]:
+    """Move archived-thread needs_user items out of the current human decision inbox."""
+
+    thread_cache: dict[str, dict[str, Any] | None] = {}
+    changed: list[dict[str, Any]] = []
+    checked_at = now_iso()
+    for item in queue:
+        if not queue_item_is_stale_decision(item, thread_cache=thread_cache):
+            continue
+        previous_status = str(item.get("status") or "")
+        previous_next_action = str(item.get("next_action") or "")
+        if item.get("kind") in STALE_DECISION_REVALIDATION_KINDS:
+            item["status"] = "pending"
+            item["needs_user"] = False
+            item["next_action"] = "requeue_investigation"
+            item["recommendation"] = "more_investigation"
+            action = "requeued_for_revalidation"
+        else:
+            item["status"] = "close_candidate"
+            item["needs_user"] = False
+            item["next_action"] = "close_candidate"
+            item["recommendation"] = "close_candidate"
+            action = "moved_to_close_candidate"
+        item["decision_freshness_action"] = action
+        item["decision_freshness_checked_at"] = checked_at
+        item["decision_freshness_previous_next_action"] = previous_next_action
+        item["decision_freshness_previous_status"] = previous_status
+        item["decision_freshness_reason"] = "worker thread is archived, so the queue item must not remain in the current human decision inbox"
+        item["worker_thread_archived"] = True
+        item["worker_thread_archived_at"] = item.get("worker_thread_archived_at") or checked_at
+        item["worker_thread_archive_reason"] = item.get("worker_thread_archive_reason") or item["decision_freshness_reason"]
+        item["updated_at"] = checked_at
+        changed.append(
+            {
+                "action": action,
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "status": item.get("status"),
+                "title": item.get("title") or item.get("display_name") or item.get("id"),
+            }
+        )
+    return {
+        "changed": changed,
+        "changed_count": len(changed),
+        "mutated": bool(changed),
+        "requeued_count": len([item for item in changed if item.get("action") == "requeued_for_revalidation"]),
+        "close_candidate_count": len([item for item in changed if item.get("action") == "moved_to_close_candidate"]),
+    }
 
 
 def recent_codex_thread_records(*, limit: int = 40) -> list[dict[str, Any]]:
@@ -1742,7 +2308,20 @@ def archive_codex_thread(session_id: str) -> dict[str, Any]:
             )
     except sqlite3.Error as exc:
         return {"ok": False, "session_id": session_id, "archived": False, "reason": str(exc)}
-    return {"ok": True, "session_id": session_id, "archived": cursor.rowcount > 0}
+    if cursor.rowcount > 0:
+        return {"ok": True, "session_id": session_id, "archived": True}
+
+    record = read_codex_thread_record(session_id)
+    if record and record.get("archived"):
+        return {"ok": True, "session_id": session_id, "archived": True, "already_archived": True}
+    if record:
+        return {
+            "ok": False,
+            "session_id": session_id,
+            "archived": False,
+            "reason": "thread archive update did not affect the Codex state DB row",
+        }
+    return {"ok": False, "session_id": session_id, "archived": False, "reason": "thread record missing"}
 
 
 def message_text(content: Any) -> str:
@@ -1763,7 +2342,27 @@ def message_text(content: Any) -> str:
     return "\n".join(parts).strip()
 
 
-def rollout_messages(record: dict[str, Any] | None, *, max_messages: int = 50) -> list[dict[str, str]]:
+def recent_rollout_lines(path: Path, *, tail_bytes: int = ROLLOUT_MESSAGE_TAIL_BYTES) -> list[str]:
+    """Return recent JSONL lines without scanning huge Codex rollout files."""
+
+    try:
+        size = path.stat().st_size
+        start = max(0, size - max(1, tail_bytes))
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            if start:
+                handle.seek(start)
+                handle.readline()
+            return handle.readlines()
+    except OSError:
+        return []
+
+
+def rollout_messages(
+    record: dict[str, Any] | None,
+    *,
+    max_messages: int = 50,
+    tail_bytes: int = ROLLOUT_MESSAGE_TAIL_BYTES,
+) -> list[dict[str, str]]:
     """Read recent plaintext user/assistant messages from a Codex rollout JSONL."""
 
     if not record or not record.get("rollout_path"):
@@ -1772,40 +2371,36 @@ def rollout_messages(record: dict[str, Any] | None, *, max_messages: int = 50) -
     if not path.exists() or not path.is_file():
         return []
     messages: list[dict[str, str]] = []
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if (
-                    '"type":"message"' not in line
-                    and '"type":"user_message"' not in line
-                    and '"type":"agent_message"' not in line
-                    and '"type":"task_complete"' not in line
-                ):
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                event_type = event.get("type")
-                payload = event.get("payload") or {}
-                role = ""
-                text = ""
-                if event_type == "response_item" and payload.get("type") == "message":
-                    role = str(payload.get("role") or "")
-                    text = message_text(payload.get("content"))
-                elif event_type == "event_msg" and payload.get("type") == "user_message":
-                    role = "user"
-                    text = str(payload.get("message") or "")
-                elif event_type == "event_msg" and payload.get("type") == "agent_message":
-                    role = "assistant"
-                    text = str(payload.get("message") or "")
-                elif event_type == "event_msg" and payload.get("type") == "task_complete":
-                    role = "assistant"
-                    text = str(payload.get("last_agent_message") or "")
-                if role and text:
-                    messages.append({"role": role, "text": text[-6000:]})
-    except OSError:
-        return []
+    for line in recent_rollout_lines(path, tail_bytes=tail_bytes):
+        if (
+            '"type":"message"' not in line
+            and '"type":"user_message"' not in line
+            and '"type":"agent_message"' not in line
+            and '"type":"task_complete"' not in line
+        ):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        event_type = event.get("type")
+        payload = event.get("payload") or {}
+        role = ""
+        text = ""
+        if event_type == "response_item" and payload.get("type") == "message":
+            role = str(payload.get("role") or "")
+            text = message_text(payload.get("content"))
+        elif event_type == "event_msg" and payload.get("type") == "user_message":
+            role = "user"
+            text = str(payload.get("message") or "")
+        elif event_type == "event_msg" and payload.get("type") == "agent_message":
+            role = "assistant"
+            text = str(payload.get("message") or "")
+        elif event_type == "event_msg" and payload.get("type") == "task_complete":
+            role = "assistant"
+            text = str(payload.get("last_agent_message") or "")
+        if role and text:
+            messages.append({"role": role, "text": text[-6000:]})
     return messages[-max_messages:]
 
 
@@ -2036,19 +2631,13 @@ def classify_worker_lifecycle(
     item = queue_by_id.get(workorder_id, {})
     record = read_codex_thread_record(session_id)
     thread_archived = bool(record and record.get("archived"))
-    identifiers = [value for value in [session_id, workorder_id, str(item.get("title") or "")] if value]
-    closure = own_thread_closure_signal(record) or external_closure_signal(
-        recent_thread_records,
-        identifiers=identifiers,
-        own_thread_id=session_id,
-    )
     queue_status = str(item.get("status") or "")
     worker_status = str(worker.get("status") or "")
     thread_title = re.sub(r"\s+", " ", str((record or {}).get("title") or "")).strip()
     base = {
         "action": "keep",
         "archive_candidate": False,
-        "closure_signal": closure,
+        "closure_signal": None,
         "confidence": "low",
         "conflict_key": worker_routing_key(worker),
         "display_name": worker.get("display_name") or "",
@@ -2066,32 +2655,12 @@ def classify_worker_lifecycle(
         return {**base, "action": "keep", "reason": "no session id is known yet"}
     if protected_thread_record(record):
         return {**base, "action": "keep", "reason": "protected control-plane thread"}
-    if worker.get("thread_archived_at") and worker_is_retired(worker):
+    if worker.get("thread_archived_at") and worker_is_retired(worker) and thread_archived:
         return {**base, "action": "keep", "reason": "thread archive is already recorded in the worker registry and worker is retired"}
     if thread_archived and worker_is_retired(worker):
         return {**base, "action": "keep", "reason": "thread is already archived and worker is retired"}
     if worker_status in {"running", "needs_attention"}:
         return {**base, "action": "keep", "reason": f"worker status is {worker_status}"}
-    if closure:
-        return {
-            **base,
-            "action": "retire_and_archive",
-            "archive_candidate": True,
-            "confidence": "high",
-            "reason": "human closure signal found in Codex conversation",
-            "retire_status": "retired_by_user",
-            "queue_close_status": "closed_by_user",
-        }
-    if thread_archived and queue_status == MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS:
-        return {
-            **base,
-            "action": "retire_manual_archive",
-            "archive_candidate": True,
-            "confidence": "high",
-            "reason": "worker thread was manually archived in Codex App; keep the decision item in the control-plane backlog",
-            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
-            "queue_backlog_status": MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS,
-        }
     semantic_override = semantic_worker_lifecycle_override(
         base,
         worker,
@@ -2100,6 +2669,26 @@ def classify_worker_lifecycle(
     )
     if semantic_override:
         return semantic_override
+    if thread_archived and queue_status == MANUAL_ARCHIVE_QUEUE_BACKLOG_STATUS:
+        if item.get("kind") in STALE_DECISION_REVALIDATION_KINDS:
+            return {
+                **base,
+                "action": "retire_manual_archive",
+                "archive_candidate": True,
+                "confidence": "high",
+                "reason": "worker thread was archived while the queue item still needed a user; revalidate before showing it as a current decision",
+                "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+                "queue_revalidate_status": "pending",
+            }
+        return {
+            **base,
+            "action": "retire_manual_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "worker thread was archived while the queue item still needed a user; move it out of the current decision inbox",
+            "retire_status": MANUAL_ARCHIVE_RETIRE_STATUS,
+            "queue_close_status": "close_candidate",
+        }
     if thread_archived and queue_status in CLOSED_QUEUE_STATUSES:
         return {
             **base,
@@ -2170,8 +2759,51 @@ def classify_worker_lifecycle(
             "retire_status": "retired_after_close_candidate",
             "queue_close_status": "closed_by_cleanup",
         }
+    identifiers = [value for value in [session_id, workorder_id, str(item.get("title") or "")] if value]
+    closure = own_thread_closure_signal(record) or external_closure_signal(
+        recent_thread_records,
+        identifiers=identifiers,
+        own_thread_id=session_id,
+    )
+    base = {**base, "closure_signal": closure}
     if worker_status == WORKER_WAITING_STATUS:
+        if closure:
+            return {
+                **base,
+                "action": "retire_and_archive",
+                "archive_candidate": True,
+                "confidence": "high",
+                "reason": "human closure signal found in Codex conversation",
+                "retire_status": "retired_by_user",
+                "queue_close_status": "closed_by_user",
+            }
+        semantic_override = semantic_worker_lifecycle_override(
+            base,
+            worker,
+            item,
+            (semantic_judgments or {}).get(session_id),
+        )
+        if semantic_override:
+            return semantic_override
         return {**base, "action": "keep", "reason": "waiting for a user decision"}
+    if closure:
+        return {
+            **base,
+            "action": "retire_and_archive",
+            "archive_candidate": True,
+            "confidence": "high",
+            "reason": "human closure signal found in Codex conversation",
+            "retire_status": "retired_by_user",
+            "queue_close_status": "closed_by_user",
+        }
+    semantic_override = semantic_worker_lifecycle_override(
+        base,
+        worker,
+        item,
+        (semantic_judgments or {}).get(session_id),
+    )
+    if semantic_override:
+        return semantic_override
     if worker_status == "active":
         return {**base, "action": "reusable", "reason": "active worker can be reused for the same lane"}
     return {**base, "action": "keep", "reason": f"no cleanup rule matched for status {worker_status or '-'}"}
@@ -2448,8 +3080,6 @@ def semantic_worker_cleanup_judgments(
             break
         if evaluation.get("archive_candidate") or evaluation.get("worker_status") != WORKER_WAITING_STATUS:
             continue
-        if evaluation.get("thread_archived"):
-            continue
         session_id = str(evaluation.get("session_id") or "")
         worker = worker_by_session.get(session_id)
         item = queue_by_id.get(str(evaluation.get("workorder_id") or ""), {})
@@ -2526,6 +3156,7 @@ def apply_worker_lifecycle_cleanup(
         queue_item = queue_by_id.get(workorder_id)
         queue_close_status = str(evaluation.get("queue_close_status") or "")
         queue_backlog_status = str(evaluation.get("queue_backlog_status") or "")
+        queue_revalidate_status = str(evaluation.get("queue_revalidate_status") or "")
         queue_release_status = str(evaluation.get("queue_release_status") or "")
         if queue_item and queue_close_status:
             queue_item["status"] = queue_close_status
@@ -2540,6 +3171,18 @@ def apply_worker_lifecycle_cleanup(
             queue_item["status"] = queue_backlog_status
             queue_item["needs_user"] = True
             queue_item["decision_surface"] = "control_plane"
+            queue_item["worker_thread_archived"] = True
+            queue_item["worker_thread_archived_at"] = now
+            queue_item["worker_thread_archive_reason"] = str(evaluation.get("reason") or "")
+            queue_item["updated_at"] = now
+        if queue_item and queue_revalidate_status:
+            queue_item["status"] = queue_revalidate_status
+            queue_item["needs_user"] = False
+            queue_item["next_action"] = "requeue_investigation"
+            queue_item["recommendation"] = "more_investigation"
+            queue_item["decision_freshness_status"] = "stale_archived_worker_requeued"
+            queue_item["decision_freshness_checked_at"] = now
+            queue_item["decision_freshness_reason"] = str(evaluation.get("reason") or "")
             queue_item["worker_thread_archived"] = True
             queue_item["worker_thread_archived_at"] = now
             queue_item["worker_thread_archive_reason"] = str(evaluation.get("reason") or "")
@@ -2563,9 +3206,15 @@ def apply_worker_lifecycle_cleanup(
             worker["retired_reason"] = str(evaluation.get("reason") or "")
             worker["retired_by"] = "worker_lifecycle_cleanup"
         archive_result = archive_codex_thread(session_id)
-        if archive_result.get("ok"):
+        if archive_result.get("archived"):
             worker["thread_archived_at"] = now
             worker["thread_archive_reason"] = str(evaluation.get("reason") or "")
+            worker.pop("thread_archive_error_at", None)
+            worker.pop("thread_archive_error", None)
+        else:
+            worker.pop("thread_archived_at", None)
+            worker["thread_archive_error_at"] = now
+            worker["thread_archive_error"] = str(archive_result.get("reason") or "thread archive did not complete")
         applied.append({**evaluation, "archive_result": archive_result})
     return {
         "applied": applied,
@@ -2964,6 +3613,43 @@ def unavailable_worker_routing_keys(workers: dict[str, Any], *, statuses: set[st
     return keys
 
 
+def latest_worker_activity_timestamp(worker: dict[str, Any]) -> str:
+    """Return the latest timestamp known for a worker registry record."""
+
+    candidates: list[str] = []
+    for key in ("last_dispatch_at", "updated_at", "retired_at", "thread_archived_at"):
+        value = str(worker.get(key) or "")
+        if value:
+            candidates.append(value)
+    for dispatch in worker.get("dispatches", []):
+        if not isinstance(dispatch, dict):
+            continue
+        for key in ("runner_finished_at", "finished_at", "dispatched_at"):
+            value = str(dispatch.get(key) or "")
+            if value:
+                candidates.append(value)
+    parsed = [(parse_iso_timestamp(value), value) for value in candidates]
+    parsed = [(timestamp, value) for timestamp, value in parsed if timestamp]
+    if not parsed:
+        return ""
+    parsed.sort(key=lambda entry: entry[0] or dt.datetime.min.replace(tzinfo=dt.UTC))
+    return parsed[-1][1]
+
+
+def worker_is_stale_read_attention(worker: dict[str, Any], *, max_age_hours: int = READ_STALE_NEEDS_ATTENTION_HOURS) -> bool:
+    """Return whether a needs_attention worker is too old to block read-only discovery."""
+
+    if worker.get("status") != "needs_attention":
+        return False
+    if worker_has_running_dispatch(worker) or worker.get("current_run_id") or worker.get("current_workorder_id"):
+        return False
+    latest_activity = latest_worker_activity_timestamp(worker)
+    age_hours = timestamp_age_hours(latest_activity)
+    if age_hours is None:
+        return False
+    return age_hours >= max_age_hours
+
+
 def edit_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
     """Return conflict keys unavailable for product edits, fixes, release, and integration work."""
 
@@ -2973,7 +3659,21 @@ def edit_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
 def read_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
     """Return conflict keys unavailable for read-only revalidation and discovery."""
 
-    return unavailable_worker_routing_keys(workers, statuses=READ_UNAVAILABLE_WORKER_STATUSES)
+    keys: set[str] = set()
+    for worker in workers.get("workers", []):
+        status = str(worker.get("status") or "")
+        if status not in READ_UNAVAILABLE_WORKER_STATUSES or not worker.get("owner_area"):
+            continue
+        if worker_is_stale_read_attention(worker):
+            continue
+        keys.add(worker_routing_key(worker))
+        if not worker.get("worker_lane") and not worker.get("conflict_key"):
+            owner_area = str(worker.get("owner_area") or "")
+            lane_id = DEFAULT_WORKER_LANE_BY_OWNER.get(owner_area)
+            lane = WORKER_LANES_BY_ID.get(lane_id or "")
+            if lane:
+                keys.add(str(lane.get("conflict_key") or lane["id"]))
+    return keys
 
 
 def command_display(argv: list[str]) -> str:
@@ -3160,16 +3860,36 @@ def product_checkout_uses_standalone_git() -> bool:
     return bool(git_metadata_status(PRODUCT_ROOT).get("metadata_under_automation"))
 
 
+def git_fetch_with_retry(args: list[str], *, cwd: Path, description: str, attempts: int = 3) -> subprocess.CompletedProcess[str]:
+    """Run git fetch with a short retry for ref-lock races between concurrent workers."""
+
+    last_result: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(max(1, attempts)):
+        result = git_run(args, cwd=cwd)
+        if result.returncode == 0:
+            return result
+        last_result = result
+        message = result.stderr.strip() or result.stdout.strip()
+        retryable = "cannot lock ref" in message or "is at" in message and "expected" in message
+        if not retryable or attempt == attempts - 1:
+            break
+        time.sleep(0.25 * (attempt + 1))
+    assert last_result is not None
+    message = last_result.stderr.strip() or last_result.stdout.strip() or f"exit status {last_result.returncode}"
+    raise SystemExit(f"{description}: {message}")
+
+
 def refresh_product_source_ref(source_branch: str) -> str:
     """Refresh and return the source ref used inside the automation product checkout."""
 
     if not PRODUCT_ROOT.exists() or not product_checkout_uses_standalone_git():
         return source_branch
     fetch_refspec = f"+refs/heads/{source_branch}:refs/remotes/origin/{source_branch}"
-    result = git_run(["fetch", "--quiet", "origin", fetch_refspec], cwd=PRODUCT_ROOT)
-    if result.returncode != 0:
-        message = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
-        raise SystemExit(f"failed to fetch canonical {source_branch} into automation product checkout: {message}")
+    git_fetch_with_retry(
+        ["fetch", "--quiet", "origin", fetch_refspec],
+        cwd=PRODUCT_ROOT,
+        description=f"failed to fetch canonical {source_branch} into automation product checkout",
+    )
     return f"origin/{source_branch}"
 
 
@@ -3177,7 +3897,7 @@ def fetch_product_branch_into_canonical() -> str:
     """Fetch automation product commits into canonical checkout and return the fetched ref."""
 
     integration_ref = "refs/remotes/codex-automation/route2048"
-    result = git_run(
+    git_fetch_with_retry(
         [
             "fetch",
             "--quiet",
@@ -3185,10 +3905,8 @@ def fetch_product_branch_into_canonical() -> str:
             f"+refs/heads/{PRODUCT_WORKTREE_BRANCH}:{integration_ref}",
         ],
         cwd=CANONICAL_PRODUCT_ROOT,
+        description="failed to fetch automation product branch into canonical checkout",
     )
-    if result.returncode != 0:
-        message = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
-        raise SystemExit(f"failed to fetch automation product branch into canonical checkout: {message}")
     return integration_ref
 
 
@@ -3270,7 +3988,7 @@ def package_json_change_is_scripts_only(entry: dict[str, Any], *, cwd: Path) -> 
 
 
 def auto_commit_block_reason(entry: dict[str, Any], *, cwd: Path) -> str | None:
-    """Return why a dirty entry must not be auto-committed."""
+    """Return why a dirty entry must not be committed at all."""
 
     status = str(entry["status"])
     path_values = [str(path) for path in entry["paths"]]
@@ -3282,15 +4000,31 @@ def auto_commit_block_reason(entry: dict[str, Any], *, cwd: Path) -> str | None:
             return "ignored/generated path"
         if any(term in normalized for term in AUTO_COMMIT_FORBIDDEN_PATH_TERMS):
             return "secret/runtime-looking path"
-        if any(normalized.startswith(prefix) for prefix in AUTO_COMMIT_FORBIDDEN_PREFIXES):
-            return "approval-gated path"
-        if "/migrations/" in normalized or "/alembic/versions/" in normalized:
-            return "DB migration path"
+    return None
+
+
+def auto_commit_execution_gate_reason(entry: dict[str, Any], *, cwd: Path) -> str | None:
+    """Return the post-commit operation gate carried by a dirty entry."""
+
+    path_values = [str(path) for path in entry["paths"]]
+    reasons: list[str] = []
+    for path in path_values:
+        normalized = path.lower()
+        if normalized.startswith(("client/src/app/auth/", "client/src/shared/auth/")):
+            reasons.append("auth surface changed; Auth0/provider actions remain gated")
+        if normalized.startswith("container/payments/"):
+            reasons.append("payments surface changed; billing/provider actions remain gated")
+        if normalized.startswith("container/db/") or "/migrations/" in normalized or "/alembic/versions/" in normalized:
+            reasons.append("DB migration/schema surface changed; migration execution remains gated")
+        if normalized.startswith(("deploy/envs/", "deploy/providers/")):
+            reasons.append("deploy/provider surface changed; deploy/provider mutation remains gated")
         if path_is_dependency_file(path):
             if path_is_package_json(path) and package_json_change_is_scripts_only(entry, cwd=cwd):
                 continue
-            return "dependency manifest or lockfile"
-    return None
+            reasons.append("dependency manifest or lockfile changed; dependency install/deploy remains gated")
+    if not reasons:
+        return None
+    return "; ".join(dict.fromkeys(reasons))
 
 
 def running_product_writer_dispatches(workers: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -3384,6 +4118,7 @@ def auto_commit_change_set_payload(entry: dict[str, Any], *, cwd: Path) -> dict[
 
     owner_group = auto_commit_group_for_path(str(entry["path"]))
     reason = auto_commit_block_reason(entry, cwd=cwd)
+    execution_gate_reason = auto_commit_execution_gate_reason(entry, cwd=cwd)
     text = auto_commit_entry_text(entry, cwd=cwd, block_reason=reason)
     intent_terms = auto_commit_intent_terms_from_text(text)
     return {
@@ -3393,6 +4128,7 @@ def auto_commit_change_set_payload(entry: dict[str, Any], *, cwd: Path) -> dict[
         "owner_group": owner_group,
         "intent_terms": sorted(intent_terms),
         "reason": reason,
+        "execution_gate_reason": execution_gate_reason,
     }
 
 
@@ -3447,7 +4183,7 @@ def auto_commit_change_set_name(payloads: list[dict[str, Any]]) -> str:
 def auto_commit_public_payload(payload: dict[str, Any], *, group: str) -> dict[str, Any]:
     """Return the JSON-safe public view of one dirty entry classification."""
 
-    return {
+    public_payload = {
         "status": payload["status"],
         "path": payload["path"],
         "paths": payload["paths"],
@@ -3455,6 +4191,9 @@ def auto_commit_public_payload(payload: dict[str, Any], *, group: str) -> dict[s
         "owner_group": payload.get("owner_group") or "misc",
         "change_set_terms": payload.get("intent_terms") or [],
     }
+    if payload.get("execution_gate_reason"):
+        public_payload["execution_gate_reason"] = payload["execution_gate_reason"]
+    return public_payload
 
 
 def auto_commit_block_priority(reason: str | None) -> int:
@@ -3488,6 +4227,7 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
         "dirty_files": [],
         "committable_groups": {},
         "blocked_entries": [],
+        "execution_gated_entries": [],
         "committable": False,
         "blocked": False,
     }
@@ -3513,6 +4253,7 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
         )
     payloads = [auto_commit_change_set_payload(entry, cwd=cwd) for entry in entries]
     assigned_indexes: set[int] = set()
+    execution_gated: list[dict[str, Any]] = []
     blocked_anchor_indexes = sorted(
         [index for index, payload in enumerate(payloads) if payload.get("reason")],
         key=lambda index: (auto_commit_block_priority(str(payloads[index].get("reason") or "")), index),
@@ -3537,7 +4278,10 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
         if index in assigned_indexes:
             continue
         group = auto_commit_change_set_name([payload])
-        groups.setdefault(group, []).append(auto_commit_public_payload(payload, group=group))
+        public_payload = auto_commit_public_payload(payload, group=group)
+        groups.setdefault(group, []).append(public_payload)
+        if public_payload.get("execution_gate_reason"):
+            execution_gated.append(public_payload)
 
     status.update(
         {
@@ -3547,6 +4291,7 @@ def dirty_commit_status_for(cwd: Path, *, root_field: str, root_label: str, requ
             "dirty_files": [entry["path"] for entry in entries],
             "committable_groups": groups,
             "blocked_entries": blocked,
+            "execution_gated_entries": execution_gated,
             "committable": any(groups.values()) and not any(entry.get("path") == "." for entry in blocked),
             "blocked": bool(blocked),
         }
@@ -3704,6 +4449,21 @@ def diff_check_eof_blank_paths(output: str, paths: list[str]) -> list[str]:
     return matched
 
 
+def diff_check_trailing_whitespace_paths(output: str, paths: list[str]) -> list[str]:
+    """Return selected paths that have deterministic trailing whitespace failures."""
+
+    selected = set(paths)
+    matched: list[str] = []
+    for line in output.splitlines():
+        match = re.match(r"^(.*?):\d+: trailing whitespace\.$", line.strip())
+        if not match:
+            continue
+        path = match.group(1)
+        if path in selected and path not in matched:
+            matched.append(path)
+    return matched
+
+
 def strip_extra_eof_blank_lines(path: Path) -> bool:
     """Remove extra blank lines at EOF from a text file, preserving one final newline."""
 
@@ -3724,12 +4484,36 @@ def strip_extra_eof_blank_lines(path: Path) -> bool:
     return True
 
 
+def strip_trailing_whitespace(path: Path) -> bool:
+    """Remove trailing spaces and tabs from a UTF-8 text file."""
+
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not raw or b"\x00" in raw:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    fixed = re.sub(r"[ \t]+(\r?\n)", r"\1", text)
+    fixed = re.sub(r"[ \t]+\Z", "", fixed)
+    if fixed == text:
+        return False
+    path.write_text(fixed, encoding="utf-8")
+    return True
+
+
 def auto_fix_diff_check(paths: list[str], *, cwd: Path, output: str) -> list[str]:
     """Apply deterministic whitespace fixes for selected auto-commit paths."""
 
     fixed: list[str] = []
     for relative_path in diff_check_eof_blank_paths(output, paths):
         if strip_extra_eof_blank_lines(cwd / relative_path):
+            fixed.append(relative_path)
+    for relative_path in diff_check_trailing_whitespace_paths(output, paths):
+        if strip_trailing_whitespace(cwd / relative_path) and relative_path not in fixed:
             fixed.append(relative_path)
     if fixed:
         git_run(["add", "-A", "--", *fixed], cwd=cwd)
@@ -4458,6 +5242,7 @@ def build_codex_argv(
     sandbox: str,
     approval_policy: str,
     extra_writable_roots: list[Path] | None = None,
+    network_access_required: bool = False,
 ) -> list[str]:
     """Build an interactive Codex CLI command, not `codex exec`."""
 
@@ -4469,9 +5254,15 @@ def build_codex_argv(
         "tui.check_for_update_on_startup=false",
         "-c",
         "updates.check_for_update_on_startup=false",
-        "-C",
-        codex_cd_arg(),
     ]
+    if sandbox == "workspace-write" and network_access_required:
+        base.extend(["-c", WORKER_NETWORK_CONFIG_OVERRIDE])
+    base.extend(
+        [
+            "-C",
+            codex_cd_arg(),
+        ]
+    )
     for root in extra_writable_roots or []:
         base.extend(["--add-dir", str(root)])
     base.extend(
@@ -5240,7 +6031,16 @@ def next_discovery_candidate(queue: list[dict[str, Any]], excluded_routing_keys:
     """Return the next owner-area discovery scan that can run today."""
 
     excluded_routing_keys = excluded_routing_keys or set()
+    candidates = discovery_queue_candidates(queue, excluded_routing_keys)
+    return candidates[0] if candidates else None
+
+
+def discovery_queue_candidates(queue: list[dict[str, Any]], excluded_routing_keys: set[str] | None = None) -> list[dict[str, Any]]:
+    """Return every owner-area discovery scan that can run today."""
+
+    excluded_routing_keys = excluded_routing_keys or set()
     date_key = local_date_key()
+    candidates: list[dict[str, Any]] = []
     for area in DISCOVERY_AREAS:
         owner_area = str(area["owner_area"])
         worker_lane = str(area.get("worker_lane") or default_worker_lane(owner_area))
@@ -5250,7 +6050,278 @@ def next_discovery_candidate(queue: list[dict[str, Any]], excluded_routing_keys:
             continue
         if discovery_area_has_recent_queue_item(queue, owner_area, worker_lane, date_key):
             continue
-        return queue_item_from_discovery_area(area, queue)
+        candidates.append(queue_item_from_discovery_area(area, queue))
+    return candidates
+
+
+def path_has_prefix(path: str, prefixes: list[str]) -> bool:
+    """Return whether a path is inside any prefix."""
+
+    normalized = path.strip("/")
+    for prefix in prefixes:
+        normalized_prefix = str(prefix).strip("/")
+        if not normalized_prefix or normalized_prefix == ".":
+            return True
+        if normalized == normalized_prefix or normalized.startswith(f"{normalized_prefix}/"):
+            return True
+    return False
+
+
+def safe_git_changed_paths(left_ref: str, right_ref: str, *, cwd: Path) -> list[str]:
+    """Return changed paths for discovery signals without turning ref drift into a hard failure."""
+
+    try:
+        return git_changed_paths(left_ref, right_ref, cwd=cwd)
+    except (subprocess.CalledProcessError, OSError, SystemExit):
+        return []
+
+
+def safe_dirty_paths(cwd: Path) -> list[str]:
+    """Return dirty paths for discovery signals without blocking dispatch."""
+
+    try:
+        return sorted(dirty_paths_from_entries(git_status_entries(cwd)))
+    except (subprocess.CalledProcessError, OSError, SystemExit):
+        return []
+
+
+def discovery_lane_history(queue: list[dict[str, Any]], worker_lane: str) -> dict[str, Any]:
+    """Return compact queue history for one discovery lane."""
+
+    items = [
+        enrich_item_worker_routing(dict(item))
+        for item in queue
+        if item.get("kind") == "discovery_scan"
+        and enrich_item_worker_routing(dict(item)).get("dispatch_worker_lane") == worker_lane
+    ]
+    last_created = max((str(item.get("created_at") or "") for item in items), default="")
+    return {
+        "active_count": sum(1 for item in items if item.get("status") in {"pending", "dispatched", "result_requested"}),
+        "completed_count": sum(1 for item in items if item.get("status") not in {"pending", "dispatched", "result_requested"}),
+        "finding_count": sum(1 for item in items if item.get("result_status") == "discovery_findings"),
+        "last_created_at": last_created,
+        "needs_user_count": sum(1 for item in items if item.get("status") == "needs_user"),
+    }
+
+
+def discovery_signal_context(queue: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build lightweight signals that help the LLM choose discovery lanes."""
+
+    changed_since_staging = safe_git_changed_paths("staging", "develop", cwd=CANONICAL_PRODUCT_ROOT)
+    changed_in_worktree = safe_git_changed_paths("develop", "HEAD", cwd=PRODUCT_ROOT) if PRODUCT_ROOT.exists() else []
+    return {
+        "canonical_dirty_paths": safe_dirty_paths(CANONICAL_PRODUCT_ROOT) if CANONICAL_PRODUCT_ROOT.exists() else [],
+        "changed_since_staging": changed_since_staging,
+        "product_worktree_dirty_paths": safe_dirty_paths(PRODUCT_ROOT) if PRODUCT_ROOT.exists() else [],
+        "product_worktree_changed_paths": changed_in_worktree,
+        "queue_counts": {
+            "approval_needed": sum(1 for item in queue if item.get("status") == "needs_user"),
+            "discovery_scan": sum(1 for item in queue if item.get("kind") == "discovery_scan"),
+            "pending": sum(1 for item in queue if item.get("status") == "pending"),
+            "result_requested": sum(1 for item in queue if item.get("status") == "result_requested"),
+        },
+    }
+
+
+def discovery_candidate_card(item: dict[str, Any], queue: list[dict[str, Any]], signal_context: dict[str, Any]) -> dict[str, Any]:
+    """Return a planner card for one discovery candidate."""
+
+    paths = [str(path) for path in item.get("paths") or []]
+    changed_paths = [
+        path
+        for path in list(signal_context.get("changed_since_staging") or [])
+        + list(signal_context.get("product_worktree_changed_paths") or [])
+        + list(signal_context.get("canonical_dirty_paths") or [])
+        + list(signal_context.get("product_worktree_dirty_paths") or [])
+        if path_has_prefix(str(path), paths)
+    ]
+    history = discovery_lane_history(queue, str(item.get("dispatch_worker_lane") or item.get("worker_lane") or ""))
+    score = 0
+    score += min(8, len(changed_paths)) * 3
+    score += min(5, int(history.get("finding_count", 0))) * 2
+    score += min(4, int(history.get("needs_user_count", 0))) * 2
+    if not history.get("last_created_at"):
+        score += 4
+    elif (timestamp_age_hours(history.get("last_created_at")) or 0) > 48:
+        score += 3
+    elif (timestamp_age_hours(history.get("last_created_at")) or 0) > 24:
+        score += 1
+    return {
+        "id": item["id"],
+        "conflict_key": item.get("conflict_key", ""),
+        "focus": list(item.get("focus") or [])[:5],
+        "history": history,
+        "known_problem_titles": list(item.get("known_problem_titles") or [])[:8],
+        "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+        "paths": paths[:8],
+        "score": score,
+        "signals": {
+            "changed_path_count": len(changed_paths),
+            "changed_path_examples": changed_paths[:8],
+        },
+        "title": item.get("title", ""),
+        "worker_lane": item.get("dispatch_worker_lane") or item.get("worker_lane"),
+    }
+
+
+def deterministic_discovery_plan(cards: list[dict[str, Any]], *, max_dispatches: int) -> list[str]:
+    """Return a stable non-LLM discovery ordering from local signals."""
+
+    ordered = sorted(
+        cards,
+        key=lambda card: (
+            -int(card.get("score") or 0),
+            int(card.get("candidate_order") or 0),
+        ),
+    )
+    return [str(card["id"]) for card in ordered[:max_dispatches]]
+
+
+def run_discovery_planner_llm(cards: list[dict[str, Any]], *, max_dispatches: int, signal_context: dict[str, Any]) -> dict[str, Any]:
+    """Ask Codex to choose an opportunistic batch of discovery lanes."""
+
+    codex_path = shutil.which("codex")
+    if not codex_path:
+        return {"ok": False, "selected_ids": [], "reason_ja": "codex CLI が見つからないため fallback を使います。", "confidence": 0}
+    prompt_payload = {
+        "candidate_discovery_lanes": cards[:DISCOVERY_PLANNER_MAX_CANDIDATES],
+        "max_dispatches": max_dispatches,
+        "selection_policy": [
+            "Choose 0 to max_dispatches candidates that are worth running now.",
+            "Prefer areas that look underexplored, recently changed, historically finding-rich, or high impact.",
+            "Select multiple independent lanes when useful; do not select near-duplicates.",
+            "Do not select ids outside candidate_discovery_lanes.",
+            "The caller will enforce lane conflicts and worker caps; your job is prioritization.",
+        ],
+        "signal_context": {
+            "queue_counts": signal_context.get("queue_counts", {}),
+            "changed_since_staging_count": len(signal_context.get("changed_since_staging") or []),
+            "canonical_dirty_count": len(signal_context.get("canonical_dirty_paths") or []),
+            "product_worktree_changed_count": len(signal_context.get("product_worktree_changed_paths") or []),
+            "product_worktree_dirty_count": len(signal_context.get("product_worktree_dirty_paths") or []),
+        },
+    }
+    prompt = (
+        "You are the route2048 automation discovery planner.\n"
+        "Pick the discovery lanes that an expert autonomous maintainer should start in this heartbeat.\n"
+        "Return only JSON matching the provided schema. Write `reason_ja` as concise natural Japanese.\n\n"
+        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n"
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".schema.json", delete=False) as schema_file:
+        json.dump(DISCOVERY_PLANNER_SCHEMA, schema_file, ensure_ascii=False)
+        schema_path = schema_file.name
+    output_path = ""
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as output_file:
+            output_path = output_file.name
+        completed = subprocess.run(
+            [
+                codex_path,
+                "exec",
+                "-C",
+                str(AUTOMATION_ROOT),
+                "-s",
+                "read-only",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--output-schema",
+                schema_path,
+                "--output-last-message",
+                output_path,
+                "-",
+            ],
+            cwd=WORKSPACE_ROOT,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=DISCOVERY_PLANNER_TIMEOUT_SECONDS,
+            check=False,
+        )
+        output_text = Path(output_path).read_text(encoding="utf-8", errors="replace") if output_path else ""
+        parsed = parse_json_object(output_text) or parse_json_object(completed.stdout) or parse_json_object(completed.stderr)
+        if completed.returncode != 0 or not parsed:
+            tail = (completed.stdout + completed.stderr)[-800:]
+            return {"ok": False, "selected_ids": [], "reason_ja": f"discovery planner が JSON を返せませんでした: {tail}", "confidence": 0}
+        parsed["ok"] = True
+        return parsed
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "selected_ids": [], "reason_ja": "discovery planner がタイムアウトしたため fallback を使います。", "confidence": 0}
+    finally:
+        Path(schema_path).unlink(missing_ok=True)
+        if output_path:
+            Path(output_path).unlink(missing_ok=True)
+
+
+def plan_discovery_batch(
+    queue: list[dict[str, Any]],
+    read_excluded_routing_keys: set[str],
+    *,
+    max_dispatches: int,
+    use_llm: bool = True,
+) -> dict[str, Any]:
+    """Return a validated, AI-prioritized batch of new discovery items."""
+
+    if max_dispatches <= 0:
+        return {"items": [], "planner": {"ok": True, "selected_ids": [], "reason_ja": "新規探索 dispatch 上限が 0 です。", "confidence": 1}}
+    candidates = discovery_queue_candidates(queue, read_excluded_routing_keys)
+    if not candidates:
+        return {"items": [], "planner": {"ok": True, "selected_ids": [], "reason_ja": "今日起動できる新規探索候補がありません。", "confidence": 1}}
+    signal_context = discovery_signal_context(queue)
+    cards = [
+        discovery_candidate_card(item, queue, signal_context)
+        for item in candidates[:DISCOVERY_PLANNER_MAX_CANDIDATES]
+    ]
+    for index, card in enumerate(cards):
+        card["candidate_order"] = index
+    fallback_ids = deterministic_discovery_plan(cards, max_dispatches=max_dispatches)
+    planner = (
+        run_discovery_planner_llm(cards, max_dispatches=max_dispatches, signal_context=signal_context)
+        if use_llm and len(cards) > 1
+        else {"ok": True, "selected_ids": fallback_ids, "reason_ja": "候補が少ないため deterministic fallback で選びました。", "confidence": 1}
+    )
+    selected_ids = [str(value) for value in planner.get("selected_ids") or []]
+    if not selected_ids:
+        selected_ids = fallback_ids
+    candidates_by_id = {str(item["id"]): item for item in candidates}
+    card_by_id = {str(card["id"]): card for card in cards}
+    selected_items: list[dict[str, Any]] = []
+    selected_routing_keys: set[str] = set()
+    for selected_id in selected_ids:
+        item = candidates_by_id.get(selected_id)
+        if not item:
+            continue
+        routing_key = item_routing_key(item)
+        if routing_key in selected_routing_keys or routing_key in read_excluded_routing_keys:
+            continue
+        selected_routing_keys.add(routing_key)
+        item = dict(item)
+        card = card_by_id.get(selected_id, {})
+        item["discovery_planner"] = {
+            "confidence": planner.get("confidence", 0),
+            "reason_ja": str(planner.get("reason_ja") or "")[:1200],
+            "score": card.get("score", 0),
+            "source": "llm" if planner.get("ok") and use_llm and len(cards) > 1 else "deterministic",
+            "version": DISCOVERY_PLANNER_VERSION,
+        }
+        selected_items.append(item)
+        if len(selected_items) >= max_dispatches:
+            break
+    return {
+        "candidate_count": len(candidates),
+        "cards": cards,
+        "fallback_ids": fallback_ids,
+        "items": selected_items,
+        "planner": planner,
+    }
+
+
+def next_planned_discovery_candidate(planned_items: list[dict[str, Any]], excluded_routing_keys: set[str]) -> dict[str, Any] | None:
+    """Return the next planned discovery item that is still lane-safe."""
+
+    for item in planned_items:
+        if item_routing_key(item) not in excluded_routing_keys:
+            return item
     return None
 
 
@@ -5524,6 +6595,17 @@ def release_status(env: str = "staging") -> dict[str, Any]:
         status["blocked"] = True
         status["blockers"].append(f"{target_branch} has {target_ahead} commit(s) not in {source_branch}")
     status["candidate"] = bool(source_ahead > 0)
+    if source_ahead > 0:
+        migration_paths = release_migration_paths(source_branch, target_branch)
+        status["migration_paths"] = migration_paths
+        if migration_paths:
+            status["blocked"] = True
+            preview = ", ".join(migration_paths[:5])
+            extra = f" and {len(migration_paths) - 5} more" if len(migration_paths) > 5 else ""
+            status["blockers"].append(
+                "release includes DB migration path(s); staging release worker must not run migrations or destructive DB reset "
+                f"without an explicit control-thread approval: {preview}{extra}"
+            )
     status["deployable"] = bool(status["candidate"] and not status["blocked"])
     return status
 
@@ -5534,6 +6616,52 @@ def release_id_for_status(status: dict[str, Any]) -> str:
     env = str(status["env"])
     source_head = str(status.get("source_head") or "unknown")
     return f"release-{env}-{source_head[:12]}"
+
+
+def release_migration_paths(source_branch: str, target_branch: str) -> list[str]:
+    """Return DB migration paths included in a release ref diff."""
+
+    paths = git_changed_paths(target_branch, source_branch, cwd=CANONICAL_PRODUCT_ROOT)
+    migration_paths: list[str] = []
+    for path in paths:
+        normalized = path.lower()
+        if "/migrations/" in normalized or "/alembic/versions/" in normalized:
+            migration_paths.append(path)
+    return migration_paths
+
+
+def supersede_stale_release_items(queue: list[dict[str, Any]], *, env: str = "staging") -> bool:
+    """Close older release queue items once develop has moved to a newer release head."""
+
+    try:
+        status = release_status(env)
+    except BaseException:
+        return False
+    current_source_head = str(status.get("source_head") or "")
+    if not current_source_head:
+        return False
+    current_release_id = release_id_for_status(status)
+    changed = False
+    for item in queue:
+        if item.get("kind") != "staging_release":
+            continue
+        if item.get("id") == current_release_id:
+            continue
+        if item.get("status") in CLOSED_QUEUE_STATUSES:
+            continue
+        item_source_head = str(item.get("source_head") or "")
+        if not item_source_head or item_source_head == current_source_head:
+            continue
+        item["status"] = "superseded"
+        item["needs_user"] = False
+        item["next_action"] = "no_action"
+        item["recommendation"] = "no_action"
+        item["superseded_at"] = now_iso()
+        item["superseded_by"] = current_release_id
+        item["superseded_by_source_head"] = current_source_head
+        item["updated_at"] = now_iso()
+        changed = True
+    return changed
 
 
 def queue_item_from_release_status(status: dict[str, Any]) -> dict[str, Any]:
@@ -6621,10 +7749,10 @@ def action_result_summary(result: dict[str, Any]) -> str:
         return f"承認済みpackageは worker 完了待ちです: {item.get('approval_package_title') or item.get('title') or item.get('id') or '-'}"
     if action == "canonical_auto_commit":
         commits = (result.get("auto_commit") or {}).get("commits") or []
-        return f"canonical checkout の安全な変更を {len(commits)} 件 commit しました。"
+        return f"canonical checkout の未コミット変更を {len(commits)} 件 commit しました。"
     if action == "product_worktree_auto_commit":
         commits = (result.get("auto_commit") or {}).get("commits") or []
-        return f"automation product worktree の安全な変更を {len(commits)} 件 commit しました。"
+        return f"automation product worktree の未コミット変更を {len(commits)} 件 commit しました。"
     if action == "product_worktree_sync":
         sync = result.get("sync") or {}
         after = str(sync.get("after_product_head") or "")[:12]
@@ -6640,6 +7768,9 @@ def action_result_summary(result: dict[str, Any]) -> str:
         return f"重なった変更は merge-resolution worker の完了待ちです: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_release":
         item = result.get("selected_item") or {}
+        runner_status = str(result.get("worker_run_status") or (result.get("dispatch") or {}).get("runner_status") or "")
+        if runner_status == WORKER_NETWORK_PREFLIGHT_FAILED:
+            return f"staging release worker は起動せず、network preflight で停止しました: {item.get('title') or item.get('id') or '-'}"
         return f"staging release worker runner を予約しました: {item.get('title') or item.get('id') or '-'}"
     if action == "dispatch_batch":
         return f"調査または修正 worker runner を {result.get('dispatch_count', 0)} 件予約しました。"
@@ -6664,15 +7795,19 @@ def gmail_summary_from_notification(notification: dict[str, Any] | None) -> dict
     notification = notification or {}
     delivery = notification.get("delivery") if isinstance(notification.get("delivery"), dict) else {}
     delivery_status = str(notification.get("delivery_status") or delivery.get("status") or "unknown")
+    error = str(notification.get("error") or delivery.get("error") or "")
     message_id = str(notification.get("message_id") or delivery.get("message_id") or "")
+    reason = str(notification.get("reason") or delivery.get("reason") or "")
     thread_id = str(notification.get("thread_id") or delivery.get("thread_id") or "")
     sent = bool(notification.get("sent") or (delivery_status == "sent" and message_id))
     return {
         "delivery_status": delivery_status,
         "deduped": bool(notification.get("deduped")),
+        "error": error,
         "message_id": message_id,
         "previous_message_id": str(notification.get("previous_message_id") or ""),
         "previous_sent_at": str(notification.get("previous_sent_at") or ""),
+        "reason": reason,
         "send_requested": bool(notification.get("send_requested")),
         "sent": sent,
         "sent_at": str(notification.get("sent_at") or ""),
@@ -6700,6 +7835,10 @@ def gmail_summary_line(summary: dict[str, Any] | None) -> str:
         return "Gmail: previewのみ、実送信なし"
     if status == "send_returned_without_message_id":
         return "Gmail: 送信APIは戻りましたが message_id 未確認"
+    if status == "failed":
+        reason = str(summary.get("error") or summary.get("reason") or "").strip()
+        suffix = f": {reason[:180]}" if reason else ""
+        return f"Gmail: 送信失敗{suffix}"
     return f"Gmail: {status}"
 
 
@@ -6805,6 +7944,13 @@ def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[st
             lines.append(f"- {entry.get('path', '')}: {entry.get('reason', '')}")
     else:
         lines.append("- none")
+    execution_gated_entries = status.get("execution_gated_entries") or []
+    lines.extend(["", "## Execution-Gated Entries", ""])
+    if execution_gated_entries:
+        for entry in execution_gated_entries:
+            lines.append(f"- {entry.get('path', '')}: {entry.get('execution_gate_reason', '')}")
+    else:
+        lines.append("- none")
     lines.extend(
         [
             "",
@@ -6813,7 +7959,8 @@ def write_auto_commit_report(path: Path, status: dict[str, Any], result: dict[st
             "- git add used explicit pathspecs only",
             "- git diff --cached --check ran before each commit",
             "- staged added-line secret scan ran before each commit",
-            "- downstream worker/release gates are still required before deploy",
+            "- auth, payments, dependency, DB migration, deploy, and provider execution gates remain active after commit",
+            "- downstream worker/release gates are still required before deploy or migration execution",
         ]
     )
     write_text(path, "\n".join(lines) + "\n")
@@ -6956,6 +8103,9 @@ def dispatch_queue_item(item: dict[str, Any], args: argparse.Namespace, *, actio
             "notification": notification,
             "report_path": workspace_relative(report),
             "selected_item": updated_item,
+            "session_id": dispatch_result.get("session_id", ""),
+            "worker_run_status": dispatch_result.get("runner_status", ""),
+            "worker_start_state": dispatch_result.get("worker_start_state", ""),
         }
 
     updated_item = queue[item_index]
@@ -7052,6 +8202,7 @@ def string_list(value: Any, *, field: str) -> list[str]:
     for item in value:
         if not isinstance(item, str):
             raise SystemExit(f"worker result field `{field}` must contain only strings")
+        item = sanitize_worker_result_text(item, redact_unknown_absolute=False)
         if item.startswith("/") or item.startswith("file://"):
             raise SystemExit(f"worker result field `{field}` must use workspace-relative paths or commands")
         result.append(item)
@@ -7064,7 +8215,8 @@ def verify_jsonable_value(value: Any, *, field: str) -> Any:
     if value is None or isinstance(value, bool | int | float):
         return value
     if isinstance(value, str):
-        if value.startswith("/") or value.startswith("file://"):
+        value = sanitize_worker_result_text(value, redact_unknown_absolute=True)
+        if value.startswith("file://"):
             raise SystemExit(f"worker result field `{field}` must not contain absolute paths or file:// URIs")
         return value
     if isinstance(value, list):
@@ -7172,18 +8324,64 @@ def unsynced_result_paths(queue: list[dict[str, Any]]) -> list[Path]:
     """Return worker result paths that still need state sync."""
 
     paths: list[Path] = []
+    workers = load_workers()
+    backfill_worker_sessions_from_runner_results(workers)
     for path in sorted(WORKORDERS_ROOT.glob("*.result.json")):
         try:
             result = normalize_worker_result(read_json(path))
         except (OSError, json.JSONDecodeError, SystemExit):
             continue
+        result = backfill_result_session_id_from_worker(result, workers)
         item_index = find_queue_item_index(queue, result["workorder_id"])
         if item_index is None:
             paths.append(path)
             continue
-        if queue[item_index].get("result_digest") != result_digest(result):
+        if queue[item_index].get("result_digest") != result_digest(result) and not queue_result_core_matches(
+            queue[item_index],
+            result,
+            path,
+        ):
             paths.append(path)
     return paths
+
+
+def queue_result_core_matches(item: dict[str, Any], result: dict[str, Any], result_path: Path) -> bool:
+    """Return whether a queue item already reflects the meaningful result fields."""
+
+    if item.get("worker_infra_error") or item.get("worker_result_invalid_digest"):
+        return False
+    if not item.get("result_status"):
+        return False
+    path_value = str(item.get("result_path") or "")
+    if path_value and path_value != workspace_relative(result_path):
+        return False
+    checks = {
+        "result_status": result["status"],
+        "result_summary": result["summary"],
+        "risk": result["risk"],
+    }
+    for field, expected in checks.items():
+        if str(item.get(field) or "") != str(expected or ""):
+            return False
+    if result.get("user_message_ja") and str(item.get("result_user_message_ja") or "") != str(result["user_message_ja"]):
+        return False
+    if result.get("session_id") and str(item.get("session_id") or "") != str(result["session_id"]):
+        return False
+    return True
+
+
+def clear_worker_infra_failure_fields(item: dict[str, Any]) -> None:
+    """Remove stale worker infrastructure failure metadata after a valid result sync."""
+
+    for key in (
+        "worker_failure_phase",
+        "worker_infra_error",
+        "worker_infra_failed_at",
+        "worker_infra_reported_at",
+        "worker_result_invalid_digest",
+        "worker_result_invalid_path",
+    ):
+        item.pop(key, None)
 
 
 def raw_worker_result_workorder_id(path: Path) -> str:
@@ -7387,7 +8585,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     queue = read_queue()
     workers = load_workers()
-    workers_changed = False
+    workers_changed = backfill_worker_sessions_from_runner_results(workers)
     paths = result_paths_for_sync(args)
     synced: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -7416,6 +8614,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
             continue
+        result = backfill_result_session_id_from_worker(result, workers)
         validate_sync_result_path(path, result["workorder_id"], dry_run=args.dry_run)
         digest = result_digest(result)
         item_index = find_queue_item_index(queue, result["workorder_id"])
@@ -7427,6 +8626,11 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
             if not args.dry_run:
                 workers_changed = reconcile_worker_waiting_state(queue, workers) or workers_changed
             skipped.append({"workorder_id": result["workorder_id"], "reason": "same result already synced"})
+            continue
+        if queue_result_core_matches(item, result, path) and not args.force_sync:
+            if not args.dry_run:
+                workers_changed = reconcile_worker_waiting_state(queue, workers) or workers_changed
+            skipped.append({"workorder_id": result["workorder_id"], "reason": "same result already synced by core fields"})
             continue
         queue_status = queue_status_for_result(result)
         effective_needs_user = result["needs_user"]
@@ -7462,6 +8666,7 @@ def worker_sync(args: argparse.Namespace) -> dict[str, Any]:
         )
         if item.get("readonly_revalidation_only") and effective_needs_user and not result["needs_user"]:
             updated_item["review_gate_reason"] = "read_only_revalidation_approval_does_not_allow_autonomous_fix"
+        clear_worker_infra_failure_fields(updated_item)
         if result.get("user_message_ja"):
             updated_item["result_user_message_ja"] = result["user_message_ja"]
         if result["session_id"]:
@@ -7814,8 +9019,11 @@ def approval_candidate_items(
     """Return all operator-decision candidates that should be package summarized."""
 
     candidates: list[dict[str, Any]] = []
+    thread_cache: dict[str, dict[str, Any] | None] = {}
     for item in queue:
         if item.get("status") != "needs_user":
+            continue
+        if queue_item_is_stale_decision(item, thread_cache=thread_cache):
             continue
         if item.get("approved_package_id") or item.get("operator_decision_status") == "approved":
             continue
@@ -8601,17 +9809,26 @@ def build_control_plane_digest() -> dict[str, Any]:
     proposals = build_legacy_import_proposals(read_legacy_findings())
     queued_ids = {str(item.get("id")) for item in queue}
     pending_result_paths = unsynced_result_paths(queue)
-    waiting_queue_items = [item for item in queue if item.get("status") == "needs_user"]
+    thread_cache: dict[str, dict[str, Any] | None] = {}
+    raw_waiting_queue_items = [item for item in queue if item.get("status") == "needs_user"]
+    stale_decision_items = [
+        item for item in raw_waiting_queue_items if queue_item_is_stale_decision(item, thread_cache=thread_cache)
+    ]
+    waiting_queue_items = [
+        item for item in raw_waiting_queue_items if not queue_item_is_stale_decision(item, thread_cache=thread_cache)
+    ]
     close_candidates = [item for item in queue if item.get("status") == "close_candidate"]
     active_discoveries = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") in {"pending", "dispatched", "result_requested"}]
     discovery_results = [item for item in queue if item.get("kind") == "discovery_scan" and item.get("status") not in {"pending", "dispatched", "result_requested"}]
     routed_waiting_queue_items = [enrich_item_worker_routing(dict(item)) for item in waiting_queue_items]
+    routed_stale_decision_items = [enrich_item_worker_routing(dict(item)) for item in stale_decision_items]
     routed_close_candidates = [enrich_item_worker_routing(dict(item)) for item in close_candidates]
     routed_active_discoveries = [enrich_item_worker_routing(dict(item)) for item in active_discoveries]
     approval_proposals = [proposal for proposal in proposals if proposal.get("bucket") == "approval_needed"]
     unqueued_approval_proposals = [proposal for proposal in approval_proposals if not proposal_has_queue_item(queue, proposal)]
     product_auto_status = product_worktree_auto_commit_status()
     product_dirty_candidates = product_worktree_dirty_approval_candidates(product_auto_status)
+    canonical_auto_status = auto_commit_status()
     approval_packages = build_approval_packages(queue, unqueued_approval_proposals, product_dirty_candidates)
     decision_workorders = [item for item in queue if item.get("kind") == DECISION_WORKORDER_KIND]
     dispatchable_proposals = [
@@ -8628,6 +9845,7 @@ def build_control_plane_digest() -> dict[str, Any]:
     next_discovery = next_discovery_candidate(queue, read_excluded_routing_keys)
     product_status = product_worktree_status()
     product_summary = product_worktree_digest_summary(product_status, product_auto_status)
+    release_summary = release_digest_summary(release_status("staging"), queue)
     running_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == "running"]
     running_workers_without_session = [
         worker
@@ -8649,6 +9867,8 @@ def build_control_plane_digest() -> dict[str, Any]:
             "queue_items": len(queue),
             "unsynced_worker_results": len(pending_result_paths),
             "waiting_queue_items": len(waiting_queue_items),
+            "raw_waiting_queue_items": len(raw_waiting_queue_items),
+            "stale_decision_items": len(stale_decision_items),
             "new_discovery_findings": discovery_finding_count,
             "close_candidates": len(close_candidates),
             "safe_fix_candidates_unblocked": len(fix_candidates),
@@ -8665,6 +9885,15 @@ def build_control_plane_digest() -> dict[str, Any]:
             "running_workers": len(running_workers),
             "running_workers_without_session": len(running_workers_without_session),
             "result_only_workers": len(result_only_workers),
+            "canonical_auto_commit_candidates": len(canonical_auto_status.get("dirty_files") or [])
+            if canonical_auto_status.get("committable")
+            else 0,
+            "product_worktree_auto_commit_candidates": len(product_auto_status.get("dirty_files") or [])
+            if product_auto_status.get("committable")
+            else 0,
+            "staging_release_candidate": 1 if release_summary.get("candidate") else 0,
+            "staging_release_deployable": 1 if release_summary.get("deployable") else 0,
+            "staging_release_pending": 1 if release_summary.get("pending_queue_item") else 0,
         },
         "unsynced_worker_results": [workspace_relative(path) for path in pending_result_paths],
         "excluded_routing_keys": sorted(edit_excluded_routing_keys),
@@ -8697,6 +9926,35 @@ def build_control_plane_digest() -> dict[str, Any]:
                 "summary": queue_issue_summary(item),
             }
             for item in routed_waiting_queue_items
+        ],
+        "stale_decision_items": [
+            {
+                "id": item.get("id"),
+                "owner_area": item.get("dispatch_owner_area") or item.get("owner_area"),
+                "worker_lane": item.get("dispatch_worker_lane"),
+                "display_name": item.get("display_name") or display_name_for_item(item),
+                "decision_surface": "control_plane",
+                "kind": item.get("kind"),
+                "needs_user": False,
+                "next_action": "requeue_investigation"
+                if item.get("kind") in STALE_DECISION_REVALIDATION_KINDS
+                else "close_candidate",
+                "recommendation": "more_investigation"
+                if item.get("kind") in STALE_DECISION_REVALIDATION_KINDS
+                else "close_candidate",
+                "result_path": item.get("result_path"),
+                "risk": item.get("risk"),
+                "session_id": item.get("session_id", ""),
+                "status": item.get("result_status") or item.get("status"),
+                "queue_status": item.get("status"),
+                "title": item.get("title") or item.get("display_name") or item.get("id"),
+                "worker_thread_archived": True,
+                "worker_thread_archived_at": item.get("worker_thread_archived_at", ""),
+                "workorder_path": item.get("workorder_path"),
+                "message": worker_result_user_message(item),
+                "summary": queue_issue_summary(item),
+            }
+            for item in routed_stale_decision_items
         ],
         "approval_needed_proposals": [
             {
@@ -8744,7 +10002,10 @@ def build_control_plane_digest() -> dict[str, Any]:
             }
             for item in fix_candidates
         ],
+        "canonical_checkout": auto_commit_digest_summary(canonical_auto_status),
+        "product_worktree_auto_commit": auto_commit_digest_summary(product_auto_status),
         "product_worktree": product_summary,
+        "release": release_summary,
         "close_candidates": [
             {
                 "id": item.get("id"),
@@ -8780,6 +10041,38 @@ def build_control_plane_digest() -> dict[str, Any]:
     }
     digest["operator_inbox"] = build_operator_inbox(digest)
     return digest
+
+
+def auto_commit_digest_summary(status: dict[str, Any]) -> dict[str, Any]:
+    """Return compact auto-commit state for next-step reporting."""
+
+    dirty_files = list(status.get("dirty_files") or [])
+    blocked_entries = list(status.get("blocked_entries") or [])
+    execution_gated_entries = list(status.get("execution_gated_entries") or [])
+    blocked_groups = sorted(
+        {
+            str(entry.get("group"))
+            for entry in blocked_entries
+            if isinstance(entry, dict) and entry.get("group")
+        }
+    )
+    return {
+        "blocked": bool(status.get("blocked")),
+        "blocked_count": len(blocked_entries),
+        "blocked_groups": blocked_groups,
+        "committable": bool(status.get("committable")),
+        "dirty_count": len(dirty_files),
+        "dirty_examples": dirty_files[:8],
+        "execution_gated_count": len(execution_gated_entries),
+        "execution_gated_examples": [
+            {
+                "path": entry.get("path"),
+                "reason": entry.get("execution_gate_reason"),
+            }
+            for entry in execution_gated_entries[:8]
+            if isinstance(entry, dict)
+        ],
+    }
 
 
 def product_worktree_digest_summary(status: dict[str, Any], auto_status: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -8841,6 +10134,92 @@ def product_worktree_digest_summary(status: dict[str, Any], auto_status: dict[st
         "canonical_dirty_examples": canonical_dirty_files[:8],
         "integration_path_examples": integration_paths[:8],
     }
+
+
+def release_digest_summary(status: dict[str, Any], queue: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the staging release state used by operator-facing next-step text."""
+
+    release_id = release_id_for_status(status) if status.get("candidate") and status.get("source_head") else ""
+    pending_item = pending_release_queue_item(queue)
+    existing_item = next((item for item in queue if release_id and item.get("id") == release_id), None)
+    pending_payload = None
+    if pending_item:
+        pending_payload = {
+            "id": pending_item.get("id"),
+            "title": pending_item.get("title"),
+            "source_head": pending_item.get("source_head", ""),
+            "status": pending_item.get("status"),
+        }
+    return {
+        "blocked": bool(status.get("blocked")),
+        "blockers": [str(blocker) for blocker in status.get("blockers") or [] if blocker][:8],
+        "candidate": bool(status.get("candidate")),
+        "deployable": bool(status.get("deployable")),
+        "env": status.get("env", "staging"),
+        "existing_queue_item_status": existing_item.get("status") if existing_item else "",
+        "ok": bool(status.get("ok")),
+        "pending_queue_item": pending_payload,
+        "release_id": release_id,
+        "source_ahead": int(status.get("source_ahead") or 0),
+        "source_branch": status.get("source_branch", ""),
+        "source_head": status.get("source_head", ""),
+        "target_ahead": int(status.get("target_ahead") or 0),
+        "target_branch": status.get("target_branch", ""),
+        "target_head": status.get("target_head", ""),
+        "warnings": [str(warning) for warning in status.get("warnings") or [] if warning][:8],
+    }
+
+
+def git_snapshot(cwd: Path, *, label: str) -> dict[str, Any]:
+    """Return a compact git worktree snapshot for operator output."""
+
+    try:
+        dirty_files = git_status_lines(cwd)
+        return {
+            "label": label,
+            "path": workspace_relative(cwd),
+            "branch": git_branch(cwd),
+            "head": git_rev("HEAD", cwd=cwd),
+            "dirty": bool(dirty_files),
+            "dirty_count": len(dirty_files),
+            "dirty_examples": dirty_files[:8],
+            "ok": True,
+        }
+    except BaseException as exc:
+        return {
+            "label": label,
+            "path": workspace_relative(cwd),
+            "ok": False,
+            "error": str(exc),
+        }
+
+
+def build_runtime_snapshot() -> dict[str, Any]:
+    """Return the current git/ref truth immediately before operator JSON is emitted."""
+
+    snapshot = {
+        "checked_at": now_iso(),
+        "canonical": git_snapshot(CANONICAL_PRODUCT_ROOT, label="canonical"),
+        "product_worktree": git_snapshot(PRODUCT_ROOT, label="automation_product_worktree"),
+        "release": {},
+    }
+    try:
+        source_branch = release_config("staging")["source_branch"]
+        target_branch = release_config("staging")["target_branch"]
+        source_ahead, target_ahead = git_left_right(source_branch, target_branch, cwd=CANONICAL_PRODUCT_ROOT)
+        snapshot["release"] = {
+            "env": "staging",
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+            "source_head": git_rev(source_branch, cwd=CANONICAL_PRODUCT_ROOT),
+            "target_head": git_rev(target_branch, cwd=CANONICAL_PRODUCT_ROOT),
+            "source_ahead": source_ahead,
+            "target_ahead": target_ahead,
+            "ok": True,
+        }
+    except BaseException as exc:
+        snapshot["release"] = {"env": "staging", "ok": False, "error": str(exc)}
+    return snapshot
 
 
 def operator_category_for_waiting_item(item: dict[str, Any]) -> str:
@@ -8935,12 +10314,25 @@ def next_autonomous_step_from_digest(digest: dict[str, Any]) -> str:
     """Return the next likely autonomous action in plain Japanese."""
 
     counts = digest.get("counts") or {}
+    canonical_checkout = digest.get("canonical_checkout") or {}
+    product_auto = digest.get("product_worktree_auto_commit") or {}
     product_worktree = digest.get("product_worktree") or {}
     product_action = str(product_worktree.get("action") or "")
+    release = digest.get("release") or {}
     if int(counts.get("unsynced_worker_results", 0)):
         return "完了済み worker result を queue に取り込み、修正候補か判断待ちかを仕分けます。"
-    if int(counts.get("safe_fix_candidates_unblocked", 0)):
-        return "安全に扱える修正候補を fix worker に渡します。"
+    if int(counts.get("stale_decision_items", 0)):
+        return "古い worker thread に残った判断待ちを、人間の判断箱から外して再検証または整理します。"
+    if canonical_checkout.get("committable"):
+        return (
+            "canonical checkout に commit 可能な未コミット変更があるため、"
+            f"まず {canonical_checkout.get('dirty_count', 0)} 件を auto-commit します。"
+        )
+    if product_auto.get("committable"):
+        return (
+            "automation product worktree に commit 可能な未コミット変更があるため、"
+            f"まず {product_auto.get('dirty_count', 0)} 件を auto-commit します。"
+        )
     if product_action == "product_worktree_sync_blocked":
         return "automation product worktree の未コミット変更が同期を止めているため、まずそこを整理する必要があります。"
     if product_action == "product_worktree_merge_resolution":
@@ -8949,11 +10341,23 @@ def next_autonomous_step_from_digest(digest: dict[str, Any]) -> str:
         return "automation product worktree の commit を develop へ統合します。"
     if product_action == "product_worktree_sync":
         return "automation product worktree を canonical develop の最新状態に同期します。"
-    if int(counts.get("close_candidates", 0)):
-        return "閉じられそうな古い項目を整理し、再利用できる worker を戻します。"
+    if release.get("pending_queue_item"):
+        pending = release["pending_queue_item"]
+        return f"既に queue にある staging release 候補 {pending.get('id')} を release worker に渡します。"
+    if release.get("candidate") and release.get("blocked"):
+        blockers = release.get("blockers") or []
+        detail = f"主な blocker: {blockers[0]}。" if blockers else ""
+        return f"staging deploy 候補はありますが release gate で停止しています。{detail}"
+    if release.get("deployable"):
+        source_ahead = int(release.get("source_ahead") or 0)
+        return f"develop が staging より {source_ahead} commit 進んでいるため、次に staging release worker へ渡します。"
+    if int(counts.get("safe_fix_candidates_unblocked", 0)):
+        return "安全に扱える修正候補を fix worker に渡します。"
     next_discovery = digest.get("next_discovery")
     if next_discovery:
         return f"{next_discovery.get('title')} を read-only worker に渡して新規探索を続けます。"
+    if int(counts.get("close_candidates", 0)):
+        return "閉じられそうな項目は残っていますが、今すぐ自動 archive できる worker がなければ通常の探索・修正・release を優先します。"
     if int(counts.get("waiting_queue_items", 0)):
         return "判断待ちは保留しつつ、別 lane に安全な作業が出るまで状態を監視します。"
     return "現時点では新しく自動実行できる作業はありません。次回 heartbeat で再確認します。"
@@ -8992,6 +10396,7 @@ def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
     """Build the compact operator inbox shown in Codex App JSON output."""
 
     waiting_items = list(digest.get("waiting_queue_items") or [])
+    stale_items = list(digest.get("stale_decision_items") or [])
     safe_items = list(digest.get("safe_fix_candidates") or [])
     approval_packages = list(digest.get("approval_packages") or [])
     new_findings = [
@@ -9007,6 +10412,10 @@ def build_operator_inbox(digest: dict[str, Any]) -> dict[str, Any]:
     product_card = product_worktree_operator_card(digest.get("product_worktree") or {})
     system_blockers = [product_card] if product_card and product_card.get("category") == "進行ブロッカー" else []
     system_actions = [product_card] if product_card and product_card.get("category") != "進行ブロッカー" else []
+    system_actions.extend(
+        operator_card_from_item(item, category="自動再検証候補", autonomous=True)
+        for item in stale_items[:6]
+    )
     return {
         "next_autonomous_step": next_autonomous_step_from_digest(digest),
         "system_blockers": system_blockers,
@@ -9041,11 +10450,13 @@ def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
     counts = digest.get("counts") or {}
     product_worktree = digest.get("product_worktree") or {}
     waiting_ids = [str(item.get("id") or "") for item in digest.get("waiting_queue_items", [])]
+    stale_ids = [str(item.get("id") or "") for item in digest.get("stale_decision_items", [])]
     approval_ids = [str(item.get("id") or "") for item in digest.get("approval_needed_proposals", [])[:12]]
     package_ids = [str(item.get("id") or "") for item in digest.get("approval_packages", [])[:12]]
     next_discovery = digest.get("next_discovery") or {}
     return [
         str(counts.get("waiting_queue_items", 0)),
+        str(counts.get("stale_decision_items", 0)),
         str(counts.get("unsynced_worker_results", 0)),
         str(counts.get("safe_fix_candidates_unblocked", 0)),
         str(counts.get("approval_needed_legacy", 0)),
@@ -9059,6 +10470,7 @@ def digest_fingerprint_payload(digest: dict[str, Any]) -> list[str]:
         str(product_worktree.get("product_ahead", "")),
         str(next_discovery.get("id", "")),
         *waiting_ids,
+        *stale_ids,
         *approval_ids,
         *package_ids,
     ]
@@ -9088,6 +10500,7 @@ def format_digest_markdown(digest: dict[str, Any], *, item_limit: int = 6) -> li
             f"- worker確認済みの判断待ち: {counts.get('waiting_queue_items', 0)}件"
             f" / legacy承認待ち: {counts.get('approval_needed_legacy', 0)}件"
             f" / 判断package: {counts.get('approval_packages', 0)}件"
+            f" / 再検証が必要な古い判断待ち: {counts.get('stale_decision_items', 0)}件"
             f" / product dirty要判断group: {counts.get('product_dirty_approval_groups', 0)}件"
             f" / 判断用worker化済み: {counts.get('decision_workorders', 0)}件"
             f" / 未投入の再検証候補: {counts.get('dispatchable_legacy_unqueued', 0)}件"
@@ -9164,6 +10577,7 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
             f"worker確認済みの判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"legacy承認待ち {counts.get('approval_needed_legacy', 0)}件、"
             f"判断package {counts.get('approval_packages', 0)}件、"
+            f"再検証が必要な古い判断待ち {counts.get('stale_decision_items', 0)}件、"
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"判断用worker化済み {counts.get('decision_workorders', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件、"
@@ -9213,6 +10627,7 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
             f"自動修正候補 {counts.get('safe_fix_candidates_unblocked', 0)}件、"
             f"判断待ち {counts.get('waiting_queue_items', 0)}件、"
             f"判断package {counts.get('approval_packages', 0)}件、"
+            f"再検証が必要な古い判断待ち {counts.get('stale_decision_items', 0)}件、"
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"実行中 runner {counts.get('running_workers', 0)}件"
             f"（thread未確認 {counts.get('running_workers_without_session', 0)}件、"
@@ -9256,6 +10671,25 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
     if not fix_items and not new_findings and not approval_packages:
         lines.extend(["", "今すぐ人間が見るべき項目はありません。"])
 
+    current_state = payload.get("current_state") if isinstance(payload.get("current_state"), dict) else {}
+    canonical = current_state.get("canonical") if isinstance(current_state.get("canonical"), dict) else {}
+    product = current_state.get("product_worktree") if isinstance(current_state.get("product_worktree"), dict) else {}
+    release = current_state.get("release") if isinstance(current_state.get("release"), dict) else {}
+    if canonical or product or release:
+        lines.extend(["", "最後に再確認した実体:"])
+        if canonical.get("ok"):
+            dirty = "dirty" if canonical.get("dirty") else "clean"
+            lines.append(f"- canonical: {canonical.get('branch') or '-'} {str(canonical.get('head') or '')[:8]} / {dirty}")
+        if product.get("ok"):
+            dirty = "dirty" if product.get("dirty") else "clean"
+            lines.append(f"- automation worktree: {product.get('branch') or '-'} {str(product.get('head') or '')[:8]} / {dirty}")
+        if release.get("ok"):
+            lines.append(
+                "- deploy refs: "
+                f"{release.get('source_branch')}...{release.get('target_branch')} = "
+                f"{release.get('source_ahead', 0)} / {release.get('target_ahead', 0)}"
+            )
+
     gmail_line = gmail_summary_line(payload.get("gmail_summary") if isinstance(payload.get("gmail_summary"), dict) else None)
     if gmail_line:
         lines.extend(["", gmail_line])
@@ -9291,6 +10725,7 @@ def attach_operator_view(payload: dict[str, Any], *, command: str) -> dict[str, 
         payload["gmail_summary"] = gmail_summary_from_notification(payload["notification"])
     if isinstance(payload.get("gmail_summary"), dict):
         payload["gmail_status_line"] = gmail_summary_line(payload["gmail_summary"])
+    payload["current_state"] = build_runtime_snapshot()
     payload["operator_message"] = operator_message
     payload["digest_counts"] = digest.get("counts", {})
     payload["operator_inbox"] = digest.get("operator_inbox") or build_operator_inbox(digest)
@@ -9434,6 +10869,7 @@ def operator_json_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "codex_app_message": payload.get("codex_app_message", ""),
         "gmail_status_line": payload.get("gmail_status_line", ""),
         "gmail_summary": payload.get("gmail_summary") if isinstance(payload.get("gmail_summary"), dict) else None,
+        "current_state": payload.get("current_state") if isinstance(payload.get("current_state"), dict) else {},
         "digest_counts": payload.get("digest_counts", {}),
         "operator_inbox_counts": operator_inbox_counts(inbox),
         "phase_timings": payload.get("phase_timings") if isinstance(payload.get("phase_timings"), dict) else {},
@@ -9466,6 +10902,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         cleanup_count = 0
         infra_failed_count = 0
         merge_resolution_count = 0
+        release_preflight_failed_count = 0
         for result in actions:
             result_action = result.get("action")
             if result_action == "dispatch_batch":
@@ -9477,7 +10914,11 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             elif result_action == "dispatch_merge_resolution":
                 merge_resolution_count += 1
             elif result_action == "dispatch_release":
-                release_count += 1
+                runner_status = str(result.get("worker_run_status") or (result.get("dispatch") or {}).get("runner_status") or "")
+                if runner_status == WORKER_NETWORK_PREFLIGHT_FAILED:
+                    release_preflight_failed_count += 1
+                else:
+                    release_count += 1
             elif result_action == "worker_sync":
                 result_count += len((result.get("sync") or {}).get("synced") or [])
             elif result_action in {"request_worker_result", "request_worker_result_update"}:
@@ -9505,11 +10946,13 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         if infra_failed_count:
             parts.append(f"worker runner の作業前/完了前失敗を {infra_failed_count} 件検出")
         if commit_count:
-            parts.append(f"安全な変更を {commit_count} 件 commit")
+            parts.append(f"未コミット変更を {commit_count} 件 commit")
         if sync_count:
             parts.append("worktree の同期または統合を実行")
         if merge_resolution_count:
             parts.append(f"重なった変更の統合調査 worker を {merge_resolution_count} 件起動")
+        if release_preflight_failed_count:
+            parts.append(f"staging release を network preflight で {release_preflight_failed_count} 件停止")
         if release_count:
             parts.append(f"staging release worker runner を {release_count} 件予約")
         if decision_count:
@@ -9533,7 +10976,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         commit_count = int(item.get("commit_count") or 0)
         blocked_count = int(item.get("blocked_count") or 0)
         return (
-            f"canonical checkout に残っていた安全そうな変更を {commit_count} 件 commit しました。"
+            f"canonical checkout に残っていた未コミット変更を {commit_count} 件 commit しました。"
             f"判断が必要そうな変更は {blocked_count} 件残してあります。"
             "未コミットのまま deploy するのではなく、次の heartbeat で worktree 同期や staging 候補の確認に進めます。"
         )
@@ -9541,7 +10984,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         commit_count = int(item.get("commit_count") or 0)
         blocked_count = int(item.get("blocked_count") or 0)
         return (
-            f"automation product worktree に残っていた安全そうな変更を {commit_count} 件 commit しました。"
+            f"automation product worktree に残っていた未コミット変更を {commit_count} 件 commit しました。"
             f"判断が必要そうな変更は {blocked_count} 件残してあります。"
             "次の heartbeat で develop への統合や staging release 候補の確認に進めます。"
         )
@@ -9636,6 +11079,11 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
                 "同じ worker thread に、実際の完了内容に合わせて result JSON を更新するよう依頼しました。"
             )
         if action == "dispatch_release":
+            if runner_status == WORKER_NETWORK_PREFLIGHT_FAILED:
+                return (
+                    "staging deploy の候補は見つかりましたが、release worker は起動していません。"
+                    "network preflight が通らなかったため、設定または到達性を直してから再開します。"
+                )
             return (
                 "staging deploy の作業を release worker runner に予約しました。"
                 "まだ deploy 成功ではありません。次の heartbeat で thread 開始、result JSON、smoke 結果を確認します。"
@@ -9675,7 +11123,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         blocked_count = item.get("blocked_count", 0)
         return "\n\n".join(
             [
-                "route2048 自動化が canonical checkout の安全な未コミット変更を auto-commit しました。",
+                "route2048 自動化が canonical checkout の未コミット変更を auto-commit しました。",
                 commit_lines,
                 f"保留された高リスク/要判断の dirty entry: {blocked_count}",
                 "未コミットを直接 deploy せず、次回以降の heartbeat で worktree sync / integration / staging release を進めます。",
@@ -9688,7 +11136,7 @@ def notification_body(action: str, item: dict[str, Any] | None, dispatch_result:
         blocked_count = item.get("blocked_count", 0)
         return "\n\n".join(
             [
-                "route2048 自動化が automation product worktree の安全な未コミット変更を commit しました。",
+                "route2048 自動化が automation product worktree の未コミット変更を commit しました。",
                 commit_lines,
                 f"保留された高リスク/要判断の dirty entry: {blocked_count}",
                 "次回以降の heartbeat で develop 統合、staging release 候補評価へ進みます。canonical checkout に未コミットが残っていても、統合対象パスと重ならなければ統合できます。",
@@ -9876,9 +11324,6 @@ def notify_gmail(
     fingerprint = notification_fingerprint(action, item, report)
     previous_delivery = notification_sent_entry(fingerprint)
     deduped = bool(previous_delivery) and not force
-    configure_gmail_transport_env()
-    opsctl = load_opsctl()
-    recipient = to_address or opsctl.gmail_recipient_header()
     result: dict[str, Any] = {
         "ok": True,
         "body_preview": body[:2000],
@@ -9887,7 +11332,7 @@ def notify_gmail(
         "message_id": "",
         "previous_message_id": "",
         "previous_sent_at": "",
-        "recipient_configured": bool(recipient),
+        "recipient_configured": bool(to_address),
         "report": workspace_relative(report),
         "send_requested": send,
         "sent": False,
@@ -9907,14 +11352,70 @@ def notify_gmail(
         result["delivery_status"] = "dry_run"
         result["delivery"] = {"ok": True, "status": "dry_run", "reason": "pass --send-gmail to deliver via Gmail"}
         return result
+    try:
+        configure_gmail_transport_env()
+        opsctl = load_opsctl()
+        recipient = to_address or opsctl.gmail_recipient_header()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        result.update(
+            {
+                "ok": False,
+                "delivery_status": "failed",
+                "delivery": {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": "Gmail transport setup failed",
+                    "error": error,
+                },
+                "error": error,
+                "reason": "Gmail transport setup failed",
+                "recipient_configured": bool(to_address),
+            }
+        )
+        return result
+    result["recipient_configured"] = bool(recipient)
     if not recipient:
-        raise RuntimeError("Gmail recipient is required. Set --to, ROUTE2048_OPS_GMAIL_TO, or deploy/ops Gmail config.")
-    delivery = opsctl.send_gmail_message(
-        to_address=recipient,
-        subject=subject,
-        body=body,
-        html_body=html_body_from_text(body, subject=subject),
-    )
+        error = "Gmail recipient is required. Set --to, ROUTE2048_OPS_GMAIL_TO, or deploy/ops Gmail config."
+        result.update(
+            {
+                "ok": False,
+                "delivery_status": "failed",
+                "delivery": {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": error,
+                    "error": error,
+                },
+                "error": error,
+                "reason": error,
+            }
+        )
+        return result
+    try:
+        delivery = opsctl.send_gmail_message(
+            to_address=recipient,
+            subject=subject,
+            body=body,
+            html_body=html_body_from_text(body, subject=subject),
+        )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        result.update(
+            {
+                "ok": False,
+                "delivery_status": "failed",
+                "delivery": {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": "Gmail send failed",
+                    "error": error,
+                },
+                "error": error,
+                "reason": "Gmail send failed",
+            }
+        )
+        return result
     result["delivery"] = delivery
     sent_at = now_iso()
     message_id = str(delivery.get("message_id") or "")
@@ -10047,6 +11548,12 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     refresh_payload = {"mutated": False, "refreshed": [], "workers": load_workers()} if args.dry_run else refresh_worker_runs()
     queue = read_queue()
     queue_changed = sync_queue_worker_run_state(queue, refresh_payload["workers"])
+    if not args.dry_run:
+        queue_changed = supersede_stale_release_items(queue, env=args.deploy_env) or queue_changed
+        stale_decisions = reconcile_stale_decision_queue_items(queue)
+        queue_changed = stale_decisions["mutated"] or queue_changed
+    else:
+        stale_decisions = {"mutated": False, "changed": [], "changed_count": 0}
     workers_changed = reconcile_worker_waiting_state(queue, refresh_payload["workers"]) if not args.dry_run else False
     if queue_changed and not args.dry_run:
         write_queue(queue)
@@ -10341,7 +11848,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "status": "pending",
             "display_name": display_name_for_owner("control-plane", "canonical checkout auto-commit"),
             "owner_area": "control-plane",
-            "title": "Auto-commit safe canonical checkout changes",
+            "title": "Auto-commit canonical checkout changes",
             "commit_count": 0,
             "blocked_count": len(auto_status.get("blocked_entries") or []),
         }
@@ -10392,7 +11899,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "status": "pending",
             "display_name": display_name_for_owner("control-plane", "automation worktree auto-commit"),
             "owner_area": "control-plane",
-            "title": "Auto-commit safe automation product worktree changes",
+            "title": "Auto-commit automation product worktree changes",
             "commit_count": 0,
             "blocked_count": len(product_auto_status.get("blocked_entries") or []),
         }
@@ -10624,6 +12131,8 @@ def control_step_should_continue(result: dict[str, Any]) -> bool:
     action = str(result.get("action") or "")
     if action in {"dispatch_batch", "operator_approval_dispatch", "operator_approval_waiting", "approval_needed", "no_op"}:
         return False
+    if action in {"canonical_auto_commit", "product_worktree_auto_commit", "product_worktree_integrate", "product_worktree_sync"}:
+        return bool(result.get("mutated"))
     if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate", "request_worker_result_update"}:
         return False
     return bool(result.get("mutated"))
@@ -10690,18 +12199,27 @@ def final_worker_refresh() -> dict[str, Any]:
     workers = refresh_payload["workers"]
     queue = read_queue()
     queue_changed = sync_queue_worker_run_state(queue, workers)
+    stale_release_changed = supersede_stale_release_items(queue)
+    queue_changed = stale_release_changed or queue_changed
+    stale_decision_payload = reconcile_stale_decision_queue_items(queue)
+    queue_changed = stale_decision_payload["mutated"] or queue_changed
     waiting_changed = reconcile_worker_waiting_state(queue, workers)
+    sessionless_release_changed = retire_sessionless_completed_release_workers(queue, workers)
     if queue_changed:
         write_queue(queue)
-    if waiting_changed:
+    if waiting_changed or sessionless_release_changed:
         write_json(WORKERS_PATH, workers)
     return {
-        "mutated": bool(refresh_payload["mutated"] or queue_changed or waiting_changed),
+        "mutated": bool(refresh_payload["mutated"] or queue_changed or waiting_changed or sessionless_release_changed),
         "queue_changed": queue_changed,
         "refreshed": refresh_payload["refreshed"],
         "refreshed_count": len(refresh_payload["refreshed"]),
+        "sessionless_release_changed": sessionless_release_changed,
+        "stale_decision_changed": bool(stale_decision_payload["mutated"]),
+        "stale_decisions": stale_decision_payload,
+        "stale_release_changed": stale_release_changed,
         "waiting_changed": waiting_changed,
-        "worker_registry_changed": bool(refresh_payload["mutated"] or waiting_changed),
+        "worker_registry_changed": bool(refresh_payload["mutated"] or waiting_changed or sessionless_release_changed),
     }
 
 
@@ -10921,11 +12439,14 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
 def next_worker_batch_item(
     queue: list[dict[str, Any]],
     *,
+    discovery_dispatches: int,
+    planned_discovery_items: list[dict[str, Any]],
     edit_excluded_routing_keys: set[str],
     read_excluded_routing_keys: set[str],
     decision_dispatches: int,
     fix_dispatches: int,
     max_decision_dispatches: int,
+    max_discovery_dispatches: int,
     max_fix_dispatches: int,
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
@@ -10940,6 +12461,13 @@ def next_worker_batch_item(
             item = queue_item_from_fix_candidates(fix_candidates)
             source_ids = ", ".join(str(candidate["id"]) for candidate in fix_candidates)
             return item, "queue_and_dispatch_fix", [f"Queued autonomous fix workorder from reviewed finding(s): {source_ids}."], True
+
+    if discovery_dispatches < max_discovery_dispatches:
+        discovery_item = next_planned_discovery_candidate(planned_discovery_items, read_excluded_routing_keys)
+        if discovery_item:
+            planner = discovery_item.get("discovery_planner") if isinstance(discovery_item.get("discovery_planner"), dict) else {}
+            reason = str(planner.get("reason_ja") or "AI discovery planner が優先した read-only 新規探索です。")
+            return discovery_item, "queue_and_dispatch_discovery", [reason], True
 
     item = pending_queue_item(queue, read_excluded_routing_keys, kinds={"legacy_finding_import", DECISION_WORKORDER_KIND, "discovery_scan"})
     if item:
@@ -10956,9 +12484,11 @@ def next_worker_batch_item(
             item = queue_item_from_decision_proposal(decision_proposal)
             return item, "queue_and_dispatch_decision", ["Queued one approval-gated finding as a visible decision worker."], True
 
-    discovery_item = next_discovery_candidate(queue, read_excluded_routing_keys)
+    discovery_item = next_planned_discovery_candidate(planned_discovery_items, read_excluded_routing_keys)
     if discovery_item:
-        return discovery_item, "queue_and_dispatch_discovery", ["Queued one read-only new-discovery scan."], True
+        planner = discovery_item.get("discovery_planner") if isinstance(discovery_item.get("discovery_planner"), dict) else {}
+        reason = str(planner.get("reason_ja") or "AI discovery planner が優先した read-only 新規探索です。")
+        return discovery_item, "queue_and_dispatch_discovery", [reason], True
 
     return None, "approval_needed" if approval_needed_count(queue) else "no_op", [], False
 
@@ -10978,6 +12508,12 @@ def effective_max_decision_dispatches(args: argparse.Namespace) -> int:
     return int(getattr(args, "max_decision_dispatches", DEFAULT_MAX_DECISION_DISPATCHES))
 
 
+def effective_max_discovery_dispatches(args: argparse.Namespace) -> int:
+    """Return the effective new-discovery dispatch cap for this run."""
+
+    return int(getattr(args, "max_discovery_dispatches", DEFAULT_MAX_DISCOVERY_DISPATCHES))
+
+
 def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch multiple independent worker items without waiting for completion."""
 
@@ -10987,18 +12523,30 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
     decision_dispatches = 0
+    discovery_dispatches = 0
     fix_dispatches = 0
     max_decision_dispatches = effective_max_decision_dispatches(args)
+    max_discovery_dispatches = effective_max_discovery_dispatches(args)
     max_fix_dispatches = effective_max_fix_dispatches(args)
     local_queue = [dict(item) for item in queue]
+    discovery_plan = plan_discovery_batch(
+        local_queue,
+        read_excluded_routing_keys,
+        max_dispatches=max_discovery_dispatches,
+        use_llm=not bool(getattr(args, "disable_discovery_planner", False)),
+    )
+    planned_discovery_items = list(discovery_plan.get("items") or [])
     for _ in range(args.max_worker_dispatches):
         item, action, notes, should_append = next_worker_batch_item(
             local_queue if args.dry_run else read_queue(),
+            discovery_dispatches=discovery_dispatches,
+            planned_discovery_items=planned_discovery_items,
             edit_excluded_routing_keys=edit_excluded_routing_keys,
             read_excluded_routing_keys=read_excluded_routing_keys,
             decision_dispatches=decision_dispatches,
             fix_dispatches=fix_dispatches,
             max_decision_dispatches=max_decision_dispatches,
+            max_discovery_dispatches=max_discovery_dispatches,
             max_fix_dispatches=max_fix_dispatches,
         )
         if not item:
@@ -11017,6 +12565,8 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
         read_excluded_routing_keys.add(routing_key)
         if item.get("kind") == "legacy_finding_fix":
             fix_dispatches += 1
+        if item.get("kind") == "discovery_scan" and action == "queue_and_dispatch_discovery":
+            discovery_dispatches += 1
         if item.get("kind") == DECISION_WORKORDER_KIND:
             decision_dispatches += 1
     if dispatched:
@@ -11026,6 +12576,12 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
             "action": "dispatch_batch",
             "dispatch_count": len(dispatched),
             "dispatches": dispatched,
+            "discovery_plan": {
+                "candidate_count": discovery_plan.get("candidate_count", 0),
+                "fallback_ids": discovery_plan.get("fallback_ids", []),
+                "planner": discovery_plan.get("planner", {}),
+                "selected_ids": [item.get("id") for item in planned_discovery_items],
+            },
         }
 
     action = "approval_needed" if approval_needed_count(queue) else "no_op"
@@ -11197,7 +12753,7 @@ def auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
         "status": "pending" if status.get("committable") else "current",
         "display_name": display_name_for_owner("control-plane", "canonical checkout auto-commit"),
         "owner_area": "control-plane",
-        "title": "Auto-commit safe canonical checkout changes",
+        "title": "Auto-commit canonical checkout changes",
         "commit_count": 0,
         "blocked_count": len(status.get("blocked_entries") or []),
     }
@@ -11249,7 +12805,7 @@ def product_auto_commit_command(args: argparse.Namespace) -> dict[str, Any]:
         "status": "pending" if status.get("committable") else "current",
         "display_name": display_name_for_owner("control-plane", "automation worktree auto-commit"),
         "owner_area": "control-plane",
-        "title": "Auto-commit safe automation product worktree changes",
+        "title": "Auto-commit automation product worktree changes",
         "commit_count": 0,
         "blocked_count": len(status.get("blocked_entries") or []),
     }
@@ -11321,6 +12877,8 @@ def validate_flag_combination(args: argparse.Namespace) -> None:
         raise SystemExit("--max-worker-dispatches must be at least 1")
     if args.max_decision_dispatches < 0:
         raise SystemExit("--max-decision-dispatches must be at least 0")
+    if args.max_discovery_dispatches < 0:
+        raise SystemExit("--max-discovery-dispatches must be at least 0")
     if args.max_fix_dispatches is not None and args.max_fix_dispatches < 0:
         raise SystemExit("--max-fix-dispatches must be at least 0")
     if args.max_worker_archives < 0:
@@ -11370,6 +12928,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit(f"worker session `{requested_session_id}` is not registered")
     else:
         existing_worker = None if args.no_reuse else find_active_worker(workers, owner_area, conflict_key=conflict_key)
+    resume_session_id = worker_session_id(existing_worker) if existing_worker else ""
     workorder_id = args.workorder_id or f"manual-{worker_lane}-{dt.datetime.now().strftime('%Y%m%d%H%M%S')}"
     done_token = f"{WORKER_DONE_PREFIX}{workorder_id}"
     requested_display_name = str(args.display_name or "").strip()
@@ -11380,6 +12939,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     )
     allow_product_commit = bool(getattr(args, "allow_product_commit", False))
     allow_merge_resolution = bool(getattr(args, "allow_merge_resolution", False))
+    network_required = worker_network_preflight_required(owner_area, worker_lane, allow_staging_release)
     extra_writable_roots = worker_extra_writable_roots(allow_staging_release=allow_staging_release)
     prompt = build_worker_prompt(
         args.prompt,
@@ -11390,15 +12950,15 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
         allow_merge_resolution=allow_merge_resolution,
     )
     argv = build_codex_argv(
-        resume_session_id=existing_worker.get("session_id") if existing_worker else None,
+        resume_session_id=resume_session_id or None,
         sandbox=args.sandbox,
         approval_policy=args.approval_policy,
         extra_writable_roots=extra_writable_roots,
+        network_access_required=network_required,
     )
     mode = "resume" if existing_worker else "new"
     prompt_digest = compact_digest(prompt)
     run_id = f"{dt.datetime.now().strftime('%Y%m%d%H%M%S')}-{compact_digest(workorder_id + prompt_digest)}"
-    resume_session_id = existing_worker.get("session_id") if existing_worker else None
     dispatch = {
         "mode": mode,
         "owner_area": owner_area,
@@ -11421,7 +12981,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
     network_preflight = (
         {
             "checked_at": now_iso(),
-            "required": worker_network_preflight_required(owner_area, worker_lane, allow_staging_release),
+            "required": network_required,
             "skipped": True,
             "reason": "dry_run",
             "ok": True,
@@ -11432,6 +12992,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
             owner_area=owner_area,
             worker_lane=worker_lane,
             allow_staging_release=allow_staging_release,
+            network_access_override=network_required and args.sandbox == "workspace-write",
         )
     )
     dispatch["network_preflight"] = network_preflight
@@ -11443,7 +13004,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
             "mutated": False,
             "dispatch": dispatch,
             "display_name": display_name,
-            "session_id": resume_session_id or "",
+            "session_id": resume_session_id,
             "reused_existing_worker": existing_worker is not None,
             "runner_status": WORKER_NETWORK_PREFLIGHT_FAILED,
             "worker_start_state": WORKER_NETWORK_PREFLIGHT_FAILED,
@@ -11488,7 +13049,7 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "conflict_key": conflict_key,
                 "prompt": prompt,
                 "prompt_sha256_16": prompt_digest,
-                "resume_session_id": resume_session_id or "",
+                "resume_session_id": resume_session_id,
                 "run_id": run_id,
                 "timeout_seconds": args.timeout_seconds,
                 "workorder_id": workorder_id,
@@ -11499,12 +13060,12 @@ def worker_dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 "detached": True,
                 "dispatched_at": timestamp,
                 "dry_run": False,
-                "session_id": resume_session_id or "",
+                "session_id": resume_session_id,
                 "worker_start_state": WORKER_START_THREAD_KNOWN if resume_session_id else WORKER_START_UNTRACKED,
                 **runner,
             }
         )
-        session_id = resume_session_id or ""
+        session_id = resume_session_id
         thread_registration = None
     if existing_worker:
         clear_worker_waiting_state(existing_worker)
@@ -11588,6 +13149,12 @@ def worker_cleanup_command(args: argparse.Namespace) -> dict[str, Any]:
     refresh_payload = refresh_worker_runs() if apply_cleanup else {"mutated": False, "refreshed": [], "workers": load_workers()}
     queue = read_queue()
     queue_changed = sync_queue_worker_run_state(queue, refresh_payload["workers"])
+    stale_decision_payload = (
+        reconcile_stale_decision_queue_items(queue)
+        if apply_cleanup
+        else {"mutated": False, "changed": [], "changed_count": 0}
+    )
+    queue_changed = stale_decision_payload["mutated"] or queue_changed
     workers_changed = reconcile_worker_waiting_state(queue, refresh_payload["workers"]) if apply_cleanup else False
     if queue_changed and apply_cleanup:
         write_queue(queue)
@@ -11599,6 +13166,7 @@ def worker_cleanup_command(args: argparse.Namespace) -> dict[str, Any]:
     payload = worker_cleanup_payload(cleanup_args, write_report=apply_cleanup)
     payload["refresh"] = {"mutated": refresh_payload["mutated"], "refreshed": refresh_payload.get("refreshed", [])}
     payload["queue_synced_from_worker_runs"] = bool(queue_changed and apply_cleanup)
+    payload["stale_decisions"] = stale_decision_payload
     return payload
 
 
@@ -11662,10 +13230,12 @@ def validate() -> dict[str, Any]:
 def digest_command() -> dict[str, Any]:
     """Return the current human-oriented control-plane digest."""
 
+    refresh = final_worker_refresh()
     digest = build_control_plane_digest()
     return {
         "ok": True,
-        "mutated": False,
+        "mutated": bool(refresh.get("mutated")),
+        "refresh": refresh,
         "digest": digest,
         "digest_text": control_plane_digest_text(digest=digest),
     }
@@ -11834,8 +13404,9 @@ def main() -> int:
     parser.add_argument("--disable-auto-commit", action="store_true")
     parser.add_argument("--allow-product-commit", action="store_true")
     parser.add_argument("--wait-workers", action="store_true")
-    parser.add_argument("--max-worker-dispatches", type=int, default=3)
+    parser.add_argument("--max-worker-dispatches", type=int, default=DEFAULT_MAX_WORKER_DISPATCHES)
     parser.add_argument("--max-decision-dispatches", type=int, default=DEFAULT_MAX_DECISION_DISPATCHES)
+    parser.add_argument("--max-discovery-dispatches", type=int, default=DEFAULT_MAX_DISCOVERY_DISPATCHES)
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
     parser.add_argument("--max-management-actions", type=int, default=8)
     parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)
@@ -11845,6 +13416,7 @@ def main() -> int:
     parser.add_argument("--apply-worker-cleanup", action="store_true")
     parser.add_argument("--disable-worker-cleanup", action="store_true")
     parser.add_argument("--disable-semantic-worker-cleanup", action="store_true")
+    parser.add_argument("--disable-discovery-planner", action="store_true")
     args = parser.parse_args()
     validate_flag_combination(args)
     if args.command == "auto-commit":
