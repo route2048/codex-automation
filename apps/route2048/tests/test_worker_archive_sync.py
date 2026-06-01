@@ -675,6 +675,53 @@ class WorkerArchiveSyncTests(unittest.TestCase):
                 self.assertTrue(control_plane.control_step_should_continue({"action": action, "mutated": True}))
                 self.assertFalse(control_plane.control_step_should_continue({"action": action, "mutated": False}))
 
+    def test_default_management_budget_allows_commit_sync_and_dispatch(self) -> None:
+        self.assertGreaterEqual(control_plane.DEFAULT_MAX_MANAGEMENT_ACTIONS, 16)
+
+    def test_worker_runtime_truth_separates_reusable_threads_from_running_processes(self) -> None:
+        workers = {
+            "workers": [
+                {"status": "active", "session_id": "session-active", "dispatches": []},
+                {
+                    "status": "running",
+                    "session_id": "",
+                    "dispatches": [
+                        {
+                            "runner_pid": 111,
+                            "runner_status": "running",
+                            "worker_start_state": control_plane.WORKER_START_UNTRACKED,
+                        }
+                    ],
+                },
+                {
+                    "status": "running",
+                    "session_id": "session-stale",
+                    "dispatches": [{"runner_pid": 222, "runner_status": "running"}],
+                },
+                {"status": control_plane.WORKER_WAITING_STATUS, "dispatches": []},
+            ]
+        }
+
+        with patch.object(control_plane, "pid_is_running", side_effect=lambda pid: pid == 111):
+            summary = control_plane.worker_runtime_truth_summary(workers)
+
+        self.assertEqual(summary["reusable_worker_threads"], 1)
+        self.assertEqual(summary["running_worker_processes"], 1)
+        self.assertEqual(summary["running_workers_without_session"], 1)
+        self.assertEqual(summary["stale_running_workers"], 1)
+        self.assertEqual(summary["waiting_workers"], 1)
+
+    def test_dry_run_auto_commit_summary_reports_planned_groups(self) -> None:
+        summary = control_plane.action_result_summary(
+            {
+                "action": "canonical_auto_commit",
+                "auto_commit": {"would_commit_count": 3},
+            }
+        )
+
+        self.assertIn("3 group", summary)
+        self.assertIn("予定", summary)
+
     def test_stale_needs_attention_worker_does_not_block_read_only_discovery(self) -> None:
         worker = {
             "conflict_key": "main/agent-runtime",

@@ -149,6 +149,7 @@ WORKER_NETWORK_CONFIG_OVERRIDE = "sandbox_workspace_write.network_access=true"
 MAX_FINDINGS_PER_FIX_WORKORDER = 3
 DEFAULT_MAX_DECISION_DISPATCHES = 1
 DEFAULT_MAX_DISCOVERY_DISPATCHES = 4
+DEFAULT_MAX_MANAGEMENT_ACTIONS = 16
 DEFAULT_MAX_WORKER_DISPATCHES = 6
 DISCOVERY_PLANNER_MAX_CANDIDATES = 12
 DISCOVERY_PLANNER_TIMEOUT_SECONDS = 90
@@ -1913,6 +1914,46 @@ def refresh_worker_runs() -> dict[str, Any]:
     if changed:
         write_json(WORKERS_PATH, workers)
     return {"mutated": changed, "refreshed": refreshed, "workers": workers}
+
+
+def worker_runtime_truth_summary(workers: dict[str, Any]) -> dict[str, Any]:
+    """Return worker counts that separate live runner processes from reusable threads."""
+
+    reusable_worker_threads = 0
+    running_worker_processes = 0
+    running_workers_without_session = 0
+    stale_running_workers = 0
+    needs_attention_workers = 0
+    result_only_workers = 0
+    waiting_workers = 0
+    for worker in workers.get("workers", []):
+        status = str(worker.get("status") or "")
+        if status == "active":
+            reusable_worker_threads += 1
+        elif status == "needs_attention":
+            needs_attention_workers += 1
+        elif status == WORKER_STATUS_RESULT_ONLY_COMPLETED:
+            result_only_workers += 1
+        elif status == WORKER_WAITING_STATUS:
+            waiting_workers += 1
+        for dispatch in worker.get("dispatches", []):
+            if dispatch.get("runner_status") != "running":
+                continue
+            if pid_is_running(dispatch.get("runner_pid")):
+                running_worker_processes += 1
+                if not worker.get("session_id") or dispatch.get("worker_start_state") == WORKER_START_UNTRACKED:
+                    running_workers_without_session += 1
+            else:
+                stale_running_workers += 1
+    return {
+        "needs_attention_workers": needs_attention_workers,
+        "reusable_worker_threads": reusable_worker_threads,
+        "result_only_workers": result_only_workers,
+        "running_worker_processes": running_worker_processes,
+        "running_workers_without_session": running_workers_without_session,
+        "stale_running_workers": stale_running_workers,
+        "waiting_workers": waiting_workers,
+    }
 
 
 def classify_worker_runner_failure(error: str, session_id: str) -> str:
@@ -4544,6 +4585,15 @@ def auto_commit_message(group: str, report_path_value: str, *, root_label: str) 
             f"State: {report_path_value}",
         ]
     )
+
+
+def auto_commit_group_count(status: dict[str, Any]) -> int:
+    """Return how many non-empty auto-commit groups are currently commit candidates."""
+
+    groups = status.get("committable_groups") or {}
+    if not isinstance(groups, dict):
+        return 0
+    return len([entries for entries in groups.values() if entries])
 
 
 def execute_auto_commit_for(status: dict[str, Any], report_path_value: str, *, cwd: Path, root_label: str, required_branch: str) -> dict[str, Any]:
@@ -7797,10 +7847,18 @@ def action_result_summary(result: dict[str, Any]) -> str:
         item = result.get("selected_item") or {}
         return f"承認済みpackageは worker 完了待ちです: {item.get('approval_package_title') or item.get('title') or item.get('id') or '-'}"
     if action == "canonical_auto_commit":
-        commits = (result.get("auto_commit") or {}).get("commits") or []
+        auto_commit = result.get("auto_commit") or {}
+        commits = auto_commit.get("commits") or []
+        would_commit_count = int(auto_commit.get("would_commit_count") or auto_commit_group_count(auto_commit))
+        if not commits and would_commit_count:
+            return f"canonical checkout の未コミット変更を {would_commit_count} group commit する予定です。"
         return f"canonical checkout の未コミット変更を {len(commits)} 件 commit しました。"
     if action == "product_worktree_auto_commit":
-        commits = (result.get("auto_commit") or {}).get("commits") or []
+        auto_commit = result.get("auto_commit") or {}
+        commits = auto_commit.get("commits") or []
+        would_commit_count = int(auto_commit.get("would_commit_count") or auto_commit_group_count(auto_commit))
+        if not commits and would_commit_count:
+            return f"automation product worktree の未コミット変更を {would_commit_count} group commit する予定です。"
         return f"automation product worktree の未コミット変更を {len(commits)} 件 commit しました。"
     if action == "product_worktree_sync":
         sync = result.get("sync") or {}
@@ -9896,15 +9954,7 @@ def build_control_plane_digest() -> dict[str, Any]:
     product_status = product_worktree_status()
     product_summary = product_worktree_digest_summary(product_status, product_auto_status)
     release_summary = release_digest_summary(release_status("staging"), queue)
-    running_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == "running"]
-    running_workers_without_session = [
-        worker
-        for worker in running_workers
-        if not worker.get("session_id")
-        or any(dispatch.get("worker_start_state") == WORKER_START_UNTRACKED for dispatch in worker.get("dispatches", []))
-    ]
-    result_only_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_STATUS_RESULT_ONLY_COMPLETED]
-    waiting_workers = [worker for worker in workers.get("workers", []) if worker.get("status") == WORKER_WAITING_STATUS]
+    worker_truth = worker_runtime_truth_summary(workers)
     discovery_finding_count = len(
         [
             item
@@ -9931,10 +9981,13 @@ def build_control_plane_digest() -> dict[str, Any]:
             "dispatchable_legacy_unblocked": len(unblocked_dispatchable),
             "active_discoveries": len(active_discoveries),
             "completed_discoveries": len(discovery_results),
-            "waiting_workers": len(waiting_workers),
-            "running_workers": len(running_workers),
-            "running_workers_without_session": len(running_workers_without_session),
-            "result_only_workers": len(result_only_workers),
+            "waiting_workers": worker_truth["waiting_workers"],
+            "running_workers": worker_truth["running_worker_processes"],
+            "running_workers_without_session": worker_truth["running_workers_without_session"],
+            "stale_running_workers": worker_truth["stale_running_workers"],
+            "reusable_worker_threads": worker_truth["reusable_worker_threads"],
+            "needs_attention_workers": worker_truth["needs_attention_workers"],
+            "result_only_workers": worker_truth["result_only_workers"],
             "canonical_auto_commit_candidates": len(canonical_auto_status.get("dirty_files") or [])
             if canonical_auto_status.get("committable")
             else 0,
@@ -10632,7 +10685,8 @@ def control_plane_digest_text(*, item_limit: int = 5, digest: dict[str, Any] | N
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"判断用worker化済み {counts.get('decision_workorders', 0)}件、"
             f"未投入の再検証候補 {counts.get('dispatchable_legacy_unqueued', 0)}件、"
-            f"thread未確認runner {counts.get('running_workers_without_session', 0)}件。"
+            f"thread未確認runner {counts.get('running_workers_without_session', 0)}件、"
+            f"再利用可能thread {counts.get('reusable_worker_threads', 0)}件。"
         )
     ]
     lines.append(f"次に自動で進むこと: {inbox.get('next_autonomous_step')}")
@@ -10682,7 +10736,8 @@ def codex_app_message_for_payload(action: str, payload: dict[str, Any], digest: 
             f"product dirty要判断group {counts.get('product_dirty_approval_groups', 0)}件、"
             f"実行中 runner {counts.get('running_workers', 0)}件"
             f"（thread未確認 {counts.get('running_workers_without_session', 0)}件、"
-            f"結果回収待ち {counts.get('unsynced_worker_results', 0)}件）。"
+            f"結果回収待ち {counts.get('unsynced_worker_results', 0)}件、"
+            f"再利用可能thread {counts.get('reusable_worker_threads', 0)}件）。"
         ),
         f"次に自動で進むこと: {inbox.get('next_autonomous_step')}",
     ]
@@ -10948,6 +11003,7 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
         release_count = 0
         sync_count = 0
         commit_count = 0
+        would_commit_count = 0
         result_count = 0
         result_request_count = 0
         cleanup_count = 0
@@ -10984,7 +11040,9 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             elif result_action == "worker_infra_failed":
                 infra_failed_count += int((result.get("selected_item") or {}).get("failure_count") or 0)
             elif result_action in {"canonical_auto_commit", "product_worktree_auto_commit"}:
-                commit_count += len((result.get("auto_commit") or {}).get("commits") or [])
+                auto_commit = result.get("auto_commit") or {}
+                commit_count += len(auto_commit.get("commits") or [])
+                would_commit_count += int(auto_commit.get("would_commit_count") or 0)
             elif result_action in {"product_worktree_sync", "product_worktree_integrate"}:
                 sync_count += 1
         parts: list[str] = []
@@ -10998,6 +11056,8 @@ def control_plane_operator_message(action: str, item: dict[str, Any] | None, dis
             parts.append(f"worker runner の作業前/完了前失敗を {infra_failed_count} 件検出")
         if commit_count:
             parts.append(f"未コミット変更を {commit_count} 件 commit")
+        if would_commit_count:
+            parts.append(f"未コミット変更 {would_commit_count} group の commit 予定を確認")
         if sync_count:
             parts.append("worktree の同期または統合を実行")
         if merge_resolution_count:
@@ -11904,6 +11964,9 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "blocked_count": len(auto_status.get("blocked_entries") or []),
         }
         if args.dry_run:
+            auto_status = {**auto_status, "would_commit_count": auto_commit_group_count(auto_status)}
+            auto_item["commit_count"] = auto_status["would_commit_count"]
+            auto_item["status"] = "would_commit"
             return {
                 "ok": True,
                 "mutated": False,
@@ -11955,6 +12018,12 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "blocked_count": len(product_auto_status.get("blocked_entries") or []),
         }
         if args.dry_run:
+            product_auto_status = {
+                **product_auto_status,
+                "would_commit_count": auto_commit_group_count(product_auto_status),
+            }
+            product_auto_item["commit_count"] = product_auto_status["would_commit_count"]
+            product_auto_item["status"] = "would_commit"
             return {
                 "ok": True,
                 "mutated": False,
@@ -12952,14 +13021,19 @@ def worker_list() -> dict[str, Any]:
     waiting_reconciled = reconcile_worker_waiting_state(read_queue(), workers)
     if waiting_reconciled:
         write_json(WORKERS_PATH, workers)
+    worker_truth = worker_runtime_truth_summary(workers)
     return {
         "ok": True,
         "refresh": {"mutated": refresh_payload["mutated"] or waiting_reconciled, "refreshed": refresh_payload["refreshed"]},
         "workers": workers["workers"],
         "worker_count": len(workers["workers"]),
-        "active_workers": len([worker for worker in workers["workers"] if worker.get("status") == "active"]),
-        "running_workers": len([worker for worker in workers["workers"] if worker.get("status") == "running"]),
-        "waiting_workers": len([worker for worker in workers["workers"] if worker.get("status") == WORKER_WAITING_STATUS]),
+        "active_workers": worker_truth["running_worker_processes"],
+        "active_worker_threads": worker_truth["reusable_worker_threads"],
+        "reusable_worker_threads": worker_truth["reusable_worker_threads"],
+        "running_worker_processes": worker_truth["running_worker_processes"],
+        "running_workers": worker_truth["running_worker_processes"],
+        "stale_running_workers": worker_truth["stale_running_workers"],
+        "waiting_workers": worker_truth["waiting_workers"],
     }
 
 
@@ -13249,8 +13323,7 @@ def validate() -> dict[str, Any]:
     if lane_errors:
         raise SystemExit("; ".join(lane_errors))
     pending = [item for item in queue if item.get("status") == "pending"]
-    active_workers = [item for item in workers.get("workers", []) if item.get("status") == "active"]
-    waiting_workers = [item for item in workers.get("workers", []) if item.get("status") == WORKER_WAITING_STATUS]
+    worker_truth = worker_runtime_truth_summary(workers)
     release_payload = release_status("staging") if CANONICAL_PRODUCT_ROOT.exists() else {}
     product_sync_payload = product_worktree_status("develop") if CANONICAL_PRODUCT_ROOT.exists() and PRODUCT_ROOT.exists() else {}
     auto_commit_payload = auto_commit_status() if CANONICAL_PRODUCT_ROOT.exists() else {}
@@ -13272,8 +13345,12 @@ def validate() -> dict[str, Any]:
         "pending_items": len(pending),
         "worker_lanes": len(WORKER_LANES),
         "workers": len(workers.get("workers", [])),
-        "active_workers": len(active_workers),
-        "waiting_workers": len(waiting_workers),
+        "active_workers": worker_truth["running_worker_processes"],
+        "active_worker_threads": worker_truth["reusable_worker_threads"],
+        "reusable_worker_threads": worker_truth["reusable_worker_threads"],
+        "running_worker_processes": worker_truth["running_worker_processes"],
+        "stale_running_workers": worker_truth["stale_running_workers"],
+        "waiting_workers": worker_truth["waiting_workers"],
         "product_worktree": product_sync_payload,
         "auto_commit": auto_commit_payload,
         "product_worktree_auto_commit": product_auto_commit_payload,
@@ -13463,7 +13540,7 @@ def main() -> int:
     parser.add_argument("--max-decision-dispatches", type=int, default=DEFAULT_MAX_DECISION_DISPATCHES)
     parser.add_argument("--max-discovery-dispatches", type=int, default=DEFAULT_MAX_DISCOVERY_DISPATCHES)
     parser.add_argument("--max-fix-dispatches", type=int, default=None)
-    parser.add_argument("--max-management-actions", type=int, default=8)
+    parser.add_argument("--max-management-actions", type=int, default=DEFAULT_MAX_MANAGEMENT_ACTIONS)
     parser.add_argument("--max-worker-archives", type=int, default=MAX_WORKER_ARCHIVES_PER_RUN)
     parser.add_argument("--max-semantic-worker-cleanup", type=int, default=SEMANTIC_WORKER_CLEANUP_MAX_WORKERS)
     parser.add_argument("--max-result-update-requests", type=int, default=MAX_RESULT_UPDATE_REQUESTS_PER_RUN)
