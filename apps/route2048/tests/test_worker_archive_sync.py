@@ -653,6 +653,33 @@ class WorkerArchiveSyncTests(unittest.TestCase):
 
             control_plane.ensure_no_secret_like_staged_diff(["test_title_generation.py"], cwd=repo)
 
+    def test_secret_scan_allows_sensitive_env_key_name_assertion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            self.init_git_repo(repo)
+            test_file = repo / "test_auth0_admin_access_contract.py"
+            test_file.write_text('assert "AUTH0_CLIENT_SECRET" not in script\n', encoding="utf-8")
+            subprocess.run(["git", "add", "test_auth0_admin_access_contract.py"], cwd=repo, check=True)
+
+            control_plane.ensure_no_secret_like_staged_diff(["test_auth0_admin_access_contract.py"], cwd=repo)
+
+    def test_secret_scan_blocks_sensitive_env_assignment(self) -> None:
+        examples = {
+            "shell": 'AUTH0_CLIENT_SECRET="placeholder"\n',
+            "json": '"AUTH0_CLIENT_SECRET": "placeholder"\n',
+            "export": 'export AWS_SECRET_ACCESS_KEY="placeholder"\n',
+        }
+        for name, content in examples.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir)
+                self.init_git_repo(repo)
+                test_file = repo / f"{name}.txt"
+                test_file.write_text(content, encoding="utf-8")
+                subprocess.run(["git", "add", test_file.name], cwd=repo, check=True)
+
+                with self.assertRaises(SystemExit):
+                    control_plane.ensure_no_secret_like_staged_diff([test_file.name], cwd=repo)
+
     def test_secret_scan_blocks_openai_secret_value(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir)

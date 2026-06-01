@@ -584,13 +584,15 @@ AUTO_COMMIT_DEPENDENCY_FILENAMES = {
     "uv.lock",
 }
 PACKAGE_JSON_SAFE_AUTOCOMMIT_KEYS = {"scripts"}
-AUTO_COMMIT_SECRET_PATTERNS = (
+AUTO_COMMIT_SECRET_VALUE_PATTERNS = (
     re.compile(r"BEGIN (?:RSA |EC |OPENSSH |)?PRIVATE KEY"),
-    re.compile(r"\bAWS_SECRET_ACCESS_KEY\b"),
-    re.compile(r"\bAUTH0_[A-Z0-9_]*SECRET\b"),
     re.compile(r"\bsk-(?:proj|svcacct|admin|user)?-[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{12,}"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+)
+AUTO_COMMIT_SENSITIVE_ENV_KEY_PATTERNS = (
+    re.compile(r"\bAWS_SECRET_ACCESS_KEY\b"),
+    re.compile(r"\bAUTH0_[A-Z0-9_]*SECRET\b"),
 )
 AUTO_COMMIT_INTENT_TEXT_LIMIT = 200_000
 AUTO_COMMIT_INTENT_STOPWORDS = {
@@ -4473,9 +4475,32 @@ def ensure_no_secret_like_staged_diff(paths: list[str], *, cwd: Path) -> None:
     for line in diff.stdout.splitlines():
         if not line.startswith("+") or line.startswith("+++"):
             continue
-        for pattern in AUTO_COMMIT_SECRET_PATTERNS:
+        for pattern in AUTO_COMMIT_SECRET_VALUE_PATTERNS:
             if pattern.search(line):
                 raise SystemExit(f"auto-commit secret scan blocked selected paths on pattern {pattern.pattern!r}")
+        sensitive_key = sensitive_env_assignment_key(line)
+        if sensitive_key:
+            raise SystemExit(f"auto-commit secret scan blocked selected paths on sensitive assignment to {sensitive_key!r}")
+
+
+def sensitive_env_assignment_key(diff_added_line: str) -> str:
+    """Return a sensitive env key only when the added line assigns a value to it."""
+
+    line = diff_added_line[1:] if diff_added_line.startswith("+") else diff_added_line
+    for pattern in AUTO_COMMIT_SENSITIVE_ENV_KEY_PATTERNS:
+        match = pattern.search(line)
+        if not match:
+            continue
+        key = match.group(0)
+        after_key = line[match.end() :]
+        before_key = line[: match.start()]
+        if re.match(r"\s*(?:=|:|=>)", after_key):
+            return key
+        if re.search(r"['\"]\s*(?:=|:|=>)", after_key):
+            return key
+        if re.search(r"(?:^|\b)export\s+$", before_key):
+            return key
+    return ""
 
 
 def unstage_auto_commit_paths(paths: list[str], *, cwd: Path) -> str:
