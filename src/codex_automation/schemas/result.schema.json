@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "codex-automation worker result",
+  "type": "object",
+  "required": ["workorder_id", "status", "summary", "next_action"],
+  "properties": {
+    "workorder_id": { "type": "string" },
+    "status": {
+      "enum": [
+        "approval_required",
+        "discovery_no_findings",
+        "discovery_findings",
+        "safe_fix_candidate",
+        "fixed",
+        "failed",
+        "needs_more_investigation",
+        "runner_lost_before_result",
+        "staging_deploy_blocked",
+        "staging_deployed",
+        "stale_or_invalid",
+        "tests_passed",
+        "tests_failed"
+      ]
+    },
+    "summary": { "type": "string" },
+    "next_action": { "type": "string" }
+  },
+  "additionalProperties": true
+}

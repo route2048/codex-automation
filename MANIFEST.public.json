@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "include": [
+    "README.md",
+    "LICENSE",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "MANIFEST.public.json",
+    "pyproject.toml",
+    "docs",
+    "scripts",
+    "skills",
+    "src",
+    "tests"
+  ],
+  "exclude_names": [
+    "__pycache__",
+    ".pytest_cache"
+  ],
+  "exclude_suffixes": [
+    ".pyc"
+  ],
+  "private_paths": [
+    "apps",
+    "reports",
+    ".archive",
+    ".mirrors",
+    ".worktrees",
+    ".public-export",
+    "codex-automation.json"
+  ]
+}

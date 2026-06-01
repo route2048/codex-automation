@@ -1,5 +1,10 @@
 .archive/
+.mirrors/
 .worktrees/
+.public-export/
+.codex-automation/
+targets/
 apps/route2048/workers/runs/
+.pytest_cache/
 **/__pycache__/
 *.pyc
