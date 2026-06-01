@@ -691,19 +691,99 @@ class WorkerArchiveSyncTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 control_plane.ensure_no_secret_like_staged_diff(["leak.py"], cwd=repo)
 
-    def test_short_snapshot_mutations_continue_multi_action(self) -> None:
+    def test_short_snapshot_lanes_continue_multi_action(self) -> None:
         for action in (
+            "worker_sync",
             "canonical_auto_commit",
             "product_worktree_auto_commit",
             "product_worktree_integrate",
             "product_worktree_sync",
+            "dispatch_release",
         ):
             with self.subTest(action=action):
                 self.assertTrue(control_plane.control_step_should_continue({"action": action, "mutated": True}))
-                self.assertFalse(control_plane.control_step_should_continue({"action": action, "mutated": False}))
+                self.assertTrue(control_plane.control_step_should_continue({"action": action, "mutated": False}))
+
+    def test_dirty_worktree_sync_blocker_allows_read_only_followup(self) -> None:
+        result = {
+            "action": "product_worktree_sync_blocked",
+            "product_worktree": {"blockers": [control_plane.PRODUCT_WORKTREE_DIRTY_ONLY_BLOCKER]},
+        }
+
+        self.assertTrue(control_plane.control_step_should_continue(result))
 
     def test_default_management_budget_allows_commit_sync_and_dispatch(self) -> None:
         self.assertGreaterEqual(control_plane.DEFAULT_MAX_MANAGEMENT_ACTIONS, 16)
+
+    def test_dry_run_previews_multiple_short_lanes_before_dispatch_batch(self) -> None:
+        args = argparse.Namespace(
+            dry_run=True,
+            force_notify=False,
+            max_management_actions=4,
+            max_worker_dispatches=6,
+            progress_jsonl=False,
+            send_gmail=False,
+            deploy_env="staging",
+        )
+        steps = [
+            {"ok": True, "mutated": False, "action": "canonical_auto_commit"},
+            {"ok": True, "mutated": False, "action": "product_worktree_sync"},
+            {"ok": True, "mutated": False, "action": "dispatch_batch", "dispatch_count": 2},
+        ]
+
+        with patch.object(control_plane, "critical_preflight_pending", return_value=True), patch.object(
+            control_plane,
+            "control_run_one_step",
+            side_effect=steps,
+        ):
+            payload = control_plane.control_run_once(args)
+
+        self.assertEqual(payload["action"], "multi_action")
+        self.assertEqual([step["action"] for step in payload["actions"]], ["canonical_auto_commit", "product_worktree_sync", "dispatch_batch"])
+
+    def test_read_only_dispatch_mode_skips_fix_and_decision_items(self) -> None:
+        fix_item = {
+            "id": "fix-item",
+            "kind": "legacy_finding_fix",
+            "owner_area": "main",
+            "status": "pending",
+            "conflict_key": "main/quota-usage",
+            "dispatch_worker_lane": "main-quota-usage",
+        }
+        decision_item = {
+            "id": "decision-item",
+            "kind": control_plane.DECISION_WORKORDER_KIND,
+            "owner_area": "main",
+            "status": "pending",
+            "conflict_key": "main/api-contracts",
+            "dispatch_worker_lane": "main-api-contracts",
+        }
+        discovery_item = {
+            "id": "discovery-item",
+            "kind": "discovery_scan",
+            "owner_area": "client",
+            "status": "pending",
+            "conflict_key": "client/app-routes",
+            "dispatch_worker_lane": "client-app-routes",
+        }
+
+        item, action, _notes, _append = control_plane.next_worker_batch_item(
+            [fix_item, decision_item, discovery_item],
+            discovery_dispatches=0,
+            planned_discovery_items=[],
+            edit_excluded_routing_keys=set(),
+            fix_excluded_routing_keys=set(),
+            read_excluded_routing_keys=set(),
+            decision_dispatches=0,
+            fix_dispatches=0,
+            max_decision_dispatches=1,
+            max_discovery_dispatches=4,
+            max_fix_dispatches=6,
+            read_only_dispatch_only=True,
+        )
+
+        self.assertEqual(item["id"], "discovery-item")
+        self.assertEqual(action, "dispatch_pending")
 
     def test_worker_runtime_truth_separates_reusable_threads_from_running_processes(self) -> None:
         workers = {

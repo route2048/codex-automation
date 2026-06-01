@@ -11683,6 +11683,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
 
     refresh_payload = {"mutated": False, "refreshed": [], "workers": load_workers()} if args.dry_run else refresh_worker_runs()
     queue = read_queue()
+    completed_lanes = completed_control_lanes(args)
     queue_changed = sync_queue_worker_run_state(queue, refresh_payload["workers"])
     if not args.dry_run:
         queue_changed = supersede_stale_release_items(queue, env=args.deploy_env) or queue_changed
@@ -11750,7 +11751,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
             "selected_item": failure_item,
         }
     unsynced_paths = unsynced_result_paths(queue)
-    if unsynced_paths:
+    if unsynced_paths and "worker_sync" not in completed_lanes:
         sync_args = argparse.Namespace(
             dry_run=args.dry_run,
             force_sync=False,
@@ -11976,8 +11977,14 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     if approval_decision and approval_package:
         return dispatch_operator_approval_package(args, approval_decision, approval_package)
 
+    completed_lanes = completed_control_lanes(args)
+
     auto_status = auto_commit_status()
-    if auto_status.get("committable") and not getattr(args, "disable_auto_commit", False):
+    if (
+        auto_status.get("committable")
+        and not getattr(args, "disable_auto_commit", False)
+        and "canonical_auto_commit" not in completed_lanes
+    ):
         auto_item = {
             "id": f"canonical-auto-commit-{compact_digest(json.dumps(auto_status.get('dirty_files', []), ensure_ascii=False, sort_keys=True))}",
             "kind": "canonical_auto_commit",
@@ -12031,7 +12038,11 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         record_auto_commit("canonical_auto_commit_blocked_entries", auto_status)
 
     product_auto_status = product_worktree_auto_commit_status()
-    if product_auto_status.get("committable") and not getattr(args, "disable_auto_commit", False):
+    if (
+        product_auto_status.get("committable")
+        and not getattr(args, "disable_auto_commit", False)
+        and "product_worktree_auto_commit" not in completed_lanes
+    ):
         product_auto_item = {
             "id": f"product-worktree-auto-commit-{compact_digest(json.dumps(product_auto_status.get('dirty_files', []), ensure_ascii=False, sort_keys=True))}",
             "kind": "product_worktree_auto_commit",
@@ -12090,7 +12101,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
     source_branch = release_config(args.deploy_env)["source_branch"]
     sync_status = product_worktree_status(source_branch)
     sync_action = product_sync_action(sync_status)
-    if sync_action:
+    if sync_action and "product_worktree_sync" not in completed_lanes:
         sync_item = product_sync_item(sync_status, sync_action)
         if sync_action == "product_worktree_merge_resolution":
             return queue_or_dispatch_merge_resolution(sync_status, args)
@@ -12204,7 +12215,7 @@ def control_run_one_step(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     release_status_payload, release_item = next_release_candidate(queue, env=args.deploy_env)
-    if release_status_payload.get("candidate"):
+    if release_status_payload.get("candidate") and "release" not in completed_lanes:
         if release_status_payload.get("blocked"):
             blocked_item = queue_item_from_release_status(release_status_payload)
             blocked_item["blockers"] = release_status_payload.get("blockers", [])
@@ -12276,11 +12287,64 @@ def control_step_should_continue(result: dict[str, Any]) -> bool:
     action = str(result.get("action") or "")
     if action in {"dispatch_batch", "operator_approval_dispatch", "operator_approval_waiting", "approval_needed", "no_op"}:
         return False
-    if action in {"canonical_auto_commit", "product_worktree_auto_commit", "product_worktree_integrate", "product_worktree_sync"}:
-        return bool(result.get("mutated"))
-    if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "release_blocked", "release_candidate", "request_worker_result_update"}:
+    if action in {"worker_sync", "canonical_auto_commit", "product_worktree_auto_commit", "product_worktree_integrate", "product_worktree_sync", "dispatch_release"}:
+        return True
+    if action == "product_worktree_sync_blocked":
+        return product_sync_blocked_allows_read_only_followup(result)
+    if action in {"dispatch_merge_resolution", "product_worktree_merge_resolution_waiting", "product_worktree_integrate_blocked", "release_blocked", "release_candidate", "request_worker_result_update"}:
         return False
     return bool(result.get("mutated"))
+
+
+def product_sync_blocked_allows_read_only_followup(result: dict[str, Any]) -> bool:
+    """Return whether a sync blocker still allows read-only discovery this run."""
+
+    status = result.get("product_worktree") or {}
+    blockers = status.get("blockers") if isinstance(status, dict) else []
+    if not isinstance(blockers, list) or not blockers:
+        return False
+    blocker_set = {str(blocker) for blocker in blockers}
+    return blocker_set.issubset(PRODUCT_WORKTREE_RELEASE_NON_BLOCKING_BLOCKERS)
+
+
+def control_lane_key_for_action(action: str) -> str:
+    """Return the short-run lane key consumed by an action."""
+
+    if action == "canonical_auto_commit":
+        return "canonical_auto_commit"
+    if action == "worker_sync":
+        return "worker_sync"
+    if action == "product_worktree_auto_commit":
+        return "product_worktree_auto_commit"
+    if action in {"product_worktree_integrate", "product_worktree_sync", "product_worktree_sync_blocked", "product_worktree_integrate_blocked", "product_worktree_merge_resolution_waiting"}:
+        return "product_worktree_sync"
+    if action in {"dispatch_release", "release_blocked", "release_candidate"}:
+        return "release"
+    return ""
+
+
+def completed_control_lanes(args: argparse.Namespace) -> set[str]:
+    """Return control lanes already attempted in this heartbeat."""
+
+    lanes = getattr(args, "_completed_control_lanes", [])
+    if isinstance(lanes, set):
+        return set(lanes)
+    if isinstance(lanes, list | tuple):
+        return {str(lane) for lane in lanes if lane}
+    return set()
+
+
+def mark_control_lane_completed(args: argparse.Namespace, result: dict[str, Any]) -> None:
+    """Remember one-shot lanes so a heartbeat can continue to the next lane."""
+
+    if str(result.get("action") or "") == "product_worktree_sync_blocked" and product_sync_blocked_allows_read_only_followup(result):
+        setattr(args, "_read_only_dispatch_only", True)
+    lane = control_lane_key_for_action(str(result.get("action") or ""))
+    if not lane:
+        return
+    lanes = completed_control_lanes(args)
+    lanes.add(lane)
+    setattr(args, "_completed_control_lanes", sorted(lanes))
 
 
 def control_step_args(args: argparse.Namespace) -> argparse.Namespace:
@@ -12289,6 +12353,8 @@ def control_step_args(args: argparse.Namespace) -> argparse.Namespace:
     payload = vars(args).copy()
     payload["send_gmail"] = False
     payload["force_notify"] = False
+    payload["_completed_control_lanes"] = []
+    payload["_read_only_dispatch_only"] = False
     return argparse.Namespace(**payload)
 
 
@@ -12384,37 +12450,44 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
     housekeeping_args = housekeeping_args_for_run_once(args)
 
     if args.dry_run:
-        actions = []
-        token = progress.start("critical_preflight", dry_run=True)
-        try:
-            preflight_pending = critical_preflight_pending(args)
-        except BaseException as exc:
-            progress.fail(token, exc)
-            raise
-        progress.end(token, pending=preflight_pending)
-        if not preflight_pending:
-            token = progress.start("housekeeping", dry_run=True)
+        actions: list[dict[str, Any]] = []
+        housekeeping_checked = False
+        for step_index in range(max(1, int(args.max_management_actions))):
+            if not housekeeping_checked:
+                token = progress.start("critical_preflight", dry_run=True, step=step_index + 1)
+                try:
+                    preflight_pending = critical_preflight_pending(args)
+                except BaseException as exc:
+                    progress.fail(token, exc)
+                    raise
+                progress.end(token, pending=preflight_pending)
+                if not preflight_pending:
+                    housekeeping_checked = True
+                    token = progress.start("housekeeping", dry_run=True, step=step_index + 1)
+                    try:
+                        housekeeping = control_housekeeping(housekeeping_args)
+                    except BaseException as exc:
+                        progress.fail(token, exc)
+                        raise
+                    progress.end(
+                        token,
+                        mutated=bool(housekeeping.get("mutated")),
+                        candidate_count=int((housekeeping.get("cleanup") or {}).get("candidate_count") or 0),
+                        result_update_count=int((housekeeping.get("result_update") or {}).get("request_count") or 0),
+                    )
+                    if housekeeping_has_reportable_work(housekeeping):
+                        actions.append(housekeeping)
+            token = progress.start("control_step", dry_run=True, step=step_index + 1)
             try:
-                housekeeping = control_housekeeping(housekeeping_args)
+                next_step = control_run_one_step(step_args)
             except BaseException as exc:
                 progress.fail(token, exc)
                 raise
-            progress.end(
-                token,
-                mutated=bool(housekeeping.get("mutated")),
-                candidate_count=int((housekeeping.get("cleanup") or {}).get("candidate_count") or 0),
-                result_update_count=int((housekeeping.get("result_update") or {}).get("request_count") or 0),
-            )
-            if housekeeping_has_reportable_work(housekeeping):
-                actions.append(housekeeping)
-        token = progress.start("control_step", dry_run=True, step=1)
-        try:
-            next_step = control_run_one_step(step_args)
-        except BaseException as exc:
-            progress.fail(token, exc)
-            raise
-        progress.end(token, action=next_step.get("action", ""), mutated=bool(next_step.get("mutated")))
-        actions.append(next_step)
+            progress.end(token, action=next_step.get("action", ""), mutated=bool(next_step.get("mutated")))
+            actions.append(next_step)
+            mark_control_lane_completed(step_args, next_step)
+            if not control_step_should_continue(next_step):
+                break
         payload = {
             "ok": True,
             "mutated": False,
@@ -12470,6 +12543,7 @@ def control_run_once(args: argparse.Namespace) -> dict[str, Any]:
             worker_run_status=result.get("worker_run_status", ""),
         )
         actions.append(result)
+        mark_control_lane_completed(step_args, result)
         if not control_step_should_continue(result):
             break
 
@@ -12594,14 +12668,16 @@ def next_worker_batch_item(
     max_decision_dispatches: int,
     max_discovery_dispatches: int,
     max_fix_dispatches: int,
+    read_only_dispatch_only: bool = False,
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, fix_excluded_routing_keys, kinds={"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND})
-    if item:
-        return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
+    if not read_only_dispatch_only:
+        item = pending_queue_item(queue, fix_excluded_routing_keys, kinds={"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND})
+        if item:
+            return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
 
-    if fix_dispatches < max_fix_dispatches:
+    if not read_only_dispatch_only and fix_dispatches < max_fix_dispatches:
         fix_candidates = next_fix_candidate_group(queue, fix_excluded_routing_keys)
         if fix_candidates:
             item = queue_item_from_fix_candidates(fix_candidates)
@@ -12615,7 +12691,8 @@ def next_worker_batch_item(
             reason = str(planner.get("reason_ja") or "AI discovery planner が優先した read-only 新規探索です。")
             return discovery_item, "queue_and_dispatch_discovery", [reason], True
 
-    item = pending_queue_item(queue, read_excluded_routing_keys, kinds={"legacy_finding_import", DECISION_WORKORDER_KIND, "discovery_scan"})
+    investigation_kinds = {"legacy_finding_import", "discovery_scan"} if read_only_dispatch_only else {"legacy_finding_import", DECISION_WORKORDER_KIND, "discovery_scan"}
+    item = pending_queue_item(queue, read_excluded_routing_keys, kinds=investigation_kinds)
     if item:
         return item, "dispatch_pending", ["Dispatched one pending investigation queue item."], False
 
@@ -12624,7 +12701,7 @@ def next_worker_batch_item(
         item = queue_item_from_proposal(proposal)
         return item, "queue_and_dispatch", ["Queued one dispatchable legacy finding proposal."], True
 
-    if decision_dispatches < max_decision_dispatches:
+    if not read_only_dispatch_only and decision_dispatches < max_decision_dispatches:
         decision_proposal = next_decision_proposal(queue, read_excluded_routing_keys)
         if decision_proposal:
             item = queue_item_from_decision_proposal(decision_proposal)
@@ -12675,6 +12752,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     max_decision_dispatches = effective_max_decision_dispatches(args)
     max_discovery_dispatches = effective_max_discovery_dispatches(args)
     max_fix_dispatches = effective_max_fix_dispatches(args)
+    read_only_dispatch_only = bool(getattr(args, "_read_only_dispatch_only", False))
     local_queue = [dict(item) for item in queue]
     discovery_plan = plan_discovery_batch(
         local_queue,
@@ -12696,6 +12774,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
             max_decision_dispatches=max_decision_dispatches,
             max_discovery_dispatches=max_discovery_dispatches,
             max_fix_dispatches=max_fix_dispatches,
+            read_only_dispatch_only=read_only_dispatch_only,
         )
         if not item:
             break
