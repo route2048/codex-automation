@@ -715,6 +715,103 @@ class WorkerArchiveSyncTests(unittest.TestCase):
 
         self.assertIn("main/agent-runtime", blocked)
 
+    def test_completed_same_day_discovery_allows_followup_round(self) -> None:
+        queue = [
+            {
+                "created_at": "2026-06-01T08:25:05+09:00",
+                "dispatch_owner_area": "main",
+                "dispatch_worker_lane": "main-chat-artifacts",
+                "id": "discovery-20260601-main-chat-artifacts",
+                "kind": "discovery_scan",
+                "owner_area": "main",
+                "status": "reviewed",
+            }
+        ]
+
+        with patch.object(control_plane, "local_date_key", return_value="20260601"):
+            candidates = control_plane.discovery_queue_candidates(queue, set())
+
+        ids = [item["id"] for item in candidates]
+        self.assertIn("discovery-20260601-main-chat-artifacts-r2", ids)
+
+    def test_active_same_day_discovery_still_blocks_duplicate_round(self) -> None:
+        queue = [
+            {
+                "created_at": "2026-06-01T08:25:05+09:00",
+                "dispatch_owner_area": "main",
+                "dispatch_worker_lane": "main-chat-artifacts",
+                "id": "discovery-20260601-main-chat-artifacts",
+                "kind": "discovery_scan",
+                "owner_area": "main",
+                "status": "dispatched",
+            }
+        ]
+
+        with patch.object(control_plane, "local_date_key", return_value="20260601"):
+            candidates = control_plane.discovery_queue_candidates(queue, set())
+
+        ids = [item["id"] for item in candidates]
+        self.assertNotIn("discovery-20260601-main-chat-artifacts", ids)
+        self.assertNotIn("discovery-20260601-main-chat-artifacts-r2", ids)
+
+    def test_waiting_worker_does_not_block_autonomous_fix_candidate(self) -> None:
+        worker = {
+            "conflict_key": "main/chat-artifacts",
+            "owner_area": "main",
+            "status": control_plane.WORKER_WAITING_STATUS,
+            "worker_lane": "main-chat-artifacts",
+        }
+        queue = [
+            {
+                "dispatch_owner_area": "main",
+                "dispatch_worker_lane": "main-chat-artifacts",
+                "id": "discovery-safe-chat",
+                "kind": "discovery_scan",
+                "needs_user": False,
+                "next_action": "fix_with_worker",
+                "owner_area": "main",
+                "result_status": "safe_fix_candidate",
+                "risk": "low",
+                "status": "reviewed",
+                "title": "safe local chat fix",
+            }
+        ]
+
+        blocked = control_plane.fix_unavailable_worker_routing_keys({"workers": [worker]})
+        candidates = control_plane.reviewed_fix_candidates(queue, blocked)
+
+        self.assertEqual(blocked, set())
+        self.assertEqual([candidate["id"] for candidate in candidates], ["discovery-safe-chat"])
+
+    def test_running_worker_blocks_autonomous_fix_candidate_same_lane(self) -> None:
+        worker = {
+            "conflict_key": "main/chat-artifacts",
+            "owner_area": "main",
+            "status": "running",
+            "worker_lane": "main-chat-artifacts",
+        }
+        queue = [
+            {
+                "dispatch_owner_area": "main",
+                "dispatch_worker_lane": "main-chat-artifacts",
+                "id": "discovery-safe-chat",
+                "kind": "discovery_scan",
+                "needs_user": False,
+                "next_action": "fix_with_worker",
+                "owner_area": "main",
+                "result_status": "safe_fix_candidate",
+                "risk": "low",
+                "status": "reviewed",
+                "title": "safe local chat fix",
+            }
+        ]
+
+        blocked = control_plane.fix_unavailable_worker_routing_keys({"workers": [worker]})
+        candidates = control_plane.reviewed_fix_candidates(queue, blocked)
+
+        self.assertIn("main/chat-artifacts", blocked)
+        self.assertEqual(candidates, [])
+
     def test_new_discovery_gets_batch_slot_before_legacy_revalidation(self) -> None:
         legacy_item = {
             "id": "legacy-main",
@@ -736,6 +833,7 @@ class WorkerArchiveSyncTests(unittest.TestCase):
             discovery_dispatches=0,
             planned_discovery_items=[discovery_item],
             edit_excluded_routing_keys=set(),
+            fix_excluded_routing_keys=set(),
             read_excluded_routing_keys=set(),
             decision_dispatches=0,
             fix_dispatches=0,

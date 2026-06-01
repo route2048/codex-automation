@@ -127,8 +127,11 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
 18. If no legacy revalidation, safe fix candidate, or decision-thread dispatch
    can run, dispatch a read-only `discovery_scan` worker for a non-blocked worker lane. Discovery
    workers look for new issues and write result JSON; they do not edit product
-   files. If a discovery result is clearly small, local, low/medium risk, and
-   has focused verification without product/security/auth/payments/deploy/DB/
+   files. A lane may run multiple same-day discovery rounds when the previous
+   same-day round is no longer active; follow-up ids use stable `-r2`, `-r3`,
+   etc. suffixes and carry prior lane titles as duplicate-avoidance context.
+   If a discovery result is clearly small, local, low/medium risk, and has
+   focused verification without product/security/auth/payments/deploy/DB/
    provider/dependency/secret/UX decisions, it may return `safe_fix_candidate`
    so the control plane can schedule an autonomous fix worker.
 19. Reuse an existing idle worker session when the validated conflict key
@@ -138,8 +141,10 @@ durable state of record is `state.json`, `queue.jsonl`, `workorders/`, and
 21. If a worker result needs human input, reserve that worker as
    `waiting_for_user` for the same workorder. Do not give it unrelated work
    while the human is deciding or continuing the thread. Waiting workers block
-   edit/fix/release work in that lane, but they do not block unrelated
-   read-only revalidation or discovery work.
+   reuse of that same worker thread and release/integration work in that lane,
+   but they do not block unrelated read-only revalidation/discovery or a new
+   autonomous safe-fix worker when there is no live runner and the product
+   worktree is clean.
    If the operator manually archives that worker thread in Codex App, the next
    cleanup treats it as an explicit thread-retirement signal: the worker is
    retired, the archived thread is not reused, and the queue item stays in the

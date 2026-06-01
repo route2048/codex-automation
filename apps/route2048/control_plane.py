@@ -130,6 +130,7 @@ RESULT_RISKS = {"low", "medium", "high", "unknown"}
 WORKER_WAITING_STATUS = "waiting_for_user"
 UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention", WORKER_WAITING_STATUS}
 READ_UNAVAILABLE_WORKER_STATUSES = {"running", "needs_attention"}
+ACTIVE_DISCOVERY_STATUSES = {"pending", "dispatched", "result_requested"}
 WORKER_START_THREAD_KNOWN = "thread_known"
 WORKER_START_UNTRACKED = "runner_started_without_session"
 WORKER_START_COMPLETED = "worker_completed"
@@ -3656,6 +3657,17 @@ def edit_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
     return unavailable_worker_routing_keys(workers, statuses=UNAVAILABLE_WORKER_STATUSES)
 
 
+def fix_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
+    """Return conflict keys unavailable for autonomous fix dispatch.
+
+    A waiting or needs-attention worker has no live product writer. It should
+    stay visible for the operator, but it should not freeze unrelated safe-fix
+    candidates in the same lane when the product worktree itself is clean.
+    """
+
+    return unavailable_worker_routing_keys(workers, statuses={"running"})
+
+
 def read_unavailable_worker_routing_keys(workers: dict[str, Any]) -> set[str]:
     """Return conflict keys unavailable for read-only revalidation and discovery."""
 
@@ -5962,18 +5974,55 @@ def discovery_item_id(area: dict[str, Any], date_key: str | None = None) -> str:
     return f"discovery-{date_part}-{lane_id}"
 
 
-def discovery_area_has_recent_queue_item(queue: list[dict[str, Any]], owner_area: str, worker_lane: str, date_key: str) -> bool:
-    """Return whether today's queue already covers a discovery lane."""
+def discovery_area_daily_items(
+    queue: list[dict[str, Any]], owner_area: str, worker_lane: str, date_key: str
+) -> list[dict[str, Any]]:
+    """Return today's discovery items for one lane."""
 
-    expected_id = f"discovery-{date_key}-{worker_lane}"
+    base_id = f"discovery-{date_key}-{worker_lane}"
+    date_prefix = f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"
+    items: list[dict[str, Any]] = []
     for item in queue:
         if item.get("kind") != "discovery_scan":
             continue
         routed_item = enrich_item_worker_routing(dict(item))
-        if routed_item.get("id") == expected_id:
-            return True
+        item_id = str(routed_item.get("id") or "")
         created_at = str(routed_item.get("created_at") or "")
-        if routed_item.get("dispatch_owner_area") == owner_area and routed_item.get("dispatch_worker_lane") == worker_lane and created_at.startswith(f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:8]}"):
+        id_matches = item_id == base_id or item_id.startswith(f"{base_id}-r")
+        created_matches = (
+            routed_item.get("dispatch_owner_area") == owner_area
+            and routed_item.get("dispatch_worker_lane") == worker_lane
+            and created_at.startswith(date_prefix)
+        )
+        if id_matches or created_matches:
+            items.append(routed_item)
+    return items
+
+
+def discovery_item_id_for_queue(area: dict[str, Any], queue: list[dict[str, Any]], date_key: str | None = None) -> str:
+    """Return the next stable same-day discovery id for a lane."""
+
+    date_part = date_key or local_date_key()
+    owner_area = str(area["owner_area"])
+    worker_lane = str(area.get("worker_lane") or default_worker_lane(owner_area))
+    base_id = discovery_item_id(area, date_part)
+    existing_ids = {
+        str(item.get("id") or "")
+        for item in discovery_area_daily_items(queue, owner_area, worker_lane, date_part)
+    }
+    if base_id not in existing_ids:
+        return base_id
+    round_number = 2
+    while f"{base_id}-r{round_number}" in existing_ids:
+        round_number += 1
+    return f"{base_id}-r{round_number}"
+
+
+def discovery_area_has_recent_queue_item(queue: list[dict[str, Any]], owner_area: str, worker_lane: str, date_key: str) -> bool:
+    """Return whether today's queue has an active discovery for the lane."""
+
+    for routed_item in discovery_area_daily_items(queue, owner_area, worker_lane, date_key):
+        if routed_item.get("status") in ACTIVE_DISCOVERY_STATUSES:
             return True
     return False
 
@@ -6000,7 +6049,7 @@ def queue_item_from_discovery_area(area: dict[str, Any], queue: list[dict[str, A
     timestamp = now_iso()
     owner_area = str(area["owner_area"])
     worker_lane = str(area.get("worker_lane") or default_worker_lane(owner_area))
-    item_id = discovery_item_id(area)
+    item_id = discovery_item_id_for_queue(area, queue)
     title = str(area["title"])
     item = {
         "attempts": 0,
@@ -9805,6 +9854,7 @@ def build_control_plane_digest() -> dict[str, Any]:
     queue = read_queue()
     workers = load_workers()
     edit_excluded_routing_keys = edit_unavailable_worker_routing_keys(workers)
+    fix_excluded_routing_keys = fix_unavailable_worker_routing_keys(workers)
     read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     proposals = build_legacy_import_proposals(read_legacy_findings())
     queued_ids = {str(item.get("id")) for item in queue}
@@ -9841,7 +9891,7 @@ def build_control_plane_digest() -> dict[str, Any]:
         for proposal in dispatchable_proposals
         if item_routing_key(enrich_item_worker_routing(dict(proposal))) not in read_excluded_routing_keys
     ]
-    fix_candidates = reviewed_fix_candidates(queue, edit_excluded_routing_keys)
+    fix_candidates = reviewed_fix_candidates(queue, fix_excluded_routing_keys)
     next_discovery = next_discovery_candidate(queue, read_excluded_routing_keys)
     product_status = product_worktree_status()
     product_summary = product_worktree_digest_summary(product_status, product_auto_status)
@@ -9899,6 +9949,7 @@ def build_control_plane_digest() -> dict[str, Any]:
         "excluded_routing_keys": sorted(edit_excluded_routing_keys),
         "excluded_owner_areas": sorted(edit_excluded_routing_keys),
         "edit_excluded_routing_keys": sorted(edit_excluded_routing_keys),
+        "fix_excluded_routing_keys": sorted(fix_excluded_routing_keys),
         "read_excluded_routing_keys": sorted(read_excluded_routing_keys),
         "waiting_queue_items": [
             {
@@ -12442,6 +12493,7 @@ def next_worker_batch_item(
     discovery_dispatches: int,
     planned_discovery_items: list[dict[str, Any]],
     edit_excluded_routing_keys: set[str],
+    fix_excluded_routing_keys: set[str],
     read_excluded_routing_keys: set[str],
     decision_dispatches: int,
     fix_dispatches: int,
@@ -12451,12 +12503,12 @@ def next_worker_batch_item(
 ) -> tuple[dict[str, Any] | None, str, list[str], bool]:
     """Select the next worker item for an asynchronous dispatch batch."""
 
-    item = pending_queue_item(queue, edit_excluded_routing_keys, kinds={"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND})
+    item = pending_queue_item(queue, fix_excluded_routing_keys, kinds={"legacy_finding_fix", APPROVAL_PACKAGE_WORKORDER_KIND})
     if item:
         return item, "dispatch_pending", ["Dispatched one pending autonomous fix queue item."], False
 
     if fix_dispatches < max_fix_dispatches:
-        fix_candidates = next_fix_candidate_group(queue, edit_excluded_routing_keys)
+        fix_candidates = next_fix_candidate_group(queue, fix_excluded_routing_keys)
         if fix_candidates:
             item = queue_item_from_fix_candidates(fix_candidates)
             source_ids = ", ".join(str(candidate["id"]) for candidate in fix_candidates)
@@ -12520,6 +12572,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
     queue = read_queue()
     workers = load_workers()
     edit_excluded_routing_keys = edit_unavailable_worker_routing_keys(workers)
+    fix_excluded_routing_keys = fix_unavailable_worker_routing_keys(workers)
     read_excluded_routing_keys = read_unavailable_worker_routing_keys(workers)
     dispatched: list[dict[str, Any]] = []
     decision_dispatches = 0
@@ -12542,6 +12595,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
             discovery_dispatches=discovery_dispatches,
             planned_discovery_items=planned_discovery_items,
             edit_excluded_routing_keys=edit_excluded_routing_keys,
+            fix_excluded_routing_keys=fix_excluded_routing_keys,
             read_excluded_routing_keys=read_excluded_routing_keys,
             decision_dispatches=decision_dispatches,
             fix_dispatches=fix_dispatches,
@@ -12562,6 +12616,7 @@ def dispatch_worker_batch(args: argparse.Namespace) -> dict[str, Any]:
         result = dispatch_queue_item(item, args, action=action, notes=notes)
         dispatched.append(result)
         edit_excluded_routing_keys.add(routing_key)
+        fix_excluded_routing_keys.add(routing_key)
         read_excluded_routing_keys.add(routing_key)
         if item.get("kind") == "legacy_finding_fix":
             fix_dispatches += 1
