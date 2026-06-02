@@ -9,10 +9,9 @@ with, endorsed by, or sponsored by OpenAI.
 ## Public
 
 - `crates/`
-- `docs/`
+- public docs under `docs/`
 - `skills/`
 - `scripts/setup.py`
-- `scripts/build_public_export.py`
 - `tests/fixtures/`
 - `README.md`
 - `LICENSE`
@@ -20,13 +19,16 @@ with, endorsed by, or sponsored by OpenAI.
 - `SECURITY.md`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MANIFEST.public.json`
 - `.gitignore`
 
 ## Local-Only
 
 - `reports/`
 - `.public-export/`
+- `MANIFEST.public.json`
+- `scripts/build_public_export.py`
+- `docs/PUBLICATION.md`
+- `docs/MAINTAINER_WORKFLOW.md`
 - `target/`
 - generated app-state data outside the repository
 - real provider, account, or local machine identifiers
@@ -45,9 +47,10 @@ private working checkout unless the private paths above have been removed from
 the branch and history.
 
 The export builder also scans the generated tree for configured private content
-patterns from `MANIFEST.public.json`. Add new exact private footprints to that
-manifest before release if a maintainer pack introduces another provider,
-domain, mirror remote, or local path that must never appear in public artifacts.
+patterns from source-only `MANIFEST.public.json`. Add new exact private
+footprints to that manifest before release if a maintainer pack introduces
+another provider, domain, mirror remote, or local path that must never appear in
+public artifacts. Do not include that manifest itself in the public export.
 
 For ongoing development, use `docs/MAINTAINER_WORKFLOW.md`: keep the source
 tree Rust-first and publish only the audited export or an equivalent clean

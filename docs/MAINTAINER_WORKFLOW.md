@@ -5,8 +5,8 @@ public repository is built from an allowlisted export.
 
 ## Public Release Loop
 
-1. Develop the public Rust app under `crates/`, plus `docs/`, `skills/`,
-   `scripts/setup.py`, `scripts/build_public_export.py`, and fixture data.
+1. Develop the public Rust app under `crates/`, public `docs/`, `skills/`,
+   `scripts/setup.py`, and fixture data.
 2. Keep runtime state, generated app-state artifacts, reports, archives, and
    worker checkouts out of the public tree.
 3. Run the public test and export gates:
@@ -18,7 +18,8 @@ python3 scripts/build_public_export.py --output .public-export/codex-automation 
 ```
 
 4. Publish from `.public-export/codex-automation` or from an orphan public
-   branch with only manifest-allowed files.
+   branch with only manifest-allowed files. The source-only export manifest and
+   export builder must not be included in the public tree.
 
 Do not push a private working checkout or its history directly to a public
 GitHub repository.

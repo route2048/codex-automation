@@ -45,7 +45,7 @@ def copy_entry(source: Path, destination: Path, manifest: dict[str, Any]) -> Non
 
 def iter_export_files(output: Path) -> list[Path]:
     """Return all regular files in a deterministic order."""
-    return sorted(path for path in output.rglob("*") if path.is_file())
+    return sorted(path for path in output.rglob("*") if path.is_file() and ".git" not in path.parts)
 
 
 def audit_export(output: Path, manifest: dict[str, Any]) -> dict[str, Any]:
