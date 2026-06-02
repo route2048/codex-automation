@@ -11,37 +11,34 @@ human first.
 - `aggressive`: broader edits and refactors may be attempted within configured limits.
 - `release`: release preparation is allowed, but push and deploy still require approval.
 
-The controller records the selected profile in config and uses it to decide
-whether source-edit workorders may be generated. The first loop is read-only
-discovery for every profile.
+The current Rust core records the selected profile on each registered target.
+Runner dispatch creates a package for a worker and can start a detached
+`codex exec` process only when the explicit execution environment gate is set.
+The target profile is an upper bound, not permission to skip explicit approval
+gates.
 
-Implemented gate:
+## Implemented Today
 
-- `safe_fix_candidate` + `observe` stops as `needs_user`.
-- `safe_fix_candidate` + non-editable profile creates an approval package.
-- `approval_required` creates an approval package and human inbox item.
-- `safe_fix_candidate` + editable profiles creates a `code_maintenance`
-  follow-up workorder.
-- `discovery_no_findings` + detected test command creates a `test_run`
-  follow-up workorder.
-- imported legacy findings become read-only revalidation workorders.
-- staging release planning is approval-gated and never promotes production.
-- `run-once --allow-auto-commit` may commit classified dirty files only under
-  an editable profile, with generated/dependency state skipped and
-  secret/runtime-looking files blocked.
-- deploy, dependency, infrastructure, and migration paths may be committed as
-  source bookkeeping, but their execution remains approval-gated.
+- profile value is stored with the target registration
+- worker definitions store sandbox, approval policy, autonomy profile, and
+  allowed workorder kinds
+- runner dispatch with `--worker` validates worker/workorder kind compatibility
+- runner dispatch generates `prompt.md` and `command.json` under app-state
+  artifacts
+- runner dispatch with `--execute` starts Codex only when
+  `CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1` is set
+- runner launch never passes model overrides
+- runner refresh tracks PID state and ingests schema-matching final JSON
+  results
+- worker results are validated before becoming durable state
+- result statuses such as `approval_required` and `safe_fix_candidate` map to
+  `needs_user` workorder state
+- successful statuses map to `completed`
+- failed or blocked statuses map to `failed`
 
-Worker registry and result sync do not raise autonomy by themselves. They only
-track dispatch/result truth and sanitize result evidence before it becomes
-durable state.
+## Non-Negotiable Future Gates
 
-`dispatch-worker --execute` starts a detached Codex CLI runner, but it does not
-change what the worker is allowed to do. The workorder, config profile, and
-approval ledger remain authoritative.
-
-## Non-Negotiable Approval Gates
-
-The generated policy must require approval for deploys, pushes, dependency
-updates, auth, payments, security-sensitive changes, database schema changes,
-secret handling, and destructive commands.
+Future loop, runner, approval, update, deploy, and commit commands must require
+explicit approval for deploys, pushes, dependency updates, auth, payments,
+security-sensitive changes, database schema changes, secret handling, and
+destructive commands.

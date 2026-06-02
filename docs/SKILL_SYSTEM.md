@@ -3,37 +3,36 @@
 `codex-automation` treats skills as reusable worker operating manuals.
 
 The setup entrypoint is `skills/codex-automation-setup/`. It bootstraps this
-tool and hands ongoing work to the control plane.
+tool and hands ongoing work to the CLI control surface.
 
-Initial built-in skill lanes:
+## Implemented
 
-- `codex-automation-setup`: install, update, doctor, initialize target repos.
+- `codex-automation-setup`: install, doctor, initialize a thin control
+  workspace, register target repos, and explain result submission.
+- `repo-discovery`: default read-only worker definition generated under
+  `workers/repo-discovery.toml`.
+
+## Planned Lanes
+
 - `repo-discovery`: inspect a target repo and produce findings.
 - `code-maintenance`: perform small approved source, test, and docs fixes.
 - `test-runner`: run target-local verification commands.
 - `log-analysis`: parse logs and propose root-cause investigations.
-- `legacy-revalidation`: re-check imported legacy findings without edits.
 - `release-planning`: inspect staging release readiness behind approval gates.
 - `deploy`: prepare deploy workorders behind approval gates.
 
-Skills are selected by config. Worker prompts should include only the relevant
-skill names and the workorder result path.
+Skills are selected through worker definitions. Runner packages include only
+the relevant skill names, worker boundaries, and the current workorder
+contract.
 
-Bootstrap also generates target-local skills under
-`.codex-automation/generated/skills/`. Those generated skills are not meant to
-be perfect on the first pass; they are the first target-specific operating
-manual that a controller can refine after reading `CONFIG_DESIGN_PROMPT.md`.
+Bootstrap registers targets in SQLite and writes human-facing target config
+under `targets/<id>.toml` in the thin control workspace. Future generated target
+skills should be written to app-managed artifacts or explicitly exported into
+the control workspace when a human wants to inspect them.
 
-When an existing control plane is imported, generated skills should treat
-`existing_automation_import.json` as historical operating context, not as an
-instruction to blindly preserve old behavior.
-
-Parity evaluation is intentionally conservative. It distinguishes covered
-generated behavior from unsupported imported capabilities. Codex worker session
-execution, approval packages, legacy revalidation, and release planning are now
-first-class runtime capabilities, while production deploy and push remain
-approval-gated.
-
-Generated worker prompts must always name the exact `result_path`. Controllers
-should treat a valid result file as authoritative even when a runner reservation
-was not recorded.
+Generated runner prompts should ask workers to report through
+`codex-automation result submit`. Result JSON files are useful as import/export
+artifacts, but the CLI submission event is the primary state transition. When a
+worker sandbox cannot write app-state directly, the worker can return a final
+JSON object matching the generated `result.schema.json`; `runner refresh`
+ingests it into the same result table.

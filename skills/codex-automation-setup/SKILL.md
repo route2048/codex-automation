@@ -1,6 +1,6 @@
 ---
 name: codex-automation-setup
-description: Bootstrap or update codex-automation for a target repository, including clone or pull guidance, local doctor checks, target scan, config generation, first workorder creation, and control-plane handoff.
+description: Bootstrap or update codex-automation for a target repository with the Rust CLI, including clone or pull guidance, app database checks, thin Codex App workspace setup, target registration, result CLI guidance, and control-plane handoff.
 metadata:
   short-description: Set up codex-automation for a repo
 ---
@@ -15,59 +15,68 @@ repository to `codex-automation`.
 1. Confirm the target repository path or Git URL from the user request.
 2. Ensure the `codex-automation` source is present locally, cloning or pulling
    only when explicitly needed by the task.
-3. Run the doctor command:
-   `PYTHONPATH=src python3 -m codex_automation doctor --json`.
-4. Run the target registry check:
-   `PYTHONPATH=src python3 -m codex_automation targets --json`.
-5. If `targets.legacy` contains an existing app such as `route2048`, tell the
-   user that the checkout already has that working legacy control plane. Ask
-   whether they want to add another target before running `init`.
-6. Initialize a new target only after the user confirms the target:
-   `PYTHONPATH=src python3 -m codex_automation init <target> --profile balanced`.
-7. Run one control-plane step:
-   `PYTHONPATH=src python3 -m codex_automation run-once <target> --json`.
-8. If the target already has a bespoke automation root, run
-   `PYTHONPATH=src python3 -m codex_automation import-automation <target> <existing-root> --json`.
-9. After importing prior automation, run
-   `PYTHONPATH=src python3 -m codex_automation evaluate-parity <target> --json`.
-10. If edit workers are allowed, run
-   `PYTHONPATH=src python3 -m codex_automation prepare-worktree <target> --json`.
-11. Read the generated worker prompt and hand the next agent to that prompt.
-12. Use `PYTHONPATH=src python3 -m codex_automation workers <target> --json`
-    to inspect worker registry truth after dispatch or result sync.
-13. Use `PYTHONPATH=src python3 -m codex_automation dispatch-worker <target> --json`
-    to create a plan-only Codex runner record. Add `--execute` only when the
-    supervising agent should start a detached Codex CLI worker.
-14. Use `approvals`, `plan-legacy`, and `plan-release` for the human-decision
-    inbox, imported legacy revalidation, and approval-gated release planning.
-15. Use `run-once <target> --progress-jsonl --operator-json --json` for
-    operator-facing heartbeat runs.
-16. Use `auto-commit <target> --dry-run --json` before enabling
-    `run-once --allow-auto-commit`.
+3. Prefer an installed `codex-automation` binary. If it is unavailable, run the
+   source-tree binary with:
+   `cargo run --quiet -p codex-automation-cli --bin codex-automation -- <command>`.
+4. Run the doctor command:
+   `codex-automation doctor --json`.
+5. Run the app database check:
+   `codex-automation db doctor --json`.
+6. For a one-command agent-first install, run:
+   `python3 scripts/setup.py <target-path-or-git-url> --workspace <control-workspace> --profile balanced`.
+   Use `--profile observe`, `suggest`, `aggressive`, or `release` only when the
+   user or target policy calls for that autonomy level.
+7. Manual setup path:
+   `codex-automation workspace init <control-workspace> --json`.
+8. Register the target repo:
+   `codex-automation target add <id> --repo <target> --workspace <control-workspace> --profile balanced --json`.
+9. Load the default worker definition:
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-discovery.toml --json`.
+10. Generate repository context:
+   `codex-automation target pack <id> --json`.
+11. Run the first heartbeat:
+   `codex-automation heartbeat run <id> --json`.
+12. Inspect the registered target:
+   `codex-automation target status <id> --json`.
+13. Record worker results with:
+    `codex-automation result submit <id> --workorder-id <workorder> --status fixed --summary "..." --next-action no_action --json`.
+14. Start detached execution only when explicitly requested:
+    `CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 codex-automation heartbeat run <id> --execute --json`.
+15. Refresh runner state with:
+    `codex-automation runner refresh <id> --json`.
+16. Open the thin control workspace in Codex App and continue from `README.md`,
+    `AGENTS.md`, and `targets/<id>.toml`.
 
 ## Boundaries
 
 - Do not push, deploy, delete, or edit target source files during setup.
-- Keep setup writes inside the target repo's `.codex-automation/`.
-- If the target already has automation state, run `status` first and update
-  existing config instead of overwriting it silently.
-- Treat `config.yaml` as the source of truth for autonomy and skill selection.
-- Do not treat email, silence, or generated summaries as approvals; approval
-  package decisions must be explicit target-local records.
+- Keep setup writes inside the thin control workspace and OS app data.
+- Do not write queue, worker registry, result state, or worktrees into the
+  target repo during setup.
+- Treat `codex-automation.toml`, `targets/<id>.toml`, and SQLite as the source
+  of truth.
+- Do not treat email, silence, or generated summaries as approvals.
 - Do not enable auto-commit during setup. It is a post-bootstrap control-plane
-  operation and still requires an editable autonomy profile.
+  operation and must be represented as an explicit CLI policy.
+- Do not start detached runners during setup unless the user explicitly asks
+  for execution and the environment gate is set.
 - Do not assume this skill is active merely because it exists in the repository.
   It must be installed under `$CODEX_HOME/skills/codex-automation-setup` and
   Codex must be restarted before the skill is discoverable.
 
-When the user provides a Git URL instead of a local path, use
-`scripts/setup.py <git-url> --workspace targets/`. The script clones the target
-or fast-forwards an existing checkout, runs doctor/init/run-once, records a
-plan-only worker runner, and prints worker plus approval summaries.
+When the user provides a Git URL instead of a local path, prefer:
+
+```bash
+python3 scripts/setup.py <git-url> --workspace <control-workspace> --clone-dir targets/
+```
+
+The script clones the target or fast-forwards an existing checkout, runs doctor
+and database checks, initializes or reuses the control workspace, registers the
+target, and prints handoff details.
 
 ## Update Flow
 
-For updates, pull the `codex-automation` repo, run `doctor`, then run
-`PYTHONPATH=src python3 -m codex_automation update <target> --json`. The update
-command preserves config, backs up state, regenerates generated pack artifacts,
-and rewrites the controller handoff.
+For app updates, pull or upgrade the installed `codex-automation` source, run
+`codex-automation doctor --json`, then run `codex-automation db doctor --json`
+and `codex-automation target list --json`. Future schema migrations should be
+exposed as explicit `codex-automation db migrate` commands.

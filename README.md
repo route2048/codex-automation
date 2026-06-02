@@ -1,47 +1,177 @@
 # codex-automation
 
-Local-first control plane for Codex automation workflows.
+`codex-automation` is a local-first Rust CLI for setting up and supervising
+Codex automation against one or more repositories.
 
-`codex-automation` helps an AI agent register a repository as an automation
-target, create target-local state, dispatch focused worker prompts, sync result
-JSON, manage approval gates, and report progress through operator-friendly JSON.
+This is an unofficial project. It is not affiliated with, endorsed by, or
+sponsored by OpenAI.
 
-The public core is target-agnostic. Project-specific automation lives in local
-target configuration or private packs.
+The app keeps human-facing configuration in a thin Codex App workspace, while
+durable runtime state lives in a local SQLite database under the OS application
+data directory. Target repositories stay clean during setup.
 
-## Current Checkout
+## Install
 
-This working checkout also contains an existing private legacy target:
-
-- `apps/route2048/`: live route2048 control-plane pack and state
-- `.worktrees/route2048/`: ignored worker checkout used by that legacy pack
-
-Before adding another target, ask Codex to inspect the current target registry:
+Build or install the binary from a source checkout:
 
 ```bash
-PYTHONPATH=src python3 -m codex_automation targets --json
+cargo install --path crates/codex-automation-cli --locked
+codex-automation doctor --json
 ```
 
-If `route2048` appears under `targets.legacy`, this checkout already has a
-working route2048 automation surface. The next question should be whether the
-operator wants to add another target.
+During development, run it from the workspace:
 
-## Public Core
+```bash
+cargo run --quiet -p codex-automation-cli --bin codex-automation -- doctor --json
+```
 
-- target-local state under `.codex-automation/`
-- generated config, policy, lanes, skills, and controller handoff prompt
-- read-only discovery, test-run, maintenance, legacy revalidation, and release
-  planning workorders
-- worker registry plus plan-only or detached Codex CLI runner state
-- result JSON validation, sanitization, queue sync, and follow-up planning
-- approval packages and a human decision inbox for risky or blocked work
-- progress JSONL, compact operator JSON, and live runner truth summaries
-- profile-gated dirty worktree classification and optional explicit auto-commit
-- parity import/evaluation for replacing a bespoke automation control plane
+## Layout
+
+For normal use, keep the source checkout, control workspace, app state, and
+target repos separate:
+
+```text
+codex-automation-src/          # source checkout for this project
+codex-automation/              # thin Codex App control workspace
+target-repo/                   # product or OSS repository being automated
+OS app data/codex-automation/  # SQLite, worktrees, logs, artifacts
+```
+
+The generated control workspace looks like this:
+
+```text
+codex-automation/
+├── AGENTS.md
+├── README.md
+├── codex-automation.toml
+├── workers/
+│   └── repo-discovery.toml
+├── targets/
+│   └── <target-id>.toml
+└── reports/
+```
+
+## Bootstrap
+
+Initialize a control workspace and register a target:
+
+```bash
+codex-automation workspace init ./codex-automation
+codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
+codex-automation worker add my-app --from-file ./codex-automation/workers/repo-discovery.toml
+codex-automation target pack my-app --json
+codex-automation heartbeat run my-app --json
+codex-automation db doctor --json
+codex-automation target status my-app --json
+```
+
+For agent-first setup from a local path or Git URL:
+
+```bash
+python3 scripts/setup.py <target-path-or-git-url> --workspace ./codex-automation --profile balanced
+```
+
+The setup script clones or resolves the target, runs doctor checks, initializes
+or reuses the thin control workspace, registers the target in SQLite, and prints
+handoff information for the supervising agent.
+
+## Result Recording
+
+Workers should report through the CLI instead of writing control-plane state by
+hand:
+
+```bash
+codex-automation result submit my-app \
+  --workorder-id <id> \
+  --status fixed \
+  --summary "Applied the focused fix." \
+  --next-action no_action
+```
+
+Existing JSON result artifacts can be imported:
+
+```bash
+codex-automation result submit my-app --from-file result.json
+codex-automation result list my-app --json
+```
+
+## Control Loop
+
+Register a worker definition from the control workspace:
+
+```bash
+codex-automation worker add my-app --from-file ./codex-automation/workers/repo-discovery.toml
+codex-automation worker list my-app --json
+```
+
+Worker TOML defines role, skills, allowed workorder kinds, sandbox, approval
+policy, autonomy profile, concurrency, and operating instructions.
+
+Create and inspect workorders:
+
+```bash
+codex-automation workorder create my-app \
+  --id inspect-1 \
+  --kind repo_discovery \
+  --title "Inspect target repository" \
+  --payload-json '{"scope":"read_only"}'
+codex-automation workorder list my-app --json
+```
+
+Run one control-plane step:
+
+```bash
+codex-automation target pack my-app --json
+codex-automation heartbeat run my-app --json
+```
+
+Plan a runner handoff, optionally execute it, and record approvals:
+
+```bash
+codex-automation heartbeat run my-app --json
+CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 codex-automation heartbeat run my-app --execute --json
+codex-automation runner refresh my-app --json
+codex-automation runner list my-app --json
+codex-automation runner status my-app <runner-id> --json
+codex-automation approval request my-app --workorder-id inspect-1 --reason "Needs operator decision" --json
+codex-automation approval record my-app approval-inspect-1 --decision approved --message "Approved" --json
+```
+
+Heartbeat creates runner packages under the OS app-state artifacts directory.
+Each package contains `prompt.md`, `result.schema.json`, and `command.json`.
+`--execute` starts `codex exec` only when
+`CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1` is present and the selected worker
+has available concurrency. The launcher does not pass a model override; Codex
+uses the local user configuration. `runner refresh` tracks PID state and can
+ingest a worker's final JSON result.
+
+## Current Core
+
+- Rust binary CLI with no Python runtime requirement for normal operation
+- OS-specific app state directory with `CODEX_AUTOMATION_HOME` override
+- SQLite schema for workspaces, targets, workers, workorders, results, events,
+  loop runs, runner packages, and approvals
+- thin Codex App control workspace generation
+- target registration without modifying the target repo
+- workspace-local worker TOML definitions
+- worker add/list/status
+- workorder creation/list/status
+- target pack generation
+- one-step loop planning and heartbeat orchestration
+- runner package generation, worker concurrency enforcement, gated Codex exec
+  launch, refresh, list, and status
+- approval request/list/record
+- transactional result submission and listing
+- setup skill and agent-first setup script
+- allowlisted public export for publishing from a private maintainer checkout
+
+Upcoming control-plane work should build on the SQLite boundary: skill pack
+export/install, richer workorder generation, and app update flows should become
+first-class CLI operations instead of target-local files.
 
 ## Setup Skill
 
-The setup skill is distributed in this repository at:
+The setup skill lives at:
 
 ```text
 skills/codex-automation-setup/
@@ -61,63 +191,18 @@ After restart, ask:
 Use codex-automation-setup for this repository.
 ```
 
-The skill first runs `targets --json`. If an existing target such as route2048
-is already active, it reports that and asks whether another target should be
-enabled before it writes new setup state.
-
-## Quick Smoke
+## Test
 
 ```bash
-python3 -m pytest
-PYTHONPATH=src python3 -m codex_automation doctor --json
-PYTHONPATH=src python3 -m codex_automation targets --json
-PYTHONPATH=src python3 -m codex_automation init tests/fixtures/simple-server
-PYTHONPATH=src python3 -m codex_automation run-once tests/fixtures/simple-server --json
-PYTHONPATH=src python3 -m codex_automation status tests/fixtures/simple-server --json
+cargo test --workspace
 ```
 
-Fixture smoke matrix:
+Build and inspect a sanitized public tree:
 
 ```bash
-python3 scripts/run_target_smoke.py \
-  --fixture simple-server \
-  --fixture node-package \
-  --fixture docs-repo \
-  --fixture monorepo-lite \
-  --profile observe
+python3 scripts/build_public_export.py --output .public-export/codex-automation --overwrite
+python3 scripts/build_public_export.py --output .public-export/codex-automation --check-only
 ```
 
-## Publication Boundary
-
-Do not publish live state or private packs directly. Public release artifacts
-should include only the files listed in `MANIFEST.public.json`. In this checkout,
-`apps/route2048/`, `.worktrees/`, `.archive/`, `.mirrors/`, notification state,
-worker state, queue files, and real workorders are private runtime data.
-
-Build a sanitized tree with:
-
-```bash
-python3 scripts/build_public_export.py --output .public-export/codex-automation
-```
-
-Review the export before creating a public GitHub repository.
-
-## Local Commands
-
-```bash
-PYTHONPATH=src python3 -m codex_automation workers <target> --json
-PYTHONPATH=src python3 -m codex_automation dispatch-worker <target> --json
-PYTHONPATH=src python3 -m codex_automation refresh-runners <target> --json
-PYTHONPATH=src python3 -m codex_automation approvals <target> --json
-PYTHONPATH=src python3 -m codex_automation prepare-worktree <target> --json
-PYTHONPATH=src python3 -m codex_automation import-automation <target> <existing-automation-root> --json
-PYTHONPATH=src python3 -m codex_automation evaluate-parity <target> --json
-PYTHONPATH=src python3 -m codex_automation plan-legacy <target> --json
-PYTHONPATH=src python3 -m codex_automation plan-release <target> --json
-PYTHONPATH=src python3 -m codex_automation auto-commit <target> --dry-run --json
-PYTHONPATH=src python3 -m codex_automation run-once <target> --progress-jsonl --operator-json --json
-```
-
-`dispatch-worker` defaults to a safe plan-only mode. Add `--execute` only when
-the supervising agent is ready to start a detached Codex CLI worker. The command
-never passes model overrides; it uses the local Codex configuration.
+Do not publish private runtime state directly. Public release artifacts should
+include only the files listed in `MANIFEST.public.json`.

@@ -6,27 +6,33 @@
     "CONTRIBUTING.md",
     "SECURITY.md",
     "MANIFEST.public.json",
-    "pyproject.toml",
+    ".gitignore",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
     "docs",
-    "scripts",
+    "scripts/setup.py",
+    "scripts/build_public_export.py",
     "skills",
-    "src",
-    "tests"
+    "tests/fixtures"
   ],
   "exclude_names": [
-    "__pycache__",
-    ".pytest_cache"
+    "__pycache__"
   ],
   "exclude_suffixes": [
     ".pyc"
   ],
+  "forbidden_content_patterns": [
+    "/Users/takatoshi",
+    "route2048.com",
+    "takatoshi0911/route2048-security-snapshot",
+    "github-security"
+  ],
   "private_paths": [
-    "apps",
     "reports",
     ".archive",
-    ".mirrors",
-    ".worktrees",
     ".public-export",
+    "target",
     "codex-automation.json"
   ]
 }

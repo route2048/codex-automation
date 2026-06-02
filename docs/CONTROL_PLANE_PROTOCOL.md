@@ -1,107 +1,71 @@
 # Control Plane Protocol
 
-The control plane coordinates work through files in `.codex-automation/`.
+The control plane is coordinated by the CLI and SQLite database.
 
-For source-editing workers, the controller should prepare an isolated Git
-worktree under `.codex-automation/worktrees/default` before dispatching edit
-work. The target canonical checkout remains the operator-facing checkout.
+## State Owners
 
-Worker dispatch state lives under `.codex-automation/workers/registry.json`.
-The runner states are:
+- Thin control workspace: human-facing config and reports.
+- SQLite app database: workspaces, targets, workers, workorders, results,
+  approvals, loop runs, runner package records, and events.
+- OS app data: worktrees, logs, artifacts, and backups.
+- Target repo: product source only.
 
-- `runner_reserved`: a worker prompt has been written and result is expected.
-- `planned`: `dispatch-worker` wrote detached runner metadata but did not start Codex.
-- `running`: a detached Codex CLI process was started.
-- `runner_started_without_session`: the runner process exists but no Codex session id has been confirmed yet.
-- `waiting_for_result`: queue and worker registry are waiting for result JSON.
-- `completed`: a known dispatch wrote a valid result and was synced.
-- `result_only_completed`: a valid result existed even though no dispatch was registered.
-- `runner_lost_before_result`: a detached runner exited before writing result JSON.
+Do not place queue state, worker registries, runner logs, or worktrees in the
+target repo during normal operation.
 
-Result JSON is the highest-priority completion signal. During sync, result text
-is sanitized before it is written back to workorders or queue summaries.
-`refresh-runners` mirrors process/result evidence into the runner metadata and
-worker registry, while `sync_results` remains the only path that consumes result
-JSON into queue/workorder state.
+## Workspace
 
-`run-once` is a bounded control loop, not a strict one-action state machine. It
-may refresh runners, sync results, create follow-ups, perform an explicit
-profile-gated auto-commit, and reserve worker prompts in the same heartbeat.
-The loop stops before long-running worker execution and is governed by
-`max_management_actions`, `max_worker_dispatches`, and
-`max_discovery_dispatches`.
+Create the control workspace with:
 
-`--progress-jsonl` writes phase events to stderr. `--operator-json` adds a
-human-oriented message and inbox summary while preserving machine-readable
-queue, worker, approval, dirty, and release state.
+```bash
+codex-automation workspace init <control-workspace>
+```
 
-Worker summaries distinguish live runner processes from reusable/stale worker
-records. Operator surfaces should not describe a planned or reusable worker as
-running unless `running_worker_processes` proves a live process.
+This writes `README.md`, `AGENTS.md`, `codex-automation.toml`, `workers/`,
+`targets/`, and `reports/`. It also records the workspace in SQLite.
 
-Approval packages live under `.codex-automation/approvals/`. A worker result
-with `approval_required`, or a `safe_fix_candidate` under a profile that cannot
-edit source, creates a needs-user approval package and inbox queue item. The
-controller may record an explicit decision with `record-approval`; silence,
-email, and generated summaries are not approvals.
+## Target
 
-Imported legacy findings are converted into read-only `legacy_revalidation`
-workorders by `plan-legacy` or a heartbeat after `import-automation`. These
-workorders must not edit target source files.
+Register a target with:
 
-Release planning is separate from product maintenance. `plan-release` creates
-an approval-gated `release_staging` workorder only when Git evidence shows
-`develop` can advance `staging`. Production release remains outside automatic
-execution.
+```bash
+codex-automation target add <id> --repo <repo-path> --workspace <control-workspace>
+codex-automation target pack <id> --json
+```
 
-Dirty target files can be classified with `auto-commit --dry-run`. A real
-auto-commit requires an editable autonomy profile or `run-once
---allow-auto-commit`, uses explicit pathspecs, skips generated/dependency
-state, blocks secret/runtime-looking files, and records deploy/dependency/infra
-paths as execution gates rather than execution approval.
-
-Completed same-day discovery does not block another discovery round forever.
-The controller may create bounded `r2`, `r3`, ... discovery workorders when no
-same-day discovery is active and the configured daily round limit allows it.
-
-When replacing an existing control plane, import it first and run parity
-evaluation. Replacement is not ready while `evaluate-parity` reports missing
-worker runner, worker registry, approval package, legacy revalidation, or
-release lane capabilities that the target depends on.
-
-## Queue Item
-
-Queue items are JSONL records with:
-
-- `id`
-- `kind`
-- `status`
-- `title`
-- `workorder_path`
-- `result_path`
-- `created_at`
-- `updated_at`
-
-## Workorder
-
-Workorders are JSON files under `.codex-automation/workorders/`. A worker must
-write exactly one result JSON to the path named in `result_path`.
+The CLI writes `targets/<id>.toml` for humans and records the target row in
+SQLite. `target pack` scans the repository and writes generated context under
+OS app data `artifacts/targets/<id>/`. The target repo is not modified.
 
 ## Result
 
-Result files must include:
+Worker result submission is the primary completion signal:
 
-- `workorder_id`
-- `status`
-- `summary`
-- `next_action`
+```bash
+codex-automation result submit <target-id> \
+  --workorder-id <workorder-id> \
+  --status fixed \
+  --summary "..." \
+  --next-action no_action
+```
 
-The controller maps result statuses into queue states and records the synced result on
-the matching workorder.
+The CLI validates target existence, required fields, and known result statuses,
+then records a single SQLite transaction:
 
-Current result statuses:
+- upsert the workorder summary state
+- insert the result submission
+- append an event
+
+JSON result files are import/export artifacts:
+
+```bash
+codex-automation result submit <target-id> --from-file result.json
+```
+
+## Current Result Statuses
 
 - `approval_required`
+- `blocked`
 - `discovery_no_findings`
 - `discovery_findings`
 - `safe_fix_candidate`
@@ -114,3 +78,117 @@ Current result statuses:
 - `staging_deploy_blocked`
 - `staging_deployed`
 - `stale_or_invalid`
+
+Statuses that require human judgment map to `needs_user`. Successful statuses
+map to `completed`. Everything else is retained as a submitted or failed
+workorder state until the controller decides the next action.
+
+## Worker
+
+Workers are editable role definitions, not processes. Keep worker TOML in the
+thin control workspace:
+
+```text
+workers/repo-discovery.toml
+```
+
+Load or update a worker with:
+
+```bash
+codex-automation worker add <target-id> --from-file workers/repo-discovery.toml
+codex-automation worker list <target-id> --json
+codex-automation worker status <target-id> repo-discovery --json
+```
+
+Required fields live under `[worker]`: `id`, `name`, `description`, `skills`,
+`allowed_workorder_kinds`, `sandbox`, `approval_policy`, `autonomy_profile`,
+and `max_concurrency`. `instructions` and `[config]` are optional extension
+points.
+
+Runner dispatch with `--worker` validates that the worker allows the selected
+workorder kind before creating a runner package.
+
+## Workorder
+
+Create workorders through the CLI:
+
+```bash
+codex-automation workorder create <target-id> \
+  --id <workorder-id> \
+  --kind repo_discovery \
+  --title "Inspect target repository" \
+  --payload-json '{"scope":"read_only"}'
+```
+
+Inspect workorders with:
+
+```bash
+codex-automation workorder list <target-id> --json
+codex-automation workorder status <target-id> <workorder-id> --json
+```
+
+## Loop
+
+`loop run` performs one bounded control-plane step:
+
+```bash
+codex-automation loop run <target-id> --json
+```
+
+If a queued workorder exists, it is marked `ready_for_worker`. If the target is
+idle, the loop creates a read-only `repo_discovery` workorder. Detached worker
+execution is not started by this command.
+
+## Heartbeat
+
+`heartbeat run` is the normal orchestration entrypoint:
+
+```bash
+codex-automation heartbeat run <target-id> --json
+CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 codex-automation heartbeat run <target-id> --execute --json
+```
+
+The heartbeat refreshes runner state, regenerates the target pack, advances one
+loop step, selects a compatible worker for ready work, and creates a runner
+package. With `--execute`, it also starts the runner after checking the
+execution gate and worker concurrency.
+
+## Runner
+
+Runner dispatch creates a package for a Codex worker:
+
+```bash
+codex-automation runner dispatch <target-id> --workorder-id <workorder-id> --worker <worker-id> --json
+CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 \
+  codex-automation runner dispatch <target-id> --workorder-id <workorder-id> --worker <worker-id> --execute --json
+codex-automation runner refresh <target-id> --json
+codex-automation runner list <target-id> --json
+codex-automation runner status <target-id> <runner-id> --json
+```
+
+The package is stored under OS app data `artifacts/runners/` and contains:
+
+- `prompt.md`: the worker prompt, boundaries, workorder payload, and result
+  contract
+- `result.schema.json`: the final JSON result schema for `codex exec`
+- `command.json`: the machine-readable runner metadata stored in SQLite
+
+`--execute` is gated by `CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1`. When
+enabled, the launcher starts `codex exec` with the generated prompt on stdin,
+captures stdout/stderr logs, writes the final message to the package directory,
+and stores the PID in SQLite. It never passes `--model` or
+`model_reasoning_effort`.
+
+Workers should submit results with `codex-automation result submit`. If their
+sandbox prevents that, the final response can be the schema-matching JSON
+result; `runner refresh` ingests it into the normal result table.
+
+## Approval
+
+Approval packages are recorded in SQLite:
+
+```bash
+codex-automation approval request <target-id> --workorder-id <workorder-id> --reason "..."
+codex-automation approval list <target-id> --json
+codex-automation approval record <target-id> <approval-id> --decision approved --message "..."
+```

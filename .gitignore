@@ -1,10 +1,7 @@
-.archive/
-.mirrors/
-.worktrees/
 .public-export/
-.codex-automation/
+.archive/
+target/
 targets/
-apps/route2048/workers/runs/
-.pytest_cache/
+reports/
 **/__pycache__/
 *.pyc

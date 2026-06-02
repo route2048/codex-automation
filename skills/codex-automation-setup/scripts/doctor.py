@@ -1,32 +1,49 @@
 #!/usr/bin/env python3
-"""Run codex-automation setup doctor checks."""
+"""Run codex-automation Rust CLI doctor checks."""
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
-import os
 from pathlib import Path
 
 
-def source_env() -> dict[str, str]:
-    """Return an environment that can import the local source tree."""
-    repo_root = Path(__file__).resolve().parents[3]
-    src_path = str(repo_root / "src")
-    env = os.environ.copy()
-    current = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = src_path if current is None else f"{src_path}{os.pathsep}{current}"
-    return env
+def automation_command(repo: Path, *args: str) -> list[str]:
+    """Build a command for the local Rust automation binary."""
+    configured = os.environ.get("CODEX_AUTOMATION_BIN")
+    if configured:
+        return [configured, *args]
+    for candidate in [
+        repo / "target" / "release" / "codex-automation",
+        repo / "target" / "debug" / "codex-automation",
+    ]:
+        if candidate.is_file():
+            return [str(candidate), *args]
+    cargo = shutil.which("cargo")
+    if cargo:
+        return [
+            cargo,
+            "run",
+            "--quiet",
+            "-p",
+            "codex-automation-cli",
+            "--bin",
+            "codex-automation",
+            "--",
+            *args,
+        ]
+    installed = shutil.which("codex-automation")
+    if installed:
+        return [installed, *args]
+    raise RuntimeError("codex-automation binary is unavailable; install Rust/Cargo or set CODEX_AUTOMATION_BIN")
 
 
 def main() -> int:
     """Run the package doctor command from a checked-out source tree."""
-    completed = subprocess.run(
-        [sys.executable, "-m", "codex_automation", "doctor"],
-        check=False,
-        env=source_env(),
-        text=True,
-    )
+    repo_root = Path(__file__).resolve().parents[3]
+    completed = subprocess.run(automation_command(repo_root, "doctor", "--json"), check=False, text=True)
     return completed.returncode
 
 
