@@ -11,6 +11,25 @@ import sys
 from pathlib import Path
 
 
+def resolve_repo_root() -> Path:
+    """Find the codex-automation source checkout for installed skill helpers."""
+    candidates: list[Path] = []
+    configured_repo = os.environ.get("CODEX_AUTOMATION_REPO")
+    if configured_repo:
+        candidates.append(Path(configured_repo).expanduser())
+    cwd = Path.cwd()
+    candidates.extend([cwd, *cwd.parents])
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if (resolved / "Cargo.toml").is_file() and (
+            resolved / "crates" / "codex-automation-cli"
+        ).is_dir():
+            return resolved
+    raise RuntimeError(
+        "codex-automation source checkout not found; run from the source repo or set CODEX_AUTOMATION_REPO"
+    )
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse update wrapper arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -52,7 +71,7 @@ def automation_command(repo: Path, *args: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     """Validate the app state and print target status."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = resolve_repo_root()
     subprocess.run(automation_command(repo_root, "doctor", "--json"), check=True)
     subprocess.run(automation_command(repo_root, "db", "doctor", "--json"), check=True)
     target_list = ["target", "list", "--json"]

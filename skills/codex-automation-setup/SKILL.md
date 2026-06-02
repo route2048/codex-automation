@@ -18,6 +18,9 @@ repository to `codex-automation`.
 3. Prefer an installed `codex-automation` binary. If it is unavailable, run the
    source-tree binary with:
    `cargo run --quiet -p codex-automation-cli --bin codex-automation -- <command>`.
+   When using this installed skill outside the source checkout, set
+   `CODEX_AUTOMATION_REPO=<path-to-codex-automation-source>` before running
+   helper scripts.
 4. Run the doctor command:
    `codex-automation doctor --json`.
 5. Run the app database check:
