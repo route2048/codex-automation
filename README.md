@@ -51,7 +51,10 @@ codex-automation/
 ├── README.md
 ├── codex-automation.toml
 ├── workers/
-│   └── repo-discovery.toml
+│   ├── control-plane.toml
+│   ├── repo-maintainer.toml
+│   ├── ops-analyst.toml
+│   └── release-manager.toml
 ├── targets/
 │   └── <target-id>.toml
 └── reports/
@@ -71,16 +74,18 @@ codex-automation init <target-path-or-git-url> --workspace ./codex-automation --
 
 The init command installs or checks the setup skill, clones or resolves the
 target, runs doctor checks, initializes or reuses the thin control workspace,
-registers the target in SQLite, loads the default worker, generates a target
-pack, runs the first heartbeat, and prints handoff information for the
-supervising agent.
+registers the target in SQLite, loads the default runnable workers, generates
+a target pack, runs the first heartbeat, and prints handoff information for
+the supervising agent.
 
 Manual bootstrap uses the same primitives:
 
 ```bash
 codex-automation workspace init ./codex-automation
 codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-discovery.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/release-manager.toml
 codex-automation target pack my-app --json
 codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
@@ -112,12 +117,14 @@ codex-automation result list my-app --json
 Register a worker definition from the control workspace:
 
 ```bash
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-discovery.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
 codex-automation worker list my-app --json
 ```
 
 Worker TOML defines role, skills, allowed workorder kinds, sandbox, approval
-policy, autonomy profile, concurrency, and operating instructions.
+policy, autonomy profile, concurrency, and `custom_instructions`. The
+orchestration instructions live beside them in `workers/control-plane.toml`;
+target-specific instructions live in `targets/<target-id>.toml`.
 
 Create and inspect workorders:
 
@@ -128,6 +135,7 @@ codex-automation workorder create my-app \
   --title "Inspect target repository" \
   --payload-json '{"scope":"read_only"}'
 codex-automation workorder list my-app --json
+codex-automation prompt render my-app --workorder-id inspect-1 --worker repo-maintainer --json
 ```
 
 Run one control-plane step:

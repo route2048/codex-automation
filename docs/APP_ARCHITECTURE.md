@@ -22,7 +22,10 @@ codex-automation/
 ├── README.md
 ├── codex-automation.toml
 ├── workers/
-│   └── repo-discovery.toml
+│   ├── control-plane.toml
+│   ├── repo-maintainer.toml
+│   ├── ops-analyst.toml
+│   └── release-manager.toml
 ├── targets/
 │   └── <target-id>.toml
 └── reports/
@@ -103,9 +106,12 @@ codex-automation workspace init ~/workspace/codex-automation
 codex-automation paths --workspace ~/workspace/codex-automation --json
 codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation
 codex-automation target pack my-app --json
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-discovery.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/release-manager.toml
 codex-automation db doctor --json
 codex-automation heartbeat run my-app --json
+codex-automation prompt render my-app --workorder-id demo --worker repo-maintainer --json
 CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 codex-automation heartbeat run my-app --execute --json
 codex-automation runner refresh my-app --json
 codex-automation result submit my-app --workorder-id demo --status fixed --summary "..." --next-action no_action

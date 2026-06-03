@@ -41,15 +41,17 @@ Manual target updates can use the lower-level commands:
 codex-automation workspace init ./codex-automation
 codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
 codex-automation target pack my-app --json
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-discovery.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ./codex-automation/workers/release-manager.toml
 codex-automation paths --workspace ./codex-automation --json
 codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
 ```
 
 The init command initializes or reuses the thin control workspace, registers
-the target in SQLite, writes `targets/<id>.toml`, loads the default worker,
-generates a target pack, installs the setup skill if needed, and keeps
+the target in SQLite, writes `targets/<id>.toml`, loads the default runnable
+workers, generates a target pack, installs the setup skill if needed, and keeps
 worktrees, logs, and DB state in the OS app data directory.
 
 Record worker results through the CLI:

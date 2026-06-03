@@ -11,6 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
+const DEFAULT_RUNNER_WORKERS: &[&str] = &[
+    "repo-maintainer.toml",
+    "ops-analyst.toml",
+    "release-manager.toml",
+];
+
 #[derive(Debug, Parser)]
 #[command(name = "codex-automation")]
 #[command(about = "Local-first Codex automation control app")]
@@ -61,6 +67,10 @@ enum Command {
     Worker {
         #[command(subcommand)]
         command: WorkerCommand,
+    },
+    Prompt {
+        #[command(subcommand)]
+        command: PromptCommand,
     },
     Loop {
         #[command(subcommand)]
@@ -298,6 +308,20 @@ struct WorkerStatusArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum PromptCommand {
+    Render(PromptRenderArgs),
+}
+
+#[derive(Debug, Args)]
+struct PromptRenderArgs {
+    target_id: String,
+    #[arg(long)]
+    workorder_id: String,
+    #[arg(long)]
+    worker: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
 enum LoopCommand {
     Run(LoopRunArgs),
 }
@@ -521,6 +545,17 @@ fn run(command: Command) -> Result<Value> {
                 control::get_worker(&conn, &args.target_id, &args.worker_id)
             }
         },
+        Command::Prompt { command } => match command {
+            PromptCommand::Render(args) => {
+                let conn = storage::connect()?;
+                control::render_prompt_for_workorder(
+                    &conn,
+                    &args.target_id,
+                    &args.workorder_id,
+                    args.worker.as_deref(),
+                )
+            }
+        },
         Command::Loop { command } => match command {
             LoopCommand::Run(args) => {
                 let conn = storage::connect()?;
@@ -650,18 +685,25 @@ fn run_init(args: InitArgs) -> Result<Value> {
         &target_path,
         &args.profile,
     )?;
-    let default_worker = control_workspace
-        .join("workers")
-        .join("repo-discovery.toml");
-    if !default_worker.is_file() {
-        bail!(
-            "default worker definition is missing: {}",
-            default_worker.to_string_lossy()
-        );
-    }
-    let worker_payload = worker_payload_from_file(&default_worker)?;
     let mut conn = storage::connect()?;
-    let worker_registration = control::add_worker(&conn, &resolved_target_id, worker_payload)?;
+    let mut worker_registrations = Vec::new();
+    let mut worker_config_paths = Vec::new();
+    for worker_file in DEFAULT_RUNNER_WORKERS {
+        let worker_path = control_workspace.join("workers").join(worker_file);
+        if !worker_path.is_file() {
+            bail!(
+                "default worker definition is missing: {}",
+                worker_path.to_string_lossy()
+            );
+        }
+        let worker_payload = worker_payload_from_file(&worker_path)?;
+        worker_config_paths.push(worker_path.to_string_lossy().to_string());
+        worker_registrations.push(control::add_worker(
+            &conn,
+            &resolved_target_id,
+            worker_payload,
+        )?);
+    }
     let target_pack = control::generate_target_pack(&conn, &resolved_target_id)?;
     let heartbeat = control::run_heartbeat(&mut conn, &resolved_target_id, false, false, 1)?;
     let target_status = workspace::target_status(&resolved_target_id)?;
@@ -683,7 +725,7 @@ fn run_init(args: InitArgs) -> Result<Value> {
         "workspace_action": workspace_action,
         "workspace": workspace_payload,
         "target_registration": target_payload,
-        "worker_registration": worker_registration,
+        "worker_registrations": worker_registrations,
         "target_pack": target_pack,
         "heartbeat": heartbeat,
         "target_status": target_status,
@@ -693,7 +735,7 @@ fn run_init(args: InitArgs) -> Result<Value> {
             "control_workspace": control_workspace.to_string_lossy(),
             "app_state": app_state,
             "target_config_path": target_config_path,
-            "worker_config_path": default_worker.to_string_lossy(),
+            "worker_config_paths": worker_config_paths,
             "next_prompt": "Open the control workspace in Codex App. Inspect the heartbeat output and runner package before enabling execution.",
         },
     }))

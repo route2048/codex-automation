@@ -34,8 +34,10 @@ repository to `codex-automation`.
    `codex-automation workspace init <control-workspace> --json`.
 9. Register the target repo:
    `codex-automation target add <id> --repo <target> --workspace <control-workspace> --profile balanced --json`.
-10. Load the default worker definition:
-   `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-discovery.toml --json`.
+10. Load the default runnable worker definitions:
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-maintainer.toml --json`.
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
 11. Generate repository context:
    `codex-automation target pack <id> --json`.
 12. Run the first heartbeat:
@@ -51,7 +53,7 @@ repository to `codex-automation`.
 17. Re-inspect paths after setup:
     `codex-automation paths --workspace <control-workspace> --json`.
 18. Open the thin control workspace in Codex App and continue from `README.md`,
-    `AGENTS.md`, and `targets/<id>.toml`.
+    `AGENTS.md`, `workers/control-plane.toml`, and `targets/<id>.toml`.
 
 ## Boundaries
 

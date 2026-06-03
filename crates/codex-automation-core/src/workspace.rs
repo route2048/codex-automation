@@ -9,8 +9,24 @@ use std::path::{Path, PathBuf};
 const WORKSPACE_CONFIG: &str = "codex-automation.toml";
 const CONTROL_WORKSPACE_README: &str = include_str!("../templates/control-workspace/README.md");
 const CONTROL_WORKSPACE_AGENTS: &str = include_str!("../templates/control-workspace/AGENTS.md");
-const REPO_DISCOVERY_WORKER: &str =
-    include_str!("../templates/control-workspace/workers/repo-discovery.toml");
+const DEFAULT_WORKER_TEMPLATES: &[(&str, &str)] = &[
+    (
+        "control-plane.toml",
+        include_str!("../templates/control-workspace/workers/control-plane.toml"),
+    ),
+    (
+        "repo-maintainer.toml",
+        include_str!("../templates/control-workspace/workers/repo-maintainer.toml"),
+    ),
+    (
+        "ops-analyst.toml",
+        include_str!("../templates/control-workspace/workers/ops-analyst.toml"),
+    ),
+    (
+        "release-manager.toml",
+        include_str!("../templates/control-workspace/workers/release-manager.toml"),
+    ),
+];
 
 fn toml_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
@@ -152,10 +168,9 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
         &workspace_readme(workspace_name),
     )?;
     write_text_if_missing(&workspace.join("AGENTS.md"), CONTROL_WORKSPACE_AGENTS)?;
-    write_text_if_missing(
-        &workspace.join("workers").join("repo-discovery.toml"),
-        REPO_DISCOVERY_WORKER,
-    )?;
+    for (file_name, text) in DEFAULT_WORKER_TEMPLATES {
+        write_text_if_missing(&workspace.join("workers").join(file_name), text)?;
+    }
     let now = now_iso();
     let conn = connect()?;
     conn.execute(
@@ -268,6 +283,10 @@ fn target_config_text(
         format!("workspace_id = {}", toml_quote(workspace_id)),
         format!("repo_path = {}", toml_quote(&display_path(repo_path))),
         format!("profile = {}", toml_quote(profile)),
+        "custom_instructions = \"\"\"".to_owned(),
+        "Follow the target repository AGENTS.md files and keep work scoped to the active workorder.".to_owned(),
+        "Record completion through `codex-automation result submit`; do not edit app-state by hand.".to_owned(),
+        "\"\"\"".to_owned(),
         String::new(),
         "[app_state]".to_owned(),
         format!("root = {}", toml_quote(&display_path(&dirs.state_root))),

@@ -21,8 +21,10 @@ to bring a target repository under automation.
    `codex-automation workspace init <control-workspace> --json`.
 9. Register the target repo without writing runtime state into it:
    `codex-automation target add <id> --repo <target-repo> --workspace <control-workspace> --json`.
-10. Load the default worker definition:
-   `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-discovery.toml --json`.
+10. Load the default runnable worker definitions:
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-maintainer.toml --json`.
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
 11. Generate repository context with:
     `codex-automation target pack <id> --json`.
 12. Start the first bounded control-plane heartbeat with:
@@ -32,7 +34,7 @@ to bring a target repository under automation.
 14. Inspect runner packages with:
     `codex-automation runner list <id> --json`.
 15. Open the control workspace in Codex App. Continue from `README.md`,
-   `AGENTS.md`, and `targets/<id>.toml`.
+   `AGENTS.md`, `workers/control-plane.toml`, and `targets/<id>.toml`.
 16. Record worker results through:
    `codex-automation result submit <id> ... --json`.
 17. Start a detached worker only when explicitly allowed:
@@ -41,6 +43,8 @@ to bring a target repository under automation.
     `codex-automation runner refresh <id> --json`.
 19. Use `result submit --from-file result.json` only when a worker has already
     produced a result artifact.
+20. Use `codex-automation prompt render <id> --workorder-id <workorder> --worker <worker-id> --json`
+    to verify custom instructions before execution.
 
 For a one-command bootstrap from a local path or Git URL:
 
