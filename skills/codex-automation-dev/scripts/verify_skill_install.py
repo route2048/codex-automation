@@ -107,7 +107,6 @@ def verify(args: argparse.Namespace) -> dict[str, Any]:
             "agents/openai.yaml",
             "scripts/verify_clean_install.py",
             "scripts/verify_docker_install.sh",
-            "scripts/verify_setup_clean_room.py",
             "scripts/verify_skill_install.py",
         ],
     }

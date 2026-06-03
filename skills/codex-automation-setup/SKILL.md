@@ -87,17 +87,3 @@ For app updates, pull or upgrade the installed `codex-automation` source, run
 `codex-automation doctor --json`, then run `codex-automation db doctor --json`
 and `codex-automation target list --json`. Future schema migrations should be
 exposed as explicit `codex-automation db migrate` commands.
-
-## Reset / Clean-Room Testing
-
-For disposable setup tests, set `CODEX_AUTOMATION_HOME` to a temporary state
-directory and use:
-
-```bash
-codex-automation state reset --workspace <control-workspace> --include-workspace --dry-run --json
-codex-automation state reset --workspace <control-workspace> --include-workspace --yes --json
-```
-
-Never use reset against the default OS app-state location unless the user
-explicitly asks for destructive cleanup and the command includes
-`--allow-default-home`.

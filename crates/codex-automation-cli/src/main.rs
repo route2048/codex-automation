@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use codex_automation_core::app_dirs::{ensure_app_dirs, paths_summary, reset_state};
+use codex_automation_core::app_dirs::{ensure_app_dirs, paths_summary};
 use codex_automation_core::control;
 use codex_automation_core::storage;
 use codex_automation_core::workspace;
@@ -22,10 +22,6 @@ struct Cli {
 enum Command {
     Doctor,
     Paths(PathsArgs),
-    State {
-        #[command(subcommand)]
-        command: StateCommand,
-    },
     Db {
         #[command(subcommand)]
         command: DbCommand,
@@ -76,25 +72,6 @@ enum Command {
 struct PathsArgs {
     #[arg(long)]
     workspace: Option<PathBuf>,
-}
-
-#[derive(Debug, Subcommand)]
-enum StateCommand {
-    Reset(StateResetArgs),
-}
-
-#[derive(Debug, Args)]
-struct StateResetArgs {
-    #[arg(long)]
-    workspace: Option<PathBuf>,
-    #[arg(long)]
-    include_workspace: bool,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    yes: bool,
-    #[arg(long)]
-    allow_default_home: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -365,15 +342,6 @@ fn run(command: Command) -> Result<Value> {
             let workspace = args.workspace.as_deref();
             paths_summary(workspace)
         }
-        Command::State { command } => match command {
-            StateCommand::Reset(args) => reset_state(
-                args.workspace.as_deref(),
-                args.include_workspace,
-                args.dry_run,
-                args.yes,
-                args.allow_default_home,
-            ),
-        },
         Command::Db { command } => match command {
             DbCommand::Doctor => storage::db_doctor(),
             DbCommand::Migrate => storage::db_migrate(),

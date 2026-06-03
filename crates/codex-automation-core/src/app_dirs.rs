@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -138,83 +137,5 @@ pub fn paths_summary(workspace: Option<&Path>) -> Result<Value> {
             "backups": path_json(&dirs.backups),
         },
         "control_workspace": workspace_payload,
-    }))
-}
-
-fn delete_path(path: &Path) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect {}", display_path(path)))?;
-    if metadata.is_dir() {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("failed to remove {}", display_path(path)))?;
-    } else {
-        fs::remove_file(path)
-            .with_context(|| format!("failed to remove {}", display_path(path)))?;
-    }
-    Ok(true)
-}
-
-pub fn reset_state(
-    workspace: Option<&Path>,
-    include_workspace: bool,
-    dry_run: bool,
-    yes: bool,
-    allow_default_home: bool,
-) -> Result<Value> {
-    if !dry_run && !yes {
-        bail!("state reset is destructive; pass --dry-run to inspect or --yes to delete");
-    }
-    let env_home_is_set = env::var_os("CODEX_AUTOMATION_HOME").is_some();
-    if !dry_run && !env_home_is_set && !allow_default_home {
-        bail!("refusing to delete the default OS app state without CODEX_AUTOMATION_HOME; set CODEX_AUTOMATION_HOME for tests or pass --allow-default-home intentionally");
-    }
-    let dirs = app_dirs()?;
-    let mut targets = vec![json!({
-        "kind": "app_state",
-        "path": display_path(&dirs.state_root),
-        "exists": dirs.state_root.exists(),
-        "action": if dry_run { "would_delete" } else { "delete" },
-    })];
-    if include_workspace {
-        let workspace = workspace.context("--workspace is required with --include-workspace")?;
-        let config_path = workspace.join("codex-automation.toml");
-        if workspace.exists() && !config_path.is_file() {
-            bail!(
-                "refusing to delete workspace without codex-automation.toml: {}",
-                display_path(workspace)
-            );
-        }
-        targets.push(json!({
-            "kind": "control_workspace",
-            "path": display_path(workspace),
-            "exists": workspace.exists(),
-            "action": if dry_run { "would_delete" } else { "delete" },
-        }));
-    }
-    let deleted = if dry_run {
-        Vec::new()
-    } else {
-        let mut deleted = Vec::new();
-        if delete_path(&dirs.state_root)? {
-            deleted.push(display_path(&dirs.state_root));
-        }
-        if include_workspace {
-            let workspace =
-                workspace.context("--workspace is required with --include-workspace")?;
-            if delete_path(workspace)? {
-                deleted.push(display_path(workspace));
-            }
-        }
-        deleted
-    };
-    Ok(json!({
-        "status": if dry_run { "planned" } else { "reset" },
-        "dry_run": dry_run,
-        "env_home_required_for_delete": !allow_default_home,
-        "targets": targets,
-        "deleted": deleted,
     }))
 }
