@@ -26,10 +26,18 @@ GitHub repository.
 
 ## Updating a Target
 
-Keep the source checkout separate from the thin Codex App workspace:
+Keep the source checkout separate from the thin Codex App workspace. The binary
+is the user-facing app entrypoint:
 
 ```bash
 cargo install --path crates/codex-automation-cli --locked
+codex-automation skill install codex-automation-setup --json
+codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
+```
+
+Manual target updates can use the lower-level commands:
+
+```bash
 codex-automation workspace init ./codex-automation
 codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
 codex-automation target pack my-app --json
@@ -39,16 +47,10 @@ codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
 ```
 
-For a new local or cloned target, use the agent-first installer:
-
-```bash
-python3 scripts/setup.py <target-path-or-git-url> --workspace ./codex-automation --profile balanced
-```
-
-The setup script initializes or reuses the thin control workspace, registers the
-target in SQLite, writes `targets/<id>.toml`, loads the default worker,
-generates a target pack, and keeps worktrees, logs, and DB state in the OS app
-data directory.
+The init command initializes or reuses the thin control workspace, registers
+the target in SQLite, writes `targets/<id>.toml`, loads the default worker,
+generates a target pack, installs the setup skill if needed, and keeps
+worktrees, logs, and DB state in the OS app data directory.
 
 Record worker results through the CLI:
 

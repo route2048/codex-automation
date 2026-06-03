@@ -125,7 +125,6 @@ pub fn paths_summary(workspace: Option<&Path>) -> Result<Value> {
         "current_dir": display_path(&env::current_dir()?),
         "env": {
             "CODEX_AUTOMATION_HOME": env_home.as_ref().map(|path| display_path(path)),
-            "CODEX_AUTOMATION_REPO": env::var_os("CODEX_AUTOMATION_REPO").map(|value| value.to_string_lossy().into_owned()),
             "CODEX_AUTOMATION_BIN": env::var_os("CODEX_AUTOMATION_BIN").map(|value| value.to_string_lossy().into_owned()),
         },
         "app_state": {

@@ -13,14 +13,13 @@ repository to `codex-automation`.
 ## Workflow
 
 1. Confirm the target repository path or Git URL from the user request.
-2. Ensure the `codex-automation` source is present locally, cloning or pulling
-   only when explicitly needed by the task.
-3. Prefer an installed `codex-automation` binary. If it is unavailable, run the
-   source-tree binary with:
-   `cargo run --quiet -p codex-automation-cli --bin codex-automation -- <command>`.
-   When using this installed skill outside the source checkout, set
-   `CODEX_AUTOMATION_REPO=<path-to-codex-automation-source>` before running
-   helper scripts.
+2. Ensure the `codex-automation` binary is installed and available on `PATH`.
+   When testing an unpublished build, set `CODEX_AUTOMATION_BIN=<path-to-binary>`.
+3. Install or refresh this skill from the embedded binary assets:
+   `codex-automation skill install codex-automation-setup --json`.
+   If it reports `needs_overwrite`, preserve local edits unless the user wants
+   the packaged skill version:
+   `codex-automation skill install codex-automation-setup --overwrite --json`.
 4. Run the doctor command:
    `codex-automation doctor --json`.
 5. Run the app database check:
@@ -28,7 +27,7 @@ repository to `codex-automation`.
 6. Inspect the resolved state and control-workspace paths:
    `codex-automation paths --json`.
 7. For a one-command agent-first install, run:
-   `python3 scripts/setup.py <target-path-or-git-url> --workspace <control-workspace> --profile balanced`.
+   `codex-automation init <target-path-or-git-url> --workspace <control-workspace> --profile balanced --json`.
    Use `--profile observe`, `suggest`, `aggressive`, or `release` only when the
    user or target policy calls for that autonomy level.
 8. Manual setup path:
@@ -74,16 +73,18 @@ repository to `codex-automation`.
 When the user provides a Git URL instead of a local path, prefer:
 
 ```bash
-python3 scripts/setup.py <git-url> --workspace <control-workspace> --clone-dir targets/
+codex-automation init <git-url> --workspace <control-workspace> --clone-dir <checkout-dir> --json
 ```
 
-The script clones the target or fast-forwards an existing checkout, runs doctor
-and database checks, initializes or reuses the control workspace, registers the
-target, and prints handoff details.
+The init command clones the target or fast-forwards an existing checkout, runs
+doctor and database checks, installs this skill if needed, initializes or reuses
+the control workspace, registers the target, and prints handoff details.
 
 ## Update Flow
 
-For app updates, pull or upgrade the installed `codex-automation` source, run
-`codex-automation doctor --json`, then run `codex-automation db doctor --json`
-and `codex-automation target list --json`. Future schema migrations should be
-exposed as explicit `codex-automation db migrate` commands.
+For app updates, upgrade or reinstall the `codex-automation` binary, run
+`codex-automation skill install codex-automation-setup --overwrite --json` when
+the setup workflow should be refreshed, then run `codex-automation doctor --json`,
+`codex-automation db doctor --json`, and `codex-automation target list --json`.
+Future schema migrations should be exposed as explicit `codex-automation db
+migrate` commands.

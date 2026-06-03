@@ -12,14 +12,17 @@ data directory. Target repositories stay clean during setup.
 
 ## Install
 
-Build or install the binary from a source checkout:
+Install the `codex-automation` binary, then let it write the bundled setup
+skill into Codex:
 
 ```bash
 cargo install --path crates/codex-automation-cli --locked
 codex-automation doctor --json
+codex-automation skill install codex-automation-setup --json
 ```
 
-During development, run it from the workspace:
+Published builds can use the same commands after the binary is installed from a
+release artifact. During development, run it from the workspace:
 
 ```bash
 cargo run --quiet -p codex-automation-cli --bin codex-automation -- doctor --json
@@ -27,15 +30,18 @@ cargo run --quiet -p codex-automation-cli --bin codex-automation -- doctor --jso
 
 ## Layout
 
-For normal use, keep the source checkout, control workspace, app state, and
-target repos separate:
+For normal use, keep the installed binary, control workspace, app state, and
+target repos separate. The control workspace can live in any directory the user
+wants Codex App to open:
 
 ```text
-codex-automation-src/          # source checkout for this project
 codex-automation/              # thin Codex App control workspace
 target-repo/                   # product or OSS repository being automated
 OS app data/codex-automation/  # SQLite, worktrees, logs, artifacts
 ```
+
+Maintainers may also have a separate `codex-automation-src/` source checkout,
+but end users do not need it after installing the binary.
 
 The generated control workspace looks like this:
 
@@ -53,7 +59,19 @@ codex-automation/
 
 ## Bootstrap
 
-Initialize a control workspace and register a target:
+Initialize a control workspace and register a target in one command:
+
+```bash
+codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
+```
+
+The init command installs or checks the setup skill, clones or resolves the
+target, runs doctor checks, initializes or reuses the thin control workspace,
+registers the target in SQLite, loads the default worker, generates a target
+pack, runs the first heartbeat, and prints handoff information for the
+supervising agent.
+
+Manual bootstrap uses the same primitives:
 
 ```bash
 codex-automation workspace init ./codex-automation
@@ -64,16 +82,6 @@ codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
 codex-automation target status my-app --json
 ```
-
-For agent-first setup from a local path or Git URL:
-
-```bash
-python3 scripts/setup.py <target-path-or-git-url> --workspace ./codex-automation --profile balanced
-```
-
-The setup script clones or resolves the target, runs doctor checks, initializes
-or reuses the thin control workspace, registers the target in SQLite, and prints
-handoff information for the supervising agent.
 
 ## Result Recording
 
@@ -163,11 +171,12 @@ ingest a worker's final JSON result.
 - approval request/list/record
 - transactional result submission and listing
 - `paths --json` for inspecting control-workspace and app-state locations
-- setup skill and agent-first setup script
+- embedded setup skill installation
+- agent-first `init` command
 
-Upcoming control-plane work should build on the SQLite boundary: skill pack
-export/install, richer workorder generation, and app update flows should become
-first-class CLI operations instead of target-local files.
+Upcoming control-plane work should build on the SQLite boundary: richer
+workorder generation and app update flows should remain first-class CLI
+operations instead of target-local files.
 
 ## Setup Skill
 
@@ -178,11 +187,11 @@ skills/codex-automation-setup/
 ```
 
 Codex does not automatically load skills from a cloned repository. Install the
-skill into `$CODEX_HOME/skills` with the built-in `skill-installer`, then
-restart Codex:
+skill into `$CODEX_HOME/skills` from the `codex-automation` binary, then restart
+Codex:
 
-```text
-Install the codex-automation-setup skill from github.com/<owner>/codex-automation at skills/codex-automation-setup.
+```bash
+codex-automation skill install codex-automation-setup --json
 ```
 
 After restart, ask:

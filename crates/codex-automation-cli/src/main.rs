@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+mod embedded_skill;
+
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use codex_automation_core::app_dirs::{ensure_app_dirs, paths_summary};
 use codex_automation_core::control;
@@ -6,7 +8,8 @@ use codex_automation_core::storage;
 use codex_automation_core::workspace;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 
 #[derive(Debug, Parser)]
 #[command(name = "codex-automation")]
@@ -20,6 +23,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    Init(InitArgs),
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
     Doctor,
     Paths(PathsArgs),
     Db {
@@ -66,6 +74,51 @@ enum Command {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    target: String,
+    #[arg(long, default_value = "codex-automation")]
+    workspace: PathBuf,
+    #[arg(long, default_value = "targets")]
+    clone_dir: PathBuf,
+    #[arg(long)]
+    target_id: Option<String>,
+    #[arg(long, default_value = "balanced")]
+    profile: String,
+    #[arg(long)]
+    overwrite_workspace: bool,
+    #[arg(long)]
+    skip_skill_install: bool,
+    #[arg(long)]
+    overwrite_skill: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommand {
+    Install(SkillInstallArgs),
+    Status(SkillStatusArgs),
+}
+
+#[derive(Debug, Args)]
+struct SkillInstallArgs {
+    #[arg(default_value = embedded_skill::SETUP_SKILL_NAME)]
+    skill: String,
+    #[arg(long)]
+    codex_home: Option<PathBuf>,
+    #[arg(long)]
+    overwrite: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillStatusArgs {
+    #[arg(default_value = embedded_skill::SETUP_SKILL_NAME)]
+    skill: String,
+    #[arg(long)]
+    codex_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -334,6 +387,18 @@ fn main() -> Result<()> {
 
 fn run(command: Command) -> Result<Value> {
     match command {
+        Command::Init(args) => run_init(args),
+        Command::Skill { command } => match command {
+            SkillCommand::Install(args) => embedded_skill::install_setup_skill(
+                &args.skill,
+                args.codex_home.as_deref(),
+                args.overwrite,
+                args.dry_run,
+            ),
+            SkillCommand::Status(args) => {
+                embedded_skill::setup_skill_status(&args.skill, args.codex_home.as_deref())
+            }
+        },
         Command::Doctor => {
             let dirs = ensure_app_dirs()?;
             Ok(json!({"status": "ok", "app_state": dirs.as_json()}))
@@ -354,7 +419,7 @@ fn run(command: Command) -> Result<Value> {
                 Ok(json!({
                     "status": "ok",
                     "update_mode": "check_only",
-                    "message": "Pull or reinstall the source checkout, then run codex-automation db migrate.",
+                    "message": "Upgrade or reinstall the codex-automation binary, then run codex-automation db migrate.",
                 }))
             }
         },
@@ -525,6 +590,220 @@ fn run(command: Command) -> Result<Value> {
             }
         },
     }
+}
+
+fn run_init(args: InitArgs) -> Result<Value> {
+    let control_workspace = expand_path(&args.workspace)?;
+    let clone_dir = expand_path(&args.clone_dir)?;
+    let target_record = resolve_target_arg(&args.target, &clone_dir)?;
+    let target_path = PathBuf::from(
+        target_record
+            .get("path")
+            .and_then(Value::as_str)
+            .context("resolved target path is missing")?,
+    );
+    let resolved_target_id = if let Some(target_id) = args.target_id {
+        target_id
+    } else if is_git_url(&args.target) {
+        workspace::slugify_id(&repo_name_from_url(&args.target)?)
+    } else {
+        let name = target_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("target path must have a directory name")?;
+        workspace::slugify_id(name)
+    };
+
+    let skill_install = if args.skip_skill_install {
+        json!({
+            "status": "skipped",
+            "skill": embedded_skill::SETUP_SKILL_NAME,
+            "reason": "--skip-skill-install was set",
+        })
+    } else {
+        embedded_skill::install_setup_skill(
+            embedded_skill::SETUP_SKILL_NAME,
+            None,
+            args.overwrite_skill,
+            false,
+        )?
+    };
+    let doctor_dirs = ensure_app_dirs()?;
+    let doctor = json!({"status": "ok", "app_state": doctor_dirs.as_json()});
+    let db = storage::db_doctor()?;
+
+    let workspace_config = control_workspace.join("codex-automation.toml");
+    let (workspace_action, workspace_payload) = if workspace_config.exists()
+        && !args.overwrite_workspace
+    {
+        ("reused", workspace::workspace_status(&control_workspace)?)
+    } else {
+        (
+            "initialized",
+            workspace::initialize_workspace(&control_workspace, None, args.overwrite_workspace)?,
+        )
+    };
+
+    let target_payload = workspace::add_target(
+        &control_workspace,
+        &resolved_target_id,
+        &target_path,
+        &args.profile,
+    )?;
+    let default_worker = control_workspace
+        .join("workers")
+        .join("repo-discovery.toml");
+    if !default_worker.is_file() {
+        bail!(
+            "default worker definition is missing: {}",
+            default_worker.to_string_lossy()
+        );
+    }
+    let worker_payload = worker_payload_from_file(&default_worker)?;
+    let mut conn = storage::connect()?;
+    let worker_registration = control::add_worker(&conn, &resolved_target_id, worker_payload)?;
+    let target_pack = control::generate_target_pack(&conn, &resolved_target_id)?;
+    let heartbeat = control::run_heartbeat(&mut conn, &resolved_target_id, false, false, 1)?;
+    let target_status = workspace::target_status(&resolved_target_id)?;
+    let paths = paths_summary(Some(&control_workspace))?;
+    let targets = workspace::list_targets(Some(&control_workspace))?;
+    let app_state = paths.get("app_state").cloned().unwrap_or(Value::Null);
+    let target_config_path = target_payload
+        .get("target_config_path")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    Ok(json!({
+        "status": "ready_for_handoff",
+        "target": target_record,
+        "target_id": resolved_target_id,
+        "skill_install": skill_install,
+        "doctor": doctor,
+        "db": db,
+        "workspace_action": workspace_action,
+        "workspace": workspace_payload,
+        "target_registration": target_payload,
+        "worker_registration": worker_registration,
+        "target_pack": target_pack,
+        "heartbeat": heartbeat,
+        "target_status": target_status,
+        "paths": paths,
+        "targets": targets,
+        "handoff": {
+            "control_workspace": control_workspace.to_string_lossy(),
+            "app_state": app_state,
+            "target_config_path": target_config_path,
+            "worker_config_path": default_worker.to_string_lossy(),
+            "next_prompt": "Open the control workspace in Codex App. Inspect the heartbeat output and runner package before enabling execution.",
+        },
+    }))
+}
+
+fn is_git_url(value: &str) -> bool {
+    value.contains("://") || value.starts_with("git@")
+}
+
+fn repo_name_from_url(url: &str) -> Result<String> {
+    let trimmed = url.trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let Some(name) = without_git.rsplit(['/', ':']).next() else {
+        bail!("cannot derive repository name from URL: {url}");
+    };
+    if name.is_empty() {
+        bail!("cannot derive repository name from URL: {url}");
+    }
+    Ok(name.to_owned())
+}
+
+fn resolve_target_arg(target: &str, clone_dir: &Path) -> Result<Value> {
+    if is_git_url(target) {
+        return clone_or_pull(target, clone_dir);
+    }
+    let path = expand_path(Path::new(target))?;
+    if !path.is_dir() {
+        bail!(
+            "target repository does not exist: {}",
+            path.to_string_lossy()
+        );
+    }
+    Ok(json!({
+        "kind": "local_path",
+        "action": "resolved",
+        "path": path.to_string_lossy(),
+    }))
+}
+
+fn clone_or_pull(url: &str, clone_dir: &Path) -> Result<Value> {
+    fs::create_dir_all(clone_dir)
+        .with_context(|| format!("failed to create {}", clone_dir.to_string_lossy()))?;
+    let destination = clone_dir.join(repo_name_from_url(url)?);
+    if destination.exists() {
+        if !destination.join(".git").is_dir() {
+            bail!(
+                "checkout path exists but is not a Git repo: {}",
+                destination.to_string_lossy()
+            );
+        }
+        let command = run_process("git", &["pull", "--ff-only"], &destination)?;
+        return Ok(json!({
+            "kind": "git_url",
+            "action": "pulled",
+            "url": url,
+            "path": destination.to_string_lossy(),
+            "command": command,
+        }));
+    }
+    let destination_text = destination.to_string_lossy().into_owned();
+    let command = run_process("git", &["clone", url, &destination_text], clone_dir)?;
+    Ok(json!({
+        "kind": "git_url",
+        "action": "cloned",
+        "url": url,
+        "path": destination.to_string_lossy(),
+        "command": command,
+    }))
+}
+
+fn run_process(program: &str, args: &[&str], cwd: &Path) -> Result<Value> {
+    let output = ProcessCommand::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .with_context(|| format!("failed to run {program}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        bail!(
+            "command failed: {} {} (cwd: {})\nstdout: {}\nstderr: {}",
+            program,
+            args.join(" "),
+            cwd.to_string_lossy(),
+            stdout,
+            stderr
+        );
+    }
+    Ok(json!({
+        "program": program,
+        "args": args,
+        "cwd": cwd.to_string_lossy(),
+        "status": output.status.code().unwrap_or(0),
+        "stdout": stdout,
+        "stderr": stderr,
+    }))
+}
+
+fn expand_path(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    let expanded = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME").context("HOME is required for ~ expansion")?;
+        let suffix = raw.strip_prefix("~/").unwrap_or("");
+        PathBuf::from(home).join(suffix)
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Ok(expanded.canonicalize().unwrap_or(expanded))
 }
 
 fn ensure_runner_execution_enabled() -> Result<()> {

@@ -5,11 +5,13 @@
 ## Directory Roles
 
 ```text
-codex-automation-src/          # source checkout for this project
 codex-automation/              # thin Codex App control workspace
 target-repo/                   # product or OSS repository being automated
 OS app data/codex-automation/  # SQLite, worktrees, logs, artifacts, backups
 ```
+
+The source checkout is a maintainer concern. Installed users only need the
+binary, a control workspace, target repositories, and app-managed state.
 
 The control workspace exists so a human and Codex App have a clean project to
 open. It should contain only human-facing config and reports:
@@ -82,6 +84,13 @@ This lets the CLI validate required fields, status values, target existence,
 and state transitions inside one transaction.
 
 ## Bootstrap
+
+```bash
+codex-automation skill install codex-automation-setup --json
+codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation --profile balanced --json
+```
+
+Manual bootstrap uses the same lower-level commands:
 
 ```bash
 codex-automation workspace init ~/workspace/codex-automation
