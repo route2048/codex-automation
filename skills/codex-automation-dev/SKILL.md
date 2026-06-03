@@ -20,10 +20,12 @@ itself. This is the maintainer/developer companion to
    `python3 skills/codex-automation-dev/scripts/verify_clean_install.py --repo <repo> --json`.
 4. Verify local skill installation:
    `python3 skills/codex-automation-dev/scripts/verify_skill_install.py --repo <repo> --install-setup-skill --install-dev-skill --overwrite --json`.
-5. Run Docker clean install only when the user explicitly wants disposable
+5. Run the setup clean-room loop:
+   `python3 skills/codex-automation-dev/scripts/verify_setup_clean_room.py --repo <repo> --cycles 2 --json`.
+6. Run Docker clean install only when the user explicitly wants disposable
    Linux verification and Docker is available:
    `bash skills/codex-automation-dev/scripts/verify_docker_install.sh <repo>`.
-6. Keep target-specific smoke checks out of this public skill. If a maintainer
+7. Keep target-specific smoke checks out of this public skill. If a maintainer
    needs project-specific validation, record it in a private report or a
    private skill that is not included in the public export.
 
@@ -45,4 +47,6 @@ itself. This is the maintainer/developer companion to
 - Clean local install reaches `ready_for_handoff`.
 - Docker clean install reaches `ready_for_handoff` when Docker is run.
 - Installed setup skill helper scripts run from outside the source checkout.
+- Clean-room setup/reset cycles can recreate control workspace and app state
+  from nothing.
 - Fixture dry-run reaches `runner_planned` without dispatching real work.

@@ -51,6 +51,24 @@ backups/
 `CODEX_AUTOMATION_HOME` overrides this location for tests and advanced local
 development.
 
+Use `codex-automation paths --json` to inspect the resolved app-state paths.
+When a control workspace is available, include it to see both sides of the app:
+
+```bash
+codex-automation paths --workspace ~/workspace/codex-automation --json
+```
+
+Disposable tests can reset only their temporary state and generated control
+workspace:
+
+```bash
+CODEX_AUTOMATION_HOME=/tmp/codex-automation-state \
+  codex-automation state reset --workspace /tmp/codex-automation --include-workspace --yes --json
+```
+
+Destructive reset refuses the default OS app-state location unless
+`--allow-default-home` is provided intentionally.
+
 ## SQLite Boundary
 
 SQLite is the source of truth for:
@@ -78,6 +96,7 @@ and state transitions inside one transaction.
 
 ```bash
 codex-automation workspace init ~/workspace/codex-automation
+codex-automation paths --workspace ~/workspace/codex-automation --json
 codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation
 codex-automation target pack my-app --json
 codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-discovery.toml

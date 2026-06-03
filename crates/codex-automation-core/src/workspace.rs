@@ -163,6 +163,9 @@ fn workspace_config_text(
         format!("root = {}", toml_quote(&display_path(&dirs.state_root))),
         format!("database = {}", toml_quote(&display_path(&dirs.database))),
         format!("worktrees = {}", toml_quote(&display_path(&dirs.worktrees))),
+        format!("logs = {}", toml_quote(&display_path(&dirs.logs))),
+        format!("artifacts = {}", toml_quote(&display_path(&dirs.artifacts))),
+        format!("backups = {}", toml_quote(&display_path(&dirs.backups))),
         String::new(),
     ]
     .join("\n"))
@@ -323,11 +326,14 @@ fn target_config_text(
         format!("profile = {}", toml_quote(profile)),
         String::new(),
         "[app_state]".to_owned(),
+        format!("root = {}", toml_quote(&display_path(&dirs.state_root))),
         format!("database = {}", toml_quote(&display_path(&dirs.database))),
         format!(
             "worktree_path = {}",
             toml_quote(&display_path(worktree_path))
         ),
+        format!("logs = {}", toml_quote(&display_path(&dirs.logs))),
+        format!("artifacts = {}", toml_quote(&display_path(&dirs.artifacts))),
         String::new(),
     ]
     .join("\n"))

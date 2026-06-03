@@ -204,6 +204,11 @@ def setup_target(
         cwd=repo,
         env=env,
     )
+    paths = run_json_command(
+        automation_command(repo, "paths", "--workspace", str(control_workspace), "--json"),
+        cwd=repo,
+        env=env,
+    )
     targets = run_json_command(
         automation_command(repo, "target", "list", "--workspace", str(control_workspace), "--json"),
         cwd=repo,
@@ -223,9 +228,11 @@ def setup_target(
         "target_pack": target_pack,
         "heartbeat": heartbeat,
         "target_status": target_status,
+        "paths": paths,
         "targets": targets,
         "handoff": {
             "control_workspace": str(control_workspace),
+            "app_state": paths["app_state"],
             "target_config_path": target_payload["target_config_path"],
             "worker_config_path": str(default_worker),
             "next_prompt": "Open the control workspace in Codex App. Inspect the heartbeat output and runner package before enabling execution.",

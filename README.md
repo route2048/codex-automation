@@ -162,6 +162,8 @@ ingest a worker's final JSON result.
   launch, refresh, list, and status
 - approval request/list/record
 - transactional result submission and listing
+- `paths --json` for inspecting control-workspace and app-state locations
+- guarded `state reset` for disposable clean-room setup tests
 - setup skill and agent-first setup script
 
 Upcoming control-plane work should build on the SQLite boundary: skill pack
@@ -188,6 +190,15 @@ After restart, ask:
 
 ```text
 Use codex-automation-setup for this repository.
+```
+
+For disposable setup tests, point app state at a temporary directory and reset
+only that temporary state:
+
+```bash
+CODEX_AUTOMATION_HOME=/tmp/codex-automation-state codex-automation paths --json
+CODEX_AUTOMATION_HOME=/tmp/codex-automation-state codex-automation state reset --workspace /tmp/codex-automation --include-workspace --dry-run --json
+CODEX_AUTOMATION_HOME=/tmp/codex-automation-state codex-automation state reset --workspace /tmp/codex-automation --include-workspace --yes --json
 ```
 
 ## Test

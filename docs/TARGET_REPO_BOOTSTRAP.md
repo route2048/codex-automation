@@ -33,6 +33,7 @@ The target repository is not modified by `workspace init` or `target add`.
 
 ```bash
 codex-automation workspace init ~/workspace/codex-automation
+codex-automation paths --workspace ~/workspace/codex-automation --json
 codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation
 codex-automation target pack my-app --json
 codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-discovery.toml

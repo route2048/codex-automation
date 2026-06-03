@@ -25,29 +25,33 @@ repository to `codex-automation`.
    `codex-automation doctor --json`.
 5. Run the app database check:
    `codex-automation db doctor --json`.
-6. For a one-command agent-first install, run:
+6. Inspect the resolved state and control-workspace paths:
+   `codex-automation paths --json`.
+7. For a one-command agent-first install, run:
    `python3 scripts/setup.py <target-path-or-git-url> --workspace <control-workspace> --profile balanced`.
    Use `--profile observe`, `suggest`, `aggressive`, or `release` only when the
    user or target policy calls for that autonomy level.
-7. Manual setup path:
+8. Manual setup path:
    `codex-automation workspace init <control-workspace> --json`.
-8. Register the target repo:
+9. Register the target repo:
    `codex-automation target add <id> --repo <target> --workspace <control-workspace> --profile balanced --json`.
-9. Load the default worker definition:
+10. Load the default worker definition:
    `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-discovery.toml --json`.
-10. Generate repository context:
+11. Generate repository context:
    `codex-automation target pack <id> --json`.
-11. Run the first heartbeat:
+12. Run the first heartbeat:
    `codex-automation heartbeat run <id> --json`.
-12. Inspect the registered target:
+13. Inspect the registered target:
    `codex-automation target status <id> --json`.
-13. Record worker results with:
+14. Record worker results with:
     `codex-automation result submit <id> --workorder-id <workorder> --status fixed --summary "..." --next-action no_action --json`.
-14. Start detached execution only when explicitly requested:
+15. Start detached execution only when explicitly requested:
     `CODEX_AUTOMATION_ENABLE_RUNNER_EXECUTION=1 codex-automation heartbeat run <id> --execute --json`.
-15. Refresh runner state with:
+16. Refresh runner state with:
     `codex-automation runner refresh <id> --json`.
-16. Open the thin control workspace in Codex App and continue from `README.md`,
+17. Re-inspect paths after setup:
+    `codex-automation paths --workspace <control-workspace> --json`.
+18. Open the thin control workspace in Codex App and continue from `README.md`,
     `AGENTS.md`, and `targets/<id>.toml`.
 
 ## Boundaries
@@ -83,3 +87,17 @@ For app updates, pull or upgrade the installed `codex-automation` source, run
 `codex-automation doctor --json`, then run `codex-automation db doctor --json`
 and `codex-automation target list --json`. Future schema migrations should be
 exposed as explicit `codex-automation db migrate` commands.
+
+## Reset / Clean-Room Testing
+
+For disposable setup tests, set `CODEX_AUTOMATION_HOME` to a temporary state
+directory and use:
+
+```bash
+codex-automation state reset --workspace <control-workspace> --include-workspace --dry-run --json
+codex-automation state reset --workspace <control-workspace> --include-workspace --yes --json
+```
+
+Never use reset against the default OS app-state location unless the user
+explicitly asks for destructive cleanup and the command includes
+`--allow-default-home`.

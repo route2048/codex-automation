@@ -80,6 +80,29 @@ fn cli_registers_target_and_records_result() {
         .join("repo-discovery.toml")
         .is_file());
     assert!(!workspace.join("worktrees").exists());
+    let workspace_config =
+        std::fs::read_to_string(workspace.join("codex-automation.toml")).expect("workspace config");
+    assert!(workspace_config.contains("[app_state]"));
+    assert!(workspace_config.contains("database = "));
+    assert!(workspace_config.contains("worktrees = "));
+    assert!(workspace_config.contains("logs = "));
+    assert!(workspace_config.contains("artifacts = "));
+    assert!(workspace_config.contains("backups = "));
+
+    let paths = run_json(
+        &[
+            "paths",
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    assert_eq!(paths["status"], "ok");
+    assert_eq!(
+        paths["app_state"]["state_root"]["path"],
+        app_home.to_str().expect("app home")
+    );
+    assert_eq!(paths["control_workspace"]["config"]["exists"], true);
 
     let target_payload = run_json(
         &[
@@ -99,6 +122,11 @@ fn cli_registers_target_and_records_result() {
     assert_eq!(target_payload["runtime_state_location"], "app_state");
     assert!(workspace.join("targets").join("demo.toml").is_file());
     assert!(!target.join(".codex-automation").exists());
+    let target_config = std::fs::read_to_string(workspace.join("targets").join("demo.toml"))
+        .expect("target config");
+    assert!(target_config.contains("root = "));
+    assert!(target_config.contains("logs = "));
+    assert!(target_config.contains("artifacts = "));
 
     let worker = run_json(
         &[
@@ -269,6 +297,74 @@ fn cli_registers_target_and_records_result() {
 
     let approvals = run_json(&["approval", "list", "demo"], &app_home);
     assert_eq!(approvals["approvals"][0]["decision"], "approved");
+}
+
+#[test]
+fn cli_state_reset_supports_safe_clean_room_cycles() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "observe",
+        ],
+        &app_home,
+    );
+    assert!(app_home.join("codex-automation.sqlite").is_file());
+    assert!(workspace.join("codex-automation.toml").is_file());
+
+    let dry_run = run_json(
+        &[
+            "state",
+            "reset",
+            "--dry-run",
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--include-workspace",
+        ],
+        &app_home,
+    );
+    assert_eq!(dry_run["status"], "planned");
+    assert_eq!(dry_run["targets"].as_array().expect("targets").len(), 2);
+    assert!(app_home.exists());
+    assert!(workspace.exists());
+
+    let reset = run_json(
+        &[
+            "state",
+            "reset",
+            "--yes",
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--include-workspace",
+        ],
+        &app_home,
+    );
+    assert_eq!(reset["status"], "reset");
+    assert!(!app_home.exists());
+    assert!(!workspace.exists());
+    assert!(target.exists());
+    assert!(!target.join(".codex-automation").exists());
 }
 
 #[test]
