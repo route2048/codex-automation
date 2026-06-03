@@ -30,6 +30,12 @@ codex-automation/
 
 Heavy runtime state does not belong there.
 
+Default control-workspace files are stored as normal source templates under
+`crates/codex-automation-core/templates/control-workspace/` and embedded into
+the binary with `include_str!`. This keeps the distributed binary
+self-contained while making worker definitions and generated workspace files
+easy to review in the source tree.
+
 ## App State
 
 Durable application state lives in the OS app data directory:

@@ -57,6 +57,10 @@ codex-automation/
 └── reports/
 ```
 
+Generated workspace defaults are maintained as normal source files under
+`crates/codex-automation-core/templates/control-workspace/` and embedded into
+the binary at build time.
+
 ## Bootstrap
 
 Initialize a control workspace and register a target in one command:
