@@ -71,3 +71,10 @@ The release workflow builds GitHub Release archives for macOS, Linux, and
 Windows, plus `codex-automation-setup-skill.tar.gz` and `install-skill.sh`.
 `scripts/install-skill.sh` installs the setup skill; `scripts/install.sh`
 installs only the binary runtime.
+
+After a release, validate the public update path with a temporary
+`CODEX_HOME`, the released setup skill, and:
+
+```bash
+python3 <temp-codex-home>/skills/codex-automation-setup/scripts/update.py --check --json
+```
