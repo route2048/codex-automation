@@ -140,5 +140,4 @@ install -m 0755 "$tmp_dir/pkg/codex-automation" "$INSTALL_DIR/codex-automation"
 
 echo "Installed codex-automation to ${INSTALL_DIR}/codex-automation"
 echo "Next:"
-echo "  codex-automation skill install codex-automation-setup --json"
-echo "  codex-automation init <target-repo> --workspace <control-workspace> --json"
+echo "  codex-automation doctor --json"

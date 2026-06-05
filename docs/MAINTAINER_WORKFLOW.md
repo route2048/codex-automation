@@ -6,8 +6,8 @@ public repository is built from an allowlisted export.
 ## Public Release Loop
 
 1. Develop the public Rust app under `crates/`, public `docs/`, `skills/`,
-   `.github/workflows/`, `scripts/install.sh`, `scripts/setup.py`, and fixture
-   data.
+   `.github/workflows/`, `scripts/install.sh`, `scripts/install-skill.sh`,
+   `scripts/setup.py`, and fixture data.
 2. Keep runtime state, generated app-state artifacts, reports, archives, and
    worker checkouts out of the public tree.
 3. Run the public test and export gates:
@@ -28,11 +28,10 @@ GitHub repository.
 ## Updating a Target
 
 Keep the source checkout separate from the thin Codex App workspace. The binary
-is the user-facing app entrypoint:
+is the runtime, while the setup skill is the user-facing entrypoint:
 
 ```bash
-cargo install --path crates/codex-automation-cli --locked
-codex-automation skill install codex-automation-setup --json
+curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
 codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
 ```
 
@@ -52,8 +51,8 @@ codex-automation db doctor --json
 
 The init command initializes or reuses the thin control workspace, registers
 the target in SQLite, writes `targets/<id>.toml`, loads the default runnable
-workers, generates a target pack, installs the setup skill if needed, and keeps
-worktrees, logs, and DB state in the OS app data directory.
+workers, generates a target pack, and keeps worktrees, logs, and DB state in
+the OS app data directory.
 
 Record worker results through the CLI:
 
@@ -69,5 +68,6 @@ codex-automation uninstall --remove-app-state --remove-skills --remove-control-w
 ```
 
 The release workflow builds GitHub Release archives for macOS, Linux, and
-Windows. `scripts/install.sh` installs released macOS/Linux archives into
-`~/.local/bin` unless another destination is provided.
+Windows, plus `codex-automation-setup-skill.tar.gz` and `install-skill.sh`.
+`scripts/install-skill.sh` installs the setup skill; `scripts/install.sh`
+installs only the binary runtime.
