@@ -6,7 +6,8 @@ public repository is built from an allowlisted export.
 ## Public Release Loop
 
 1. Develop the public Rust app under `crates/`, public `docs/`, `skills/`,
-   `scripts/setup.py`, and fixture data.
+   `.github/workflows/`, `scripts/install.sh`, `scripts/setup.py`, and fixture
+   data.
 2. Keep runtime state, generated app-state artifacts, reports, archives, and
    worker checkouts out of the public tree.
 3. Run the public test and export gates:
@@ -59,3 +60,14 @@ Record worker results through the CLI:
 ```bash
 codex-automation result submit <target-id> --workorder-id <id> --status fixed --summary "..." --next-action no_action
 ```
+
+Reset a local install during verification with:
+
+```bash
+codex-automation uninstall --workspace ./codex-automation --json
+codex-automation uninstall --remove-app-state --remove-skills --remove-control-workspace --workspace ./codex-automation --yes --json
+```
+
+The release workflow builds GitHub Release archives for macOS, Linux, and
+Windows. `scripts/install.sh` installs released macOS/Linux archives into
+`~/.local/bin` unless another destination is provided.
