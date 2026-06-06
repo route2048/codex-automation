@@ -32,8 +32,14 @@ is the runtime, while the setup skill is the user-facing entrypoint:
 
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
+codex-automation --version
+codex-automation target list --json
 codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
 ```
+
+Run `init` only for a new target registration. For an already registered target,
+refresh the setup skill and run `skills/codex-automation-setup/scripts/update.py`
+or `codex-automation update --check --json`.
 
 Manual target updates can use the lower-level commands:
 
@@ -51,8 +57,9 @@ codex-automation db doctor --json
 
 The init command initializes or reuses the thin control workspace, registers
 the target in SQLite, writes `targets/<id>.toml`, loads the default runnable
-workers, generates a target pack, and keeps worktrees, logs, and DB state in
-the OS app data directory.
+workers, generates a target pack, creates a Codex App handoff package, and
+keeps worktrees, logs, and DB state in the OS app data directory. It must not
+launch detached or headless Codex processes.
 
 Record worker results through the CLI:
 
