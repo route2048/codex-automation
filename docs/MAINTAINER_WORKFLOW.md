@@ -58,8 +58,9 @@ codex-automation db doctor --json
 The init command initializes or reuses the thin control workspace, registers
 the target in SQLite, writes `targets/<id>.toml`, loads the default runnable
 workers, generates a target pack, creates a Codex App handoff package, and
-keeps worktrees, logs, and DB state in the OS app data directory. It must not
-launch detached or headless Codex processes.
+keeps worktrees, logs, and DB state in the OS app data directory. Runner
+handoffs point workers at the shared target worktree, not the canonical target
+repo. It must not launch detached or headless Codex processes.
 
 Record worker results through the CLI:
 
