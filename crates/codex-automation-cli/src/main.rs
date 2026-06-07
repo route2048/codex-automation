@@ -83,7 +83,7 @@ enum Command {
 #[derive(Debug, Args)]
 struct InitArgs {
     target: String,
-    #[arg(long, default_value = "codex-automation")]
+    #[arg(long, default_value = "codex-automation-control")]
     workspace: PathBuf,
     #[arg(long, default_value = "targets")]
     clone_dir: PathBuf,
@@ -165,6 +165,7 @@ enum TargetCommand {
     List(TargetListArgs),
     Pack(TargetPackArgs),
     Status(TargetStatusArgs),
+    Integrate(TargetIntegrateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +193,13 @@ struct TargetPackArgs {
 #[derive(Debug, Args)]
 struct TargetStatusArgs {
     id: String,
+}
+
+#[derive(Debug, Args)]
+struct TargetIntegrateArgs {
+    id: String,
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -430,6 +438,10 @@ fn run(command: Command) -> Result<Value> {
                 control::generate_target_pack(&conn, &args.id)
             }
             TargetCommand::Status(args) => workspace::target_status(&args.id),
+            TargetCommand::Integrate(args) => {
+                let mut conn = storage::connect()?;
+                control::integrate_target(&mut conn, &args.id, args.dry_run)
+            }
         },
         Command::Heartbeat { command } => match command {
             HeartbeatCommand::Run(args) => {
@@ -611,6 +623,14 @@ fn run_update(args: UpdateArgs) -> Result<Value> {
         .ok()
         .map(|path| display_path(&path))
         .unwrap_or_else(|| "unknown".to_owned());
+    let control_plane_thread =
+        if let (Some(workspace), Some(target_id)) = (workspace_path, args.target_id.as_deref()) {
+            Some(control_plane_thread_handoff(
+                target_id, workspace, &binary, "update",
+            ))
+        } else {
+            None
+        };
     Ok(json!({
         "status": if args.check { "checked" } else { "updated" },
         "mode": if args.check { "check" } else { "apply" },
@@ -626,7 +646,103 @@ fn run_update(args: UpdateArgs) -> Result<Value> {
         "heartbeat": heartbeat,
         "runner_execution": "not_supported",
         "runner_handoff": "codex_app",
+        "handoff": {
+            "control_plane_thread": control_plane_thread,
+        },
     }))
+}
+
+fn control_plane_thread_handoff(
+    target_id: &str,
+    control_workspace: &Path,
+    binary_path: &str,
+    source: &str,
+) -> Value {
+    let control_workspace_path = display_path(control_workspace);
+    let resume_command = format!(
+        "{binary_path} update --workspace {control_workspace_path} --target-id {target_id} --check --json"
+    );
+    json!({
+        "status": "ready",
+        "source": source,
+        "target_id": target_id,
+        "control_workspace": control_workspace_path,
+        "requires_saved_project": true,
+        "saved_project": {
+            "required": true,
+            "path": control_workspace_path,
+            "registration_supported_by_cli": false,
+            "registration_supported_by_create_thread": false,
+            "reason": "Codex App create_thread requires an existing saved project for project targets.",
+            "if_missing": "Ask the user to add this exact control workspace path as a Codex App saved project, then rerun the resume_command. Do not create the thread in a parent workspace project.",
+        },
+        "codex_app_tool": "create_thread",
+        "codex_app_target": {
+            "type": "project",
+            "projectId": control_workspace_path,
+            "environment": {
+                "type": "local"
+            }
+        },
+        "project_identity": {
+            "expected_project_root": control_workspace_path,
+            "must_not_use_parent_workspace": true,
+            "reason": "control workspaces can supervise multiple targets and must run as their own Codex App project",
+        },
+        "suggested_title": "codex-automation control plane",
+        "initial_prompt": render_control_plane_thread_prompt(
+            target_id,
+            &control_workspace_path,
+            binary_path,
+        ),
+        "resume_command": resume_command,
+        "after_create": "The setup thread should report the new control-plane thread id and stop doing orchestration work itself."
+    })
+}
+
+fn render_control_plane_thread_prompt(
+    target_id: &str,
+    control_workspace: &str,
+    binary_path: &str,
+) -> String {
+    format!(
+        r#"You are the codex-automation control plane for this control workspace.
+
+Initial target: `{target_id}`
+
+Working directory: `{control_workspace}`
+
+Use this binary for all commands unless `codex-automation` resolves to the same install:
+
+`{binary_path}`
+
+Start with one bounded reconciliation pass:
+
+```bash
+pwd
+git rev-parse --show-toplevel
+{binary_path} db doctor --json
+{binary_path} paths --workspace . --json
+{binary_path} target status {target_id} --json
+{binary_path} runner list {target_id} --json
+{binary_path} result list {target_id} --json
+{binary_path} heartbeat run {target_id} --json
+```
+
+Control-plane duties:
+
+- First verify that `pwd` and `git rev-parse --show-toplevel` resolve to `{control_workspace}`. If this thread is running from a parent workspace project, stop and report the incorrect project root.
+- Treat this thread as the long-running supervisor for this control workspace. It may supervise multiple targets; `{target_id}` is only the initial target.
+- Read `AGENTS.md`, `README.md`, `workers/control-plane.toml`, and `targets/{target_id}.toml` before changing orchestration.
+- Do not edit the canonical target repository directly.
+- When a runner package is `handoff_ready`, create a Codex App worker thread in this control workspace project and send it the package `prompt.md` contents. The worker prompt tells the worker to open the package `working_directory` under `worktrees/<target-id>/`.
+- After a worker reports a result, run `runner refresh`, inspect `result list`, then run one bounded `heartbeat`.
+- Do not push, deploy, delete, migrate, or publish unless a workorder payload and approval gate explicitly grant that authority.
+- If the Codex App thread-creation tool is unavailable, stop and report that the control plane cannot launch worker threads automatically.
+
+Report the current target status, active workorder, runner package, and any worker thread ids you create.
+"#
+    )
 }
 
 fn run_uninstall(args: UninstallArgs) -> Result<Value> {
@@ -784,17 +900,11 @@ fn resolve_codex_home(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn app_state_marker_hits(path: &Path) -> Vec<String> {
-    [
-        "codex-automation.sqlite",
-        "worktrees",
-        "logs",
-        "artifacts",
-        "backups",
-    ]
-    .iter()
-    .filter(|marker| path.join(marker).exists())
-    .map(|marker| (*marker).to_owned())
-    .collect()
+    ["codex-automation.sqlite", "logs", "artifacts", "backups"]
+        .iter()
+        .filter(|marker| path.join(marker).exists())
+        .map(|marker| (*marker).to_owned())
+        .collect()
 }
 
 fn path_kind(path: &Path) -> &'static str {
@@ -879,6 +989,8 @@ fn run_init(args: InitArgs) -> Result<Value> {
             workspace::initialize_workspace(&control_workspace, None, args.overwrite_workspace)?,
         )
     };
+    let workspace_project_boundary =
+        workspace::ensure_workspace_project_boundary(&control_workspace)?;
 
     let target_payload = workspace::add_target(
         &control_workspace,
@@ -917,6 +1029,16 @@ fn run_init(args: InitArgs) -> Result<Value> {
         .get("target_config_path")
         .cloned()
         .unwrap_or(Value::Null);
+    let binary_path = std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let control_plane_thread = control_plane_thread_handoff(
+        &resolved_target_id,
+        &control_workspace,
+        &binary_path,
+        "init",
+    );
 
     Ok(json!({
         "status": "ready_for_handoff",
@@ -937,6 +1059,7 @@ fn run_init(args: InitArgs) -> Result<Value> {
         },
         "workspace_action": workspace_action,
         "workspace": workspace_payload,
+        "workspace_project_boundary": workspace_project_boundary,
         "target_registration": target_payload,
         "worker_registrations": worker_registrations,
         "target_pack": target_pack,
@@ -947,12 +1070,11 @@ fn run_init(args: InitArgs) -> Result<Value> {
         "handoff": {
             "control_workspace": control_workspace.to_string_lossy(),
             "app_state": app_state,
-            "binary_path": std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned()),
+            "binary_path": binary_path,
             "target_config_path": target_config_path,
             "worker_config_paths": worker_config_paths,
-            "next_prompt": "Open the control workspace in Codex App. Inspect the heartbeat output and hand the runner package prompt to a worker thread.",
+            "control_plane_thread": control_plane_thread,
+            "next_prompt": "Create a Codex App control-plane thread from handoff.control_plane_thread. The setup thread should not perform ongoing orchestration itself.",
         },
     }))
 }
@@ -978,6 +1100,14 @@ fn run_init_plan(args: InitArgs, control_workspace: &Path, clone_dir: &Path) -> 
     };
     let dirs = app_dirs()?;
     let workspace_destination = workspace::workspace_destination_status(control_workspace)?;
+    let integration = if target_path.is_dir() {
+        workspace::integration_policy_discovery(&target_path)
+    } else {
+        json!({
+            "status": "unavailable",
+            "reason": "target path does not exist yet",
+        })
+    };
     let workspace_config = control_workspace.join("codex-automation.toml");
     let target_config = control_workspace
         .join("targets")
@@ -1012,6 +1142,7 @@ fn run_init_plan(args: InitArgs, control_workspace: &Path, clone_dir: &Path) -> 
                 "path": target_path.to_string_lossy(),
                 "will_write": false,
                 "git": control::inspect_git_state(&target_path),
+                "integration": integration,
             },
         },
         "planned_actions": [

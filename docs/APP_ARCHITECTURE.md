@@ -5,21 +5,26 @@
 ## Directory Roles
 
 ```text
-codex-automation/              # thin Codex App control workspace
+codex-automation-control/      # thin Codex App control workspace
+  worktrees/<target-id>/       # shared worker Git worktrees
 target-repo/                   # product or OSS repository being automated
-OS app data/codex-automation/  # SQLite, worktrees, logs, artifacts, backups
+OS app data/codex-automation/  # SQLite, logs, artifacts, backups
 ```
 
 The source checkout is a maintainer concern. Installed users only need the
 binary, a control workspace, target repositories, and app-managed state.
 
 The control workspace exists so a human and Codex App have a clean project to
-open. It should contain only human-facing config and reports:
+open. It can supervise multiple targets and should keep a target-neutral name.
+It is initialized as its own Git root so Codex App does not attach control-plane
+threads to a parent workspace project. It contains human-facing config,
+reports, and app-managed shared worktrees:
 
 ```text
-codex-automation/
+codex-automation-control/
 ├── AGENTS.md
 ├── README.md
+├── .git/
 ├── codex-automation.toml
 ├── workers/
 │   ├── control-plane.toml
@@ -28,10 +33,14 @@ codex-automation/
 │   └── release-manager.toml
 ├── targets/
 │   └── <target-id>.toml
+├── worktrees/
+│   └── <target-id>/
 └── reports/
 ```
 
-Heavy runtime state does not belong there.
+SQLite, logs, runner artifacts, backups, and event history do not belong there.
+The `worktrees/` directory is generated and ignored by the control workspace
+Git repository.
 
 Default control-workspace files are stored as normal source templates under
 `crates/codex-automation-core/templates/control-workspace/` and embedded into
@@ -53,7 +62,6 @@ The app state root contains:
 
 ```text
 codex-automation.sqlite
-worktrees/                    # shared worker Git worktrees
 logs/
 artifacts/
 backups/
@@ -66,7 +74,7 @@ Use `codex-automation paths --json` to inspect the resolved app-state paths.
 When a control workspace is available, include it to see both sides of the app:
 
 ```bash
-codex-automation paths --workspace ~/workspace/codex-automation --json
+codex-automation paths --workspace ~/workspace/codex-automation-control --json
 ```
 
 ## SQLite Boundary
@@ -96,19 +104,19 @@ and state transitions inside one transaction.
 
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
-codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation --profile balanced --json
+codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation-control --profile balanced --json
 ```
 
 Manual bootstrap uses the same lower-level commands:
 
 ```bash
-codex-automation workspace init ~/workspace/codex-automation
-codex-automation paths --workspace ~/workspace/codex-automation --json
-codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation
+codex-automation workspace init ~/workspace/codex-automation-control
+codex-automation paths --workspace ~/workspace/codex-automation-control --json
+codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation-control
 codex-automation target pack my-app --json
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-maintainer.toml
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/ops-analyst.toml
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/release-manager.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/release-manager.toml
 codex-automation db doctor --json
 codex-automation heartbeat run my-app --json
 codex-automation prompt render my-app --workorder-id demo --worker repo-maintainer --json
@@ -117,7 +125,7 @@ codex-automation result submit my-app --workorder-id demo --status fixed --summa
 ```
 
 The target repository is not modified during this bootstrap path. Runner
-dispatch creates a shared detached Git worktree under OS app-state
+dispatch creates a shared detached Git worktree under the control workspace
 `worktrees/<target-id>/` and points Codex workers there. Runner packages are
 created under the OS app-state `artifacts/runners/` directory. Runner logs live
 under OS app-state `logs/runners/`.
@@ -129,7 +137,7 @@ then delegates local state work to the CLI:
 
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
-python3 ~/.codex/skills/codex-automation-setup/scripts/update.py --workspace ~/workspace/codex-automation --target-id my-app --json
+python3 ~/.codex/skills/codex-automation-setup/scripts/update.py --workspace ~/workspace/codex-automation-control --target-id my-app --json
 ```
 
 `codex-automation update --json` is the state update primitive: it applies DB
@@ -147,12 +155,12 @@ installer for package-manager-style workflows.
 `codex-automation uninstall` owns only codex-automation-created runtime files:
 
 ```bash
-codex-automation uninstall --workspace ~/workspace/codex-automation --json
+codex-automation uninstall --workspace ~/workspace/codex-automation-control --json
 codex-automation uninstall \
   --remove-app-state \
   --remove-skills \
   --remove-control-workspace \
-  --workspace ~/workspace/codex-automation \
+  --workspace ~/workspace/codex-automation-control \
   --yes \
   --json
 ```

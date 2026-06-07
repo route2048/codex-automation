@@ -39,11 +39,24 @@ repository to `codex-automation`.
    `codex-automation target list --json`.
    If the requested target is already registered, prefer the Update Flow below.
    If it is not registered, continue with New Setup.
-6. Choose a control workspace. Prefer an explicit user-visible directory that
-   Codex App can open. If no workspace is specified and the user wants the CLI
-   default, `init` uses `codex-automation` under the current directory.
+   For new targets, read the setup output
+   `target_registration.integration` and the generated
+   `<control-workspace>/targets/<id>.toml` sections
+   `[integration_policy]` and `[integration_discovery]`. Do not assume the
+   canonical branch is `develop`; use the discovered current branch or remote
+   default as a candidate and ask the user to confirm branch, dirty-state
+   policy, required tests, high-risk path patterns, and push policy before
+   enabling automatic integration.
+6. Choose a control workspace. Prefer one generic user-visible directory for all
+   targets, normally `codex-automation-control` under the chosen parent
+   directory. Do not include the target id in the control workspace name unless
+   the user explicitly asks for an isolated single-target automation instance.
+   If no workspace is specified and the user wants the CLI default, `init` uses
+   `codex-automation-control` under the current directory.
    If that directory already exists and looks like a source repository, choose
    another empty/generated control workspace instead of writing into it.
+   `workspace init` creates the control workspace as its own Git root so Codex
+   App should not attach the control-plane thread to a parent workspace project.
 7. Prefer a preview before writes when the workspace is implicit, already
    exists, or could collide with a source checkout:
    `codex-automation init <target-path-or-git-url> --workspace <control-workspace> --profile balanced --plan --json`.
@@ -62,15 +75,17 @@ repository to `codex-automation`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-maintainer.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
+   Do not load `workers/deploy-manager.example.toml` unless the user explicitly
+   asks to enable deployment, push, or publish workorders for this target.
 5. Generate repository context:
    `codex-automation target pack <id> --json`.
 6. Run the first heartbeat:
    `codex-automation heartbeat run <id> --json`.
    `init` also runs this first heartbeat. It may report `dry_run: false`, but
    setup must not launch Codex processes; the expected effect is a Codex App
-   handoff package for a worker thread and a shared Git worktree under OS app
-   data. The worker should open the runner package `working_directory`, not the
-   canonical target repository path.
+   handoff package for a worker thread and a shared Git worktree under
+   `<control-workspace>/worktrees/<id>/`. The worker should open the runner
+   package `working_directory`, not the canonical target repository path.
    The setup output and runner package include the resolved `binary_path`; use
    that absolute path when `codex-automation` is not on `PATH`.
    Inspect `target_git.before`, `target_git.after`, and
@@ -80,6 +95,13 @@ repository to `codex-automation`.
    shared worktree.
 7. Inspect the registered target:
    `codex-automation target status <id> --json`.
+   If the user wants the source repository to advance automatically, first
+   confirm and edit `[integration_policy]` in `targets/<id>.toml`, then preview
+   with:
+   `codex-automation target integrate <id> --dry-run --json`.
+   Automatic integration remains disabled until
+   `auto_merge = true` and `requires_user_confirmation = false` are explicitly
+   set.
 8. Record worker results with:
     `codex-automation result submit <id> --workorder-id <workorder> --status fixed --summary "..." --next-action no_action --json`.
 9. Hand the generated runner package to Codex App. Inspect:
@@ -89,19 +111,39 @@ repository to `codex-automation`.
     `codex-automation runner refresh <id> --json`.
 11. Re-inspect paths after setup:
     `codex-automation paths --workspace <control-workspace> --json`.
-12. Open the thin control workspace in Codex App for orchestration. Open the
-    runner package `working_directory` path for worker execution.
-13. To reset a local setup, preview with:
+12. Start the control plane by creating a new Codex App thread from the `init`
+    output. Use `handoff.control_plane_thread.codex_app_target` as the
+    `create_thread` target and `handoff.control_plane_thread.initial_prompt` as
+    the prompt. The setup thread must not keep doing orchestration work after the
+    control-plane thread is created.
+13. Before creating the thread, read
+    `handoff.control_plane_thread.saved_project`. Codex App `create_thread`
+    requires the control workspace to already be a saved project. If the exact
+    control workspace is not available as a saved project, stop and tell the user
+    to add that exact path as a Codex App project. Include the path and
+    `handoff.control_plane_thread.resume_command`, then wait for the user to say
+    to continue. Do not create the thread in a parent workspace project.
+14. Report the new control-plane thread id to the user. If the Codex App
+    `create_thread` tool is unavailable, or if saved-project registration is
+    missing, stop and report that setup reached `ready_for_handoff` but could not
+    launch the control-plane thread; do not silently continue as the control
+    plane inside the setup thread.
+    If the created thread starts in a parent workspace project instead of the
+    exact control workspace, treat that as setup failure and do not continue
+    orchestration in the wrong project.
+15. To reset a local setup, preview with:
     `codex-automation uninstall --workspace <control-workspace> --json`.
-14. Remove generated state only with explicit flags:
+16. Remove generated state only with explicit flags:
     `codex-automation uninstall --remove-app-state --remove-skills --remove-control-workspace --workspace <control-workspace> --yes --json`.
 
 ## Boundaries
 
 - Do not push, deploy, delete, or edit target source files during setup.
+- Deploy, push, publish, production, destructive, delete, and migration
+  workorders are approval-gated before runner dispatch.
 - Keep setup writes inside the thin control workspace and OS app data.
-- Do not write queue, worker registry, result state, or worktrees into the
-  target repo during setup.
+- Do not write queue, worker registry, result state, or shared worktrees into
+  the target repo during setup.
 - Treat `codex-automation.toml`, `targets/<id>.toml`, and SQLite as the source
   of truth.
 - Do not treat email, silence, or generated summaries as approvals.
@@ -111,6 +153,9 @@ repository to `codex-automation`.
   path is Codex App handoff plus result ingestion.
 - Do not ask the user to install the binary manually when this skill can install
   a released binary itself.
+- Do not ask the user to manually open the generated control workspace. This
+  skill should create the control-plane thread through Codex App thread tools and
+  hand orchestration to that thread.
 
 When the user provides a Git URL instead of a local path, prefer:
 
@@ -140,7 +185,11 @@ python3 <this-skill>/scripts/update.py --workspace <control-workspace> --target-
 The updater downloads the latest release binary, runs `codex-automation update
 --json`, applies database migrations, checks app paths, lists registered
 targets, regenerates the target pack when `--target-id` is provided, and runs a
-heartbeat dry-run. It must not start detached runners during update.
+heartbeat dry-run. It must not start detached runners during update. When both
+`--workspace` and `--target-id` are provided, use
+`handoff.control_plane_thread` to create or restart the control-plane thread
+after the update. If the wrapper is not available, `state_update.handoff` has
+the same handoff payload.
 Binary download checksum verification is fail-closed by default. Use
 `--allow-missing-checksum` only for trusted local testing.
 

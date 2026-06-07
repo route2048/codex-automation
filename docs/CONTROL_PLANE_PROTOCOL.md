@@ -2,12 +2,22 @@
 
 The control plane is coordinated by the CLI and SQLite database.
 
+The setup skill is responsible for creating the Codex App control-plane thread
+rooted at the generated control workspace. That control-plane thread supervises
+heartbeats and creates worker threads from runner handoff packages; the setup
+thread should not become the long-running supervisor.
+
+Codex App project threads require a saved project. When the control workspace is
+not yet registered as a saved project, setup must stop with the exact path and a
+resume command instead of creating a thread in a parent workspace project.
+
 ## State Owners
 
 - Thin control workspace: human-facing config and reports.
 - SQLite app database: workspaces, targets, workers, workorders, results,
   approvals, loop runs, runner package records, and events.
-- OS app data: worktrees, logs, artifacts, and backups.
+- Control workspace `worktrees/`: shared worker Git worktrees.
+- OS app data: logs, artifacts, backups, and the SQLite database.
 - Target repo: product source only.
 
 Do not place queue state, worker registries, runner logs, or worktrees in the
@@ -18,7 +28,7 @@ target repo during normal operation.
 The default worktree mode is `shared_per_target`.
 
 ```text
-OS app data/codex-automation/worktrees/<target-id>/
+codex-automation-control/worktrees/<target-id>/
 ```
 
 Runner dispatch creates this detached Git worktree from the target repository
@@ -40,7 +50,10 @@ codex-automation workspace init <control-workspace>
 ```
 
 This writes `README.md`, `AGENTS.md`, `codex-automation.toml`, `workers/`,
-`targets/`, and `reports/`. It also records the workspace in SQLite.
+`targets/`, and `reports/`. It also records the workspace in SQLite and
+initializes the control workspace as its own Git root. The Git root is a Codex
+App project boundary, not a product source repository; it prevents
+control-plane threads from being attached to a parent workspace project.
 
 ## Target
 
@@ -55,6 +68,45 @@ The CLI writes `targets/<id>.toml` for humans and records the target row in
 SQLite. `target pack` scans the canonical repository and writes generated
 context under OS app data `artifacts/targets/<id>/`. The target repo is not
 modified.
+
+Target registration also records an integration discovery snapshot in
+`targets/<id>.toml`: current branch, `origin/HEAD` when available, upstream,
+dirty state, default high-risk path patterns, and setup questions for the
+operator. The generated policy does not assume `develop`; it starts from the
+observed current branch or remote default and stores that source explicitly.
+Automatic integration is disabled by default with
+`auto_merge = false` and `requires_user_confirmation = true`.
+
+## Integration
+
+Heartbeat evaluates source-repo integration immediately after runner refresh.
+Only completed runner results with integratable statuses such as `fixed` or
+`tests_passed` are eligible. The current supported automatic mode is
+`fast_forward_only`.
+
+Before a heartbeat can advance the canonical repository, the target config must
+explicitly enable:
+
+```toml
+[integration_policy]
+auto_merge = true
+requires_user_confirmation = false
+mode = "fast_forward_only"
+```
+
+The configured `canonical_branch` must match the canonical checkout branch, the
+canonical checkout must satisfy `canonical_dirty_policy`, high-risk changed
+paths must be absent, required tests must pass, and the worker worktree commit
+must be a fast-forward descendant of the canonical HEAD. The lane never pushes;
+`push_policy` is recorded separately and must remain an explicit higher-level
+approval gate.
+
+Use this command to preview the same policy without waiting for the scheduled
+heartbeat:
+
+```bash
+codex-automation target integrate <target-id> --dry-run --json
+```
 
 ## Result
 
@@ -111,6 +163,7 @@ workers/control-plane.toml
 workers/repo-maintainer.toml
 workers/ops-analyst.toml
 workers/release-manager.toml
+workers/deploy-manager.example.toml
 ```
 
 Load or update a worker with:
@@ -133,6 +186,11 @@ runner dispatch. Target-specific instructions live under
 
 Runner dispatch with `--worker` validates that the worker allows the selected
 workorder kind before creating a runner package.
+
+`workers/deploy-manager.example.toml` is generated as a disabled example. It is
+not registered by `init`; load it explicitly only for targets that should run
+deployment, push, or publish workorders. Target-specific deploy workers should
+use `approval_policy = "on-request"` and narrow `allowed_workorder_kinds`.
 
 Preview the merged prompt without creating runner state:
 
@@ -209,9 +267,13 @@ package is stored under OS app data `artifacts/runners/` and contains:
 
 Runner packages are Codex App handoffs. `codex-automation` does not launch
 headless Codex processes, manage PIDs, or capture worker stdout/stderr.
-Workers should submit results with `codex-automation result submit` when that is
-available. If they instead return a final JSON object, save it to the package
-`result.json`; `runner refresh` ingests it into the normal result table.
+The control-plane thread creates worker threads in the same control workspace
+project and sends the worker the package `prompt.md`. The prompt tells each
+worker to open the package `working_directory` under `worktrees/<target-id>/`
+before reading or editing target source. Workers should submit results with
+`codex-automation result submit` when that is available. If they instead return
+a final JSON object, save it to the package `result.json`; `runner refresh`
+ingests it into the normal result table.
 
 ## Approval
 
@@ -222,3 +284,10 @@ codex-automation approval request <target-id> --workorder-id <workorder-id> --re
 codex-automation approval list <target-id> --json
 codex-automation approval record <target-id> <approval-id> --decision approved --message "..."
 ```
+
+Runner dispatch requires an approved approval before creating a handoff for
+high-risk workorders. The built-in high-risk detector covers deployment, push,
+publish, production, destructive, delete, and migration workorder kinds, plus
+payload grants such as `authority`, `authorities`, `grants`, or `permissions`.
+Planning kinds such as `deploy_plan` and `release_readiness` are not gated
+unless their payload explicitly grants high-risk authority.

@@ -8,8 +8,8 @@ public repository is built from an allowlisted export.
 1. Develop the public Rust app under `crates/`, public `docs/`, `skills/`,
    `.github/workflows/`, `scripts/install.sh`, `scripts/install-skill.sh`,
    `scripts/setup.py`, and fixture data.
-2. Keep runtime state, generated app-state artifacts, reports, archives, and
-   worker checkouts out of the public tree.
+2. Keep runtime state, generated app-state artifacts, generated control
+   workspaces, reports, archives, and worker worktrees out of the public tree.
 3. Run the public test and export gates:
 
 ```bash
@@ -34,7 +34,7 @@ is the runtime, while the setup skill is the user-facing entrypoint:
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
 codex-automation --version
 codex-automation target list --json
-codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
+codex-automation init <target-path-or-git-url> --workspace ./codex-automation-control --profile balanced --json
 ```
 
 Run `init` only for a new target registration. For an already registered target,
@@ -44,23 +44,24 @@ or `codex-automation update --check --json`.
 Manual target updates can use the lower-level commands:
 
 ```bash
-codex-automation workspace init ./codex-automation
-codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
+codex-automation workspace init ./codex-automation-control
+codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation-control
 codex-automation target pack my-app --json
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
-codex-automation worker add my-app --from-file ./codex-automation/workers/ops-analyst.toml
-codex-automation worker add my-app --from-file ./codex-automation/workers/release-manager.toml
-codex-automation paths --workspace ./codex-automation --json
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/release-manager.toml
+codex-automation paths --workspace ./codex-automation-control --json
 codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
 ```
 
 The init command initializes or reuses the thin control workspace, registers
 the target in SQLite, writes `targets/<id>.toml`, loads the default runnable
-workers, generates a target pack, creates a Codex App handoff package, and
-keeps worktrees, logs, and DB state in the OS app data directory. Runner
-handoffs point workers at the shared target worktree, not the canonical target
-repo. It must not launch detached or headless Codex processes.
+workers, generates a target pack, creates a Codex App runner handoff package,
+prints a control-plane thread handoff for the setup skill, and keeps worktrees,
+logs, and DB state in the OS app data directory. Runner handoffs point workers
+at the shared target worktree, not the canonical target repo. The binary must
+not launch detached or headless Codex processes.
 
 Record worker results through the CLI:
 
@@ -71,8 +72,8 @@ codex-automation result submit <target-id> --workorder-id <id> --status fixed --
 Reset a local install during verification with:
 
 ```bash
-codex-automation uninstall --workspace ./codex-automation --json
-codex-automation uninstall --remove-app-state --remove-skills --remove-control-workspace --workspace ./codex-automation --yes --json
+codex-automation uninstall --workspace ./codex-automation-control --json
+codex-automation uninstall --remove-app-state --remove-skills --remove-control-workspace --workspace ./codex-automation-control --yes --json
 ```
 
 The release workflow builds GitHub Release archives for macOS, Linux, and

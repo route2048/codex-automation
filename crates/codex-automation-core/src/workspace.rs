@@ -5,10 +5,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const WORKSPACE_CONFIG: &str = "codex-automation.toml";
 const CONTROL_WORKSPACE_README: &str = include_str!("../templates/control-workspace/README.md");
 const CONTROL_WORKSPACE_AGENTS: &str = include_str!("../templates/control-workspace/AGENTS.md");
+const CONTROL_WORKSPACE_GITIGNORE: &str = "worktrees/\n";
 const DEFAULT_WORKER_TEMPLATES: &[(&str, &str)] = &[
     (
         "control-plane.toml",
@@ -26,10 +28,19 @@ const DEFAULT_WORKER_TEMPLATES: &[(&str, &str)] = &[
         "release-manager.toml",
         include_str!("../templates/control-workspace/workers/release-manager.toml"),
     ),
+    (
+        "deploy-manager.example.toml",
+        include_str!("../templates/control-workspace/workers/deploy-manager.example.toml"),
+    ),
 ];
 
 fn toml_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn toml_string_array(values: &[&str]) -> String {
+    let quoted: Vec<String> = values.iter().map(|value| toml_quote(value)).collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 pub fn slugify_id(value: &str) -> String {
@@ -111,6 +122,7 @@ fn workspace_config_text(
     workspace: &Path,
 ) -> Result<String> {
     let dirs = ensure_app_dirs()?;
+    let workspace_worktrees = workspace.join("worktrees");
     Ok([
         "version = 1".to_owned(),
         String::new(),
@@ -119,10 +131,19 @@ fn workspace_config_text(
         format!("name = {}", toml_quote(workspace_name)),
         format!("path = {}", toml_quote(&display_path(workspace))),
         String::new(),
+        "[workspace_paths]".to_owned(),
+        format!(
+            "worktrees = {}",
+            toml_quote(&display_path(&workspace_worktrees))
+        ),
+        format!(
+            "reports = {}",
+            toml_quote(&display_path(&workspace.join("reports")))
+        ),
+        String::new(),
         "[app_state]".to_owned(),
         format!("root = {}", toml_quote(&display_path(&dirs.state_root))),
         format!("database = {}", toml_quote(&display_path(&dirs.database))),
-        format!("worktrees = {}", toml_quote(&display_path(&dirs.worktrees))),
         format!("logs = {}", toml_quote(&display_path(&dirs.logs))),
         format!("artifacts = {}", toml_quote(&display_path(&dirs.artifacts))),
         format!("backups = {}", toml_quote(&display_path(&dirs.backups))),
@@ -136,6 +157,230 @@ fn write_text_if_missing(path: &Path, text: &str) -> Result<()> {
         fs::write(path, text).with_context(|| format!("failed to write {}", display_path(path)))?;
     }
     Ok(())
+}
+
+fn run_git(root: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let message = if stderr.is_empty() { stdout } else { stderr };
+        return Err(message);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn git_root(path: &Path) -> Option<PathBuf> {
+    run_git(path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn remote_default_branch(path: &Path) -> Option<String> {
+    let symbolic = run_git(path, &["symbolic-ref", "refs/remotes/origin/HEAD"]).ok()?;
+    symbolic
+        .strip_prefix("refs/remotes/origin/")
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn remote_tracking_branch(path: &Path) -> Option<String> {
+    run_git(
+        path,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()
+    .filter(|value| !value.trim().is_empty())
+}
+
+fn integration_questions() -> Vec<&'static str> {
+    vec![
+        "Which branch should codex-automation advance in the canonical source repository?",
+        "Should automatic integration be fast-forward only, cherry-pick, patch-apply, or disabled?",
+        "Should integration stop whenever the canonical repository has uncommitted changes?",
+        "Which commands must pass before an automatic integration is allowed?",
+        "Should pushing stay disabled, require explicit approval, or be allowed by policy?",
+    ]
+}
+
+fn high_risk_path_patterns() -> Vec<&'static str> {
+    vec![
+        "auth",
+        "authentication",
+        "billing",
+        "payments",
+        "security",
+        "secrets",
+        "deploy",
+        "deployment",
+        "migrations",
+        "migration",
+        ".env",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.toml",
+        "Cargo.lock",
+    ]
+}
+
+pub fn integration_policy_discovery(repo_path: &Path) -> Value {
+    let current_branch = run_git(repo_path, &["branch", "--show-current"]).unwrap_or_default();
+    let origin_head = remote_default_branch(repo_path);
+    let upstream = remote_tracking_branch(repo_path);
+    let head = run_git(repo_path, &["rev-parse", "HEAD"]).ok();
+    let status_text =
+        run_git(repo_path, &["status", "--porcelain=v1"]).unwrap_or_else(|_| String::new());
+    let canonical_branch = if !current_branch.trim().is_empty() {
+        current_branch.clone()
+    } else {
+        origin_head.clone().unwrap_or_default()
+    };
+    let canonical_branch_source = if !current_branch.trim().is_empty() {
+        "current_branch"
+    } else if origin_head.is_some() {
+        "origin_head"
+    } else {
+        "unresolved"
+    };
+    json!({
+        "status": "discovered",
+        "git": {
+            "current_branch": current_branch,
+            "origin_head": origin_head,
+            "upstream": upstream,
+            "head": head,
+            "dirty": !status_text.trim().is_empty(),
+        },
+        "policy": {
+            "auto_merge": false,
+            "auto_commit": true,
+            "mode": "fast_forward_only",
+            "canonical_branch": canonical_branch,
+            "canonical_branch_source": canonical_branch_source,
+            "canonical_dirty_policy": "block",
+            "worker_base": "canonical_head",
+            "push_policy": "never",
+            "requires_user_confirmation": true,
+            "required_tests": [],
+            "high_risk_path_patterns": high_risk_path_patterns(),
+        },
+        "questions": integration_questions(),
+    })
+}
+
+fn integration_policy_text(repo_path: &Path) -> String {
+    let discovery = integration_policy_discovery(repo_path);
+    let policy = discovery.get("policy").unwrap_or(&Value::Null);
+    let git = discovery.get("git").unwrap_or(&Value::Null);
+    let canonical_branch = policy
+        .get("canonical_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let canonical_branch_source = policy
+        .get("canonical_branch_source")
+        .and_then(Value::as_str)
+        .unwrap_or("unresolved");
+    let current_branch = git
+        .get("current_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let origin_head = git.get("origin_head").and_then(Value::as_str).unwrap_or("");
+    let upstream = git.get("upstream").and_then(Value::as_str).unwrap_or("");
+    let head = git.get("head").and_then(Value::as_str).unwrap_or("");
+    let dirty = git.get("dirty").and_then(Value::as_bool).unwrap_or(false);
+    [
+        "[integration_policy]".to_owned(),
+        "# Generated during target setup. Confirm these values before enabling auto_merge."
+            .to_owned(),
+        "auto_merge = false".to_owned(),
+        "auto_commit = true".to_owned(),
+        "mode = \"fast_forward_only\"".to_owned(),
+        format!("canonical_branch = {}", toml_quote(canonical_branch)),
+        format!(
+            "canonical_branch_source = {}",
+            toml_quote(canonical_branch_source)
+        ),
+        "canonical_dirty_policy = \"block\"".to_owned(),
+        "worker_base = \"canonical_head\"".to_owned(),
+        "push_policy = \"never\"".to_owned(),
+        "requires_user_confirmation = true".to_owned(),
+        "required_tests = []".to_owned(),
+        format!(
+            "high_risk_path_patterns = {}",
+            toml_string_array(&high_risk_path_patterns())
+        ),
+        String::new(),
+        "[integration_discovery]".to_owned(),
+        format!("current_branch = {}", toml_quote(current_branch)),
+        format!("origin_head = {}", toml_quote(origin_head)),
+        format!("upstream = {}", toml_quote(upstream)),
+        format!("head = {}", toml_quote(head)),
+        format!("dirty = {dirty}"),
+        format!(
+            "questions = {}",
+            toml_string_array(&integration_questions())
+        ),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+pub fn ensure_workspace_project_boundary(path: &Path) -> Result<Value> {
+    let workspace = path
+        .expand_home()
+        .with_context(|| format!("failed to resolve workspace path {}", display_path(path)))?;
+    fs::create_dir_all(&workspace)
+        .with_context(|| format!("failed to create {}", display_path(&workspace)))?;
+    let canonical_workspace = workspace.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize control workspace {}",
+            display_path(&workspace)
+        )
+    })?;
+    let existing_root = git_root(&canonical_workspace);
+    let existing_root_is_workspace = existing_root
+        .as_ref()
+        .and_then(|root| root.canonicalize().ok())
+        .map(|root| root == canonical_workspace)
+        .unwrap_or(false);
+    if existing_root_is_workspace {
+        return Ok(json!({
+            "status": "ok",
+            "mode": "existing_git_root",
+            "workspace": display_path(&canonical_workspace),
+            "git_root": display_path(&canonical_workspace),
+        }));
+    }
+
+    let output = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(&canonical_workspace)
+        .output()
+        .with_context(|| "failed to run git init for control workspace project boundary")?;
+    if !output.status.success() {
+        bail!(
+            "failed to initialize control workspace as a Git root: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(json!({
+        "status": "initialized",
+        "mode": "git_root",
+        "workspace": display_path(&canonical_workspace),
+        "git_root": display_path(&canonical_workspace),
+        "previous_git_root": existing_root.map(|root| display_path(&root)),
+        "reason": "control workspaces are Codex App project roots and must not be absorbed into a parent workspace project",
+    }))
 }
 
 fn existing_entries(path: &Path) -> Result<Vec<String>> {
@@ -236,6 +481,7 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
     ensure_workspace_destination_safe(&workspace, overwrite)?;
     fs::create_dir_all(workspace.join("targets"))?;
     fs::create_dir_all(workspace.join("workers"))?;
+    fs::create_dir_all(workspace.join("worktrees"))?;
     fs::create_dir_all(workspace.join("reports"))?;
     if config_path.exists() && !overwrite {
         bail!(
@@ -252,9 +498,11 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
         &workspace_readme(workspace_name),
     )?;
     write_text_if_missing(&workspace.join("AGENTS.md"), CONTROL_WORKSPACE_AGENTS)?;
+    write_text_if_missing(&workspace.join(".gitignore"), CONTROL_WORKSPACE_GITIGNORE)?;
     for (file_name, text) in DEFAULT_WORKER_TEMPLATES {
         write_text_if_missing(&workspace.join("workers").join(file_name), text)?;
     }
+    let project_boundary = ensure_workspace_project_boundary(&workspace)?;
     let now = now_iso();
     let conn = connect()?;
     conn.execute(
@@ -284,6 +532,7 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
         "workspace_id": workspace_id,
         "workspace": display_path(&workspace),
         "config_path": display_path(&config_path),
+        "project_boundary": project_boundary,
         "app_state": ensure_app_dirs()?.as_json(),
     }))
 }
@@ -366,6 +615,10 @@ fn target_config_text(
         format!("id = {}", toml_quote(target_id)),
         format!("workspace_id = {}", toml_quote(workspace_id)),
         format!("repo_path = {}", toml_quote(&display_path(repo_path))),
+        format!(
+            "worktree_path = {}",
+            toml_quote(&display_path(worktree_path))
+        ),
         format!("profile = {}", toml_quote(profile)),
         "custom_instructions = \"\"\"".to_owned(),
         "Follow the target repository AGENTS.md files from the shared worktree.".to_owned(),
@@ -377,13 +630,10 @@ fn target_config_text(
         "[app_state]".to_owned(),
         format!("root = {}", toml_quote(&display_path(&dirs.state_root))),
         format!("database = {}", toml_quote(&display_path(&dirs.database))),
-        format!(
-            "worktree_path = {}",
-            toml_quote(&display_path(worktree_path))
-        ),
         format!("logs = {}", toml_quote(&display_path(&dirs.logs))),
         format!("artifacts = {}", toml_quote(&display_path(&dirs.artifacts))),
         String::new(),
+        integration_policy_text(repo_path),
     ]
     .join("\n"))
 }
@@ -400,8 +650,8 @@ pub fn add_target(
         bail!("target repo does not exist: {}", display_path(repo_path));
     }
     let workspace = workspace.expand_home()?;
-    let dirs = ensure_app_dirs()?;
-    let worktree_path = dirs.worktrees.join(target_id);
+    ensure_app_dirs()?;
+    let worktree_path = workspace.join("worktrees").join(target_id);
     let target_config_path = workspace.join("targets").join(format!("{target_id}.toml"));
     let now = now_iso();
     let conn = connect()?;
@@ -442,6 +692,7 @@ pub fn add_target(
         &target_config_path,
         target_config_text(target_id, &repo, &workspace_id, profile, &worktree_path)?,
     )?;
+    let integration = integration_policy_discovery(&repo);
     Ok(json!({
         "status": "registered",
         "target_id": target_id,
@@ -450,6 +701,8 @@ pub fn add_target(
         "target_config_path": display_path(&target_config_path),
         "worktree_path": display_path(&worktree_path),
         "runtime_state_location": "app_state",
+        "worktree_location": "control_workspace",
+        "integration": integration,
     }))
 }
 

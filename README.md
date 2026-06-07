@@ -14,7 +14,8 @@ data directory. Target repositories stay clean during setup.
 
 Most users start by installing the Codex setup skill. The skill can then
 install the released binary, initialize the control workspace, register a
-target repository, and hand off to Codex.
+target repository, create the Codex App control-plane thread, and hand off to
+that thread.
 
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
@@ -58,14 +59,20 @@ cargo run --quiet -p codex-automation-cli --bin codex-automation -- doctor --jso
 ## Layout
 
 For normal use, keep the installed binary, control workspace, app state, and
-target repos separate. The control workspace can live in any directory the user
-wants Codex App to open:
+target repos separate. The control workspace can live in any user-visible
+directory; the setup skill creates the Codex App control-plane thread rooted
+there:
 
 ```text
-codex-automation/              # thin Codex App control workspace
+codex-automation-control/      # thin Codex App control workspace
+  worktrees/<target-id>/       # shared worker Git worktrees
 target-repo/                   # canonical product or OSS repository
-OS app data/codex-automation/  # SQLite, shared worktrees, logs, artifacts
+OS app data/codex-automation/  # SQLite, logs, artifacts, backups
 ```
+
+Use one generic control workspace for multiple targets. Avoid target-specific
+workspace names such as `codex-automation-my-app-control` unless intentionally
+running a separate isolated automation instance.
 
 Maintainers may also have a separate `codex-automation-src/` source checkout,
 but end users do not need it after installing the binary.
@@ -73,9 +80,10 @@ but end users do not need it after installing the binary.
 The generated control workspace looks like this:
 
 ```text
-codex-automation/
+codex-automation-control/
 ├── AGENTS.md
 ├── README.md
+├── .git/
 ├── codex-automation.toml
 ├── workers/
 │   ├── control-plane.toml
@@ -84,6 +92,8 @@ codex-automation/
 │   └── release-manager.toml
 ├── targets/
 │   └── <target-id>.toml
+├── worktrees/
+│   └── <target-id>/
 └── reports/
 ```
 
@@ -96,13 +106,13 @@ the binary at build time.
 Initialize a control workspace and register a target in one command:
 
 ```bash
-codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --json
+codex-automation init <target-path-or-git-url> --workspace ./codex-automation-control --profile balanced --json
 ```
 
 Preview the same setup without writing files or cloning Git URLs:
 
 ```bash
-codex-automation init <target-path-or-git-url> --workspace ./codex-automation --profile balanced --plan --json
+codex-automation init <target-path-or-git-url> --workspace ./codex-automation-control --profile balanced --plan --json
 ```
 
 The plan reports whether the chosen control workspace already exists, whether
@@ -113,21 +123,33 @@ it looks like a source checkout, and where app-state artifacts would be written.
 The init command clones or resolves the target, runs doctor checks,
 initializes or reuses the thin control workspace, registers the target in
 SQLite, loads the default runnable workers, generates a target pack, runs the
-first heartbeat, creates a Codex App handoff package, and prints handoff
-information for the supervising agent. The heartbeat does not launch detached
-or headless Codex processes. The handoff includes the resolved binary path, so
-agents can use an absolute command when `codex-automation` is not on `PATH`.
-Setup output includes target Git state before and after setup, plus an
-`unchanged` flag.
+first heartbeat, creates a Codex App runner handoff package, and prints a
+machine-readable control-plane thread handoff for the setup skill. The heartbeat
+does not launch detached or headless Codex processes. The handoff includes the
+resolved binary path, so agents can use an absolute command when
+`codex-automation` is not on `PATH`. Setup output includes target Git state
+before and after setup, plus an `unchanged` flag.
+
+Target setup also records integration discovery in
+`codex-automation-control/targets/<id>.toml`. It captures the observed current
+branch, `origin/HEAD` when available, upstream, dirty state, default high-risk
+path patterns, and the questions an operator should answer before automatic
+source integration is enabled. It does not assume `develop`.
+
+Codex App control-plane thread creation requires the control workspace to be an
+existing saved project. If it is not registered yet, the setup skill must stop,
+ask the user to add the exact `codex-automation-control` path as a saved
+project, and resume with the `handoff.control_plane_thread.resume_command`.
+It must not create the control-plane thread in a parent workspace project.
 
 Manual bootstrap uses the same primitives:
 
 ```bash
-codex-automation workspace init ./codex-automation
-codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
-codex-automation worker add my-app --from-file ./codex-automation/workers/ops-analyst.toml
-codex-automation worker add my-app --from-file ./codex-automation/workers/release-manager.toml
+codex-automation workspace init ./codex-automation-control
+codex-automation target add my-app --repo ./target-repo --workspace ./codex-automation-control
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/release-manager.toml
 codex-automation target pack my-app --json
 codex-automation heartbeat run my-app --json
 codex-automation db doctor --json
@@ -142,7 +164,7 @@ binary and validate local state:
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
 python3 ~/.codex/skills/codex-automation-setup/scripts/update.py \
-  --workspace ./codex-automation \
+  --workspace ./codex-automation-control \
   --target-id my-app \
   --json
 ```
@@ -158,7 +180,7 @@ is already registered.
 For state-only validation with the installed binary:
 
 ```bash
-codex-automation update --workspace ./codex-automation --target-id my-app --check --json
+codex-automation update --workspace ./codex-automation-control --target-id my-app --check --json
 ```
 
 ## Uninstall
@@ -166,7 +188,7 @@ codex-automation update --workspace ./codex-automation --target-id my-app --chec
 Preview removal first:
 
 ```bash
-codex-automation uninstall --workspace ./codex-automation --json
+codex-automation uninstall --workspace ./codex-automation-control --json
 ```
 
 Remove app-state, the setup skill, and a generated control workspace:
@@ -176,7 +198,7 @@ codex-automation uninstall \
   --remove-app-state \
   --remove-skills \
   --remove-control-workspace \
-  --workspace ./codex-automation \
+  --workspace ./codex-automation-control \
   --yes \
   --json
 ```
@@ -211,7 +233,7 @@ codex-automation result list my-app --json
 Register a worker definition from the control workspace:
 
 ```bash
-codex-automation worker add my-app --from-file ./codex-automation/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/repo-maintainer.toml
 codex-automation worker list my-app --json
 ```
 
@@ -219,6 +241,14 @@ Worker TOML defines role, skills, allowed workorder kinds, sandbox, approval
 policy, autonomy profile, concurrency, and `custom_instructions`. The
 orchestration instructions live beside them in `workers/control-plane.toml`;
 target-specific instructions live in `targets/<target-id>.toml`.
+
+Generated workspaces also include `workers/deploy-manager.example.toml`. Load
+that example, or a target-specific copy of it, only when the target should be
+allowed to run deployment, push, or publish workorders:
+
+```bash
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/deploy-manager.example.toml
+```
 
 Create and inspect workorders:
 
@@ -246,22 +276,47 @@ codex-automation heartbeat run my-app --json
 codex-automation runner refresh my-app --json
 codex-automation runner list my-app --json
 codex-automation runner status my-app <runner-id> --json
+codex-automation target integrate my-app --dry-run --json
 codex-automation approval request my-app --workorder-id inspect-1 --reason "Needs operator decision" --json
 codex-automation approval record my-app approval-inspect-1 --decision approved --message "Approved" --json
 ```
 
+Deployment, push, publish, production, destructive, and migration workorders
+are approval-gated before runner dispatch. Create an approval, record an
+approved decision, and then dispatch the dedicated worker:
+
+```bash
+codex-automation workorder create my-app \
+  --id deploy-staging-1 \
+  --kind staging_deploy \
+  --title "Deploy staging" \
+  --payload-json '{"environment":"staging","authority":{"deploy":true},"rollback":"use previous image"}'
+codex-automation approval request my-app --workorder-id deploy-staging-1 --reason "Approve staging deploy" --json
+codex-automation approval record my-app approval-deploy-staging-1 --decision approved --message "Approved" --json
+codex-automation runner dispatch my-app --workorder-id deploy-staging-1 --worker deploy-manager --json
+```
+
 Runner dispatch creates a shared target worktree and a handoff package for
-Codex App. `codex-automation` does not launch headless Codex processes. Workers
-open the shared worktree as their working directory and do not edit the
-canonical target repository directly. Workers can record results through
-`codex-automation result submit`, or a controller can save the worker's final
-JSON object to the package `result.json` and run
+Codex App. `codex-automation` does not launch headless Codex processes. The
+control-plane thread creates worker threads in the control workspace project;
+workers open `worktrees/<target-id>/` before reading or editing source. Workers
+do not edit the canonical target repository directly. Workers can record
+results through `codex-automation result submit`, or a controller can save the
+worker's final JSON object to the package `result.json` and run
 `codex-automation runner refresh`.
 
 Heartbeat creates runner handoff packages under the OS app-state artifacts
 directory. Each package contains `prompt.md`, `handoff.md`, `result.json`, and
 `command.json`. `runner refresh` ingests submitted results or package
 `result.json` files.
+
+After refresh, heartbeat evaluates `[integration_policy]`. Automatic integration
+is disabled until `auto_merge = true` and `requires_user_confirmation = false`
+are set for the target. The current automatic mode is `fast_forward_only`: the
+canonical checkout must be on the configured branch, satisfy the dirty-state
+policy, avoid high-risk changed paths, pass required tests, and fast-forward
+from the worker worktree commit. The lane never pushes; pushing remains a
+separate approval-gated policy.
 
 Target packs include Git branch, head, dirty status, staged/unstaged counts,
 and untracked counts when the target is a Git checkout.
@@ -276,6 +331,8 @@ and untracked counts when the target is a Git checkout.
 - target registration without modifying the target repo
 - shared-per-target Git worktree materialization for worker handoffs
 - workspace-local worker TOML definitions
+- approval-gated custom workers for deploy, push, publish, and destructive
+  workorders
 - worker add/list/status
 - workorder creation/list/status
 - target pack generation
@@ -318,7 +375,7 @@ Use codex-automation-setup for this repository.
 To inspect where a setup wrote control and app-state files:
 
 ```bash
-codex-automation paths --workspace ./codex-automation --json
+codex-automation paths --workspace ./codex-automation-control --json
 ```
 
 Do not install `codex-automation-dev` or any maintainer release skill in normal

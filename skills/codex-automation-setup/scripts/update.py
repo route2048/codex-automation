@@ -119,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": state_update["status"],
         "binary_update": binary_update,
         "state_update": state_update,
+        "handoff": state_update.get("handoff"),
     }
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

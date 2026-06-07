@@ -6,7 +6,7 @@ target repo.
 ## Shape
 
 ```text
-~/workspace/codex-automation/       # thin Codex App control workspace
+~/workspace/codex-automation-control/       # thin Codex App control workspace
 ├── AGENTS.md
 ├── README.md
 ├── codex-automation.toml
@@ -17,12 +17,12 @@ target repo.
 │   └── release-manager.toml
 ├── targets/
 │   └── my-app.toml
+├── worktrees/
+│   └── my-app/                    # shared worker worktree
 └── reports/
 
 OS app data/codex-automation/
 ├── codex-automation.sqlite
-├── worktrees/
-│   └── my-app/                    # shared worker worktree
 ├── logs/
 ├── artifacts/
 └── backups/
@@ -32,14 +32,17 @@ OS app data/codex-automation/
 
 The source checkout is only needed by maintainers. End users install the binary
 and can put the control workspace anywhere, for example
-`~/project01/codex-automation`.
+`~/project01/codex-automation-control`. The control workspace can supervise
+multiple targets, so keep its name target-neutral unless intentionally creating
+an isolated single-target automation instance. The setup skill creates a Codex
+App control-plane thread rooted at that workspace after `init` succeeds.
 
 The target repository is not modified by `workspace init` or `target add`.
-Runner dispatch materializes a shared Git worktree under OS app data and hands
-that worktree to Codex workers as their working directory. The canonical target
-repository remains the integration source and should not be edited directly by
-workers. Dispatch requires the target to be a Git checkout with at least one
-commit.
+Runner dispatch materializes a shared Git worktree under the control workspace
+and hands that worktree to Codex workers as their working directory. The
+canonical target repository remains the integration source and should not be
+edited directly by workers. Dispatch requires the target to be a Git checkout
+with at least one commit.
 
 ## Commands
 
@@ -71,37 +74,44 @@ If an older release binary rejects `--version`, continue with `--help` and
 Preview setup before writing:
 
 ```bash
-codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation --profile balanced --plan --json
+codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation-control --profile balanced --plan --json
 ```
 
 One-command setup:
 
 ```bash
-codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation --profile balanced --json
+codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation-control --profile balanced --json
 ```
 
 Use one-command setup only for a new target registration. If `target list
 --json` already shows the target, use the update flow instead. `init` creates
-the first workorder and Codex App handoff package, but it does not launch
-detached or headless Codex processes. The handoff points Codex App at the
-shared worktree, not the canonical target repository.
+the first workorder and Codex App runner handoff package, but it does not launch
+detached or headless Codex processes. It also prints
+`handoff.control_plane_thread`, which the setup skill must use to create the
+dedicated control-plane thread. Worker handoffs point Codex App at the shared
+worktree, not the canonical target repository.
 The handoff includes the resolved binary path for agents whose shell does not
 have `codex-automation` on `PATH`.
 
 Manual setup:
 
 ```bash
-codex-automation workspace init ~/workspace/codex-automation
-codex-automation paths --workspace ~/workspace/codex-automation --json
-codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation
+codex-automation workspace init ~/workspace/codex-automation-control
+codex-automation paths --workspace ~/workspace/codex-automation-control --json
+codex-automation target add my-app --repo ~/workspace/target-repo --workspace ~/workspace/codex-automation-control
 codex-automation target pack my-app --json
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/repo-maintainer.toml
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/ops-analyst.toml
-codex-automation worker add my-app --from-file ~/workspace/codex-automation/workers/release-manager.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/repo-maintainer.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/ops-analyst.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/release-manager.toml
 codex-automation db doctor --json
 codex-automation target status my-app --json
 codex-automation heartbeat run my-app --json
 ```
+
+`workers/deploy-manager.example.toml` is generated but not registered by
+default. Load it, or a target-specific copy, only when the target should run
+deployment, push, or publish workorders. These workorders require an approved
+approval record before runner dispatch.
 
 Target packs include Git branch/head/dirty counts when the target is a Git
 checkout. Treat dirty state as a context signal; setup still must not edit the
@@ -120,7 +130,7 @@ codex-automation prompt render my-app --workorder-id <id> --worker repo-maintain
 For a one-command setup from a local path or Git URL:
 
 ```bash
-codex-automation init <target-path-or-git-url> --workspace ~/workspace/codex-automation --clone-dir ~/workspace/checkouts --profile balanced --json
+codex-automation init <target-path-or-git-url> --workspace ~/workspace/codex-automation-control --clone-dir ~/workspace/checkouts --profile balanced --json
 ```
 
 ## Result Submission
@@ -148,7 +158,7 @@ codex-automation result submit my-app --from-file result.json
 Preview removal:
 
 ```bash
-codex-automation uninstall --workspace ~/workspace/codex-automation --json
+codex-automation uninstall --workspace ~/workspace/codex-automation-control --json
 ```
 
 Remove generated automation state and the setup skill:
@@ -158,7 +168,7 @@ codex-automation uninstall \
   --remove-app-state \
   --remove-skills \
   --remove-control-workspace \
-  --workspace ~/workspace/codex-automation \
+  --workspace ~/workspace/codex-automation-control \
   --yes \
   --json
 ```
@@ -173,7 +183,7 @@ dry-run the control loop:
 ```bash
 curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh
 python3 ~/.codex/skills/codex-automation-setup/scripts/update.py \
-  --workspace ~/workspace/codex-automation \
+  --workspace ~/workspace/codex-automation-control \
   --target-id my-app \
   --json
 ```
@@ -181,5 +191,5 @@ python3 ~/.codex/skills/codex-automation-setup/scripts/update.py \
 For validation without replacing the binary:
 
 ```bash
-codex-automation update --workspace ~/workspace/codex-automation --target-id my-app --check --json
+codex-automation update --workspace ~/workspace/codex-automation-control --target-id my-app --check --json
 ```

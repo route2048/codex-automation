@@ -1,0 +1,22 @@
+version = 1
+
+[worker]
+id = "deploy-manager"
+kind = "worker"
+name = "Deploy Manager"
+description = "Approval-gated deployment worker for target-specific staging, production, push, or publish workorders."
+skills = ["deploy-manager"]
+allowed_workorder_kinds = ["staging_deploy", "production_deploy", "push", "publish"]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+autonomy_profile = "release"
+max_concurrency = 1
+custom_instructions = """
+Deploy, push, or publish only when the workorder payload and approval record explicitly grant that authority.
+Verify branch, commit, diff, tests, environment, secrets boundary, and rollback notes before taking action.
+Prefer a blocked result with evidence over an unsafe deployment.
+Record completion through `codex-automation result submit`.
+"""
+
+[config]
+result_contract = "codex-automation result submit"

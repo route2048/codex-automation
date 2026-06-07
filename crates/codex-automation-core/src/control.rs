@@ -273,6 +273,180 @@ fn ensure_worker_matches_workorder(
     Ok(worker)
 }
 
+fn string_has_high_risk_term(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "deploy",
+        "prod",
+        "production",
+        "publish",
+        "push",
+        "release",
+        "delete",
+        "destroy",
+        "destructive",
+        "migration",
+        "migrate",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+fn string_is_planning_kind(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    ["plan", "readiness", "check", "review", "diagnostic"]
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
+fn value_contains_high_risk_term(value: &Value) -> bool {
+    match value {
+        Value::String(text) => string_has_high_risk_term(text),
+        Value::Array(items) => items.iter().any(value_contains_high_risk_term),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            string_has_high_risk_term(key) && value.as_bool().unwrap_or(true)
+                || value_contains_high_risk_term(value)
+        }),
+        _ => false,
+    }
+}
+
+fn workorder_payload(workorder: &Value) -> Value {
+    workorder
+        .get("payload")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+fn workorder_requires_approval(workorder: &Value) -> bool {
+    let kind = workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if string_has_high_risk_term(kind) && !string_is_planning_kind(kind) {
+        return true;
+    }
+    let payload = workorder_payload(workorder);
+    value_contains_high_risk_term(payload.get("authority").unwrap_or(&Value::Null))
+        || value_contains_high_risk_term(payload.get("authorities").unwrap_or(&Value::Null))
+        || value_contains_high_risk_term(payload.get("grants").unwrap_or(&Value::Null))
+        || value_contains_high_risk_term(payload.get("permissions").unwrap_or(&Value::Null))
+}
+
+fn approved_approval_for_workorder(
+    conn: &Connection,
+    target_id: &str,
+    workorder_id: &str,
+) -> Result<Option<Value>> {
+    conn.query_row(
+        "SELECT id, reason, decided_by, message, updated_at
+         FROM approvals
+         WHERE target_id = ?1
+           AND workorder_id = ?2
+           AND status = 'decided'
+           AND decision = 'approved'
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1",
+        params![target_id, workorder_id],
+        |row| {
+            Ok(json!({
+                "approval_id": row.get::<_, String>(0)?,
+                "reason": row.get::<_, String>(1)?,
+                "decided_by": row.get::<_, Option<String>>(2)?,
+                "message": row.get::<_, Option<String>>(3)?,
+                "updated_at": row.get::<_, String>(4)?,
+            }))
+        },
+    )
+    .optional()
+    .context("failed to query approved approval")
+}
+
+fn approval_policy(worker: &Option<Value>) -> &str {
+    worker
+        .as_ref()
+        .and_then(|payload| payload.get("approval_policy"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn approval_gate_for_dispatch(
+    conn: &Connection,
+    target_id: &str,
+    workorder: &Value,
+    worker: &Option<Value>,
+) -> Result<Value> {
+    let workorder_id = workorder
+        .get("id")
+        .and_then(Value::as_str)
+        .context("workorder id is missing")?;
+    let workorder_status = workorder
+        .get("workorder_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let high_risk = workorder_requires_approval(workorder);
+    let needs_user = workorder_status == "needs_user";
+    if !high_risk && !needs_user {
+        return Ok(json!({
+            "required": false,
+            "status": "not_required",
+            "reason": "workorder kind and payload do not require explicit approval",
+        }));
+    }
+    if high_risk && worker.is_none() {
+        bail!("approval-gated workorder {workorder_id} requires an explicit worker");
+    }
+    let policy = approval_policy(worker);
+    if high_risk && policy == "never" {
+        bail!("worker approval_policy=never cannot run approval-gated workorder {workorder_id}");
+    }
+    let approved = approved_approval_for_workorder(conn, target_id, workorder_id)?;
+    let Some(approval) = approved else {
+        bail!(
+            "workorder {workorder_id} requires an approved approval before dispatch; run `codex-automation approval request {target_id} --workorder-id {workorder_id} --reason \"...\" --json`, then record an approved decision"
+        );
+    };
+    Ok(json!({
+        "required": true,
+        "status": "approved",
+        "reason": if high_risk { "high_risk_workorder" } else { "workorder_needs_user" },
+        "approval_policy": policy,
+        "approval": approval,
+    }))
+}
+
+fn approval_gate_preview(workorder: &Value, worker: &Option<Value>) -> Value {
+    let high_risk = workorder_requires_approval(workorder);
+    let workorder_status = workorder
+        .get("workorder_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let needs_user = workorder_status == "needs_user";
+    json!({
+        "required": high_risk || needs_user,
+        "status": if high_risk || needs_user { "approval_required_for_dispatch" } else { "not_required" },
+        "reason": if high_risk { "high_risk_workorder" } else if needs_user { "workorder_needs_user" } else { "workorder kind and payload do not require explicit approval" },
+        "approval_policy": approval_policy(worker),
+    })
+}
+
+fn approval_gate_block(approval_gate: &Value) -> String {
+    let required = approval_gate
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pretty = serde_json::to_string_pretty(approval_gate).unwrap_or_else(|_| "{}".to_owned());
+    if required {
+        format!(
+            "This workorder is approval-gated. Perform only the high-risk actions explicitly granted by the workorder payload and approval record.\n\n```json\n{pretty}\n```\n"
+        )
+    } else {
+        format!(
+            "No explicit approval gate is required for this handoff.\n\n```json\n{pretty}\n```\n"
+        )
+    }
+}
+
 fn target_payload(conn: &Connection, target_id: &str) -> Result<Value> {
     conn.query_row(
         "SELECT id, workspace_id, repo_path, worktree_path, profile, status, created_at, updated_at
@@ -293,6 +467,250 @@ fn target_payload(conn: &Connection, target_id: &str) -> Result<Value> {
     )
     .optional()?
     .with_context(|| format!("target is not registered: {target_id}"))
+}
+
+fn target_config_path(conn: &Connection, target_id: &str) -> Result<PathBuf> {
+    let control_workspace = control_workspace_path(conn, target_id)?;
+    Ok(control_workspace
+        .join("targets")
+        .join(format!("{target_id}.toml")))
+}
+
+fn target_config(conn: &Connection, target_id: &str) -> Result<toml::Value> {
+    let path = target_config_path(conn, target_id)?;
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read target config {}", display_path(&path)))?;
+    text.parse()
+        .with_context(|| format!("target config TOML is invalid: {}", display_path(&path)))
+}
+
+fn toml_bool(section: Option<&toml::Value>, key: &str, default: bool) -> bool {
+    section
+        .and_then(|value| value.get(key))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn toml_string(section: Option<&toml::Value>, key: &str, default: &str) -> String {
+    section
+        .and_then(|value| value.get(key))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(default)
+        .trim()
+        .to_owned()
+}
+
+fn toml_string_array(section: Option<&toml::Value>, key: &str) -> Vec<String> {
+    section
+        .and_then(|value| value.get(key))
+        .and_then(toml::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn integration_policy(conn: &Connection, target_id: &str) -> Result<Value> {
+    let config = target_config(conn, target_id)?;
+    let section = config.get("integration_policy");
+    let config_path = target_config_path(conn, target_id)?;
+    Ok(json!({
+        "config_path": display_path(&config_path),
+        "auto_merge": toml_bool(section, "auto_merge", false),
+        "auto_commit": toml_bool(section, "auto_commit", true),
+        "mode": toml_string(section, "mode", "fast_forward_only"),
+        "canonical_branch": toml_string(section, "canonical_branch", ""),
+        "canonical_branch_source": toml_string(section, "canonical_branch_source", "unresolved"),
+        "canonical_dirty_policy": toml_string(section, "canonical_dirty_policy", "block"),
+        "worker_base": toml_string(section, "worker_base", "canonical_head"),
+        "push_policy": toml_string(section, "push_policy", "never"),
+        "requires_user_confirmation": toml_bool(section, "requires_user_confirmation", true),
+        "required_tests": toml_string_array(section, "required_tests"),
+        "high_risk_path_patterns": toml_string_array(section, "high_risk_path_patterns"),
+    }))
+}
+
+fn latest_result_for_workorder(
+    conn: &Connection,
+    target_id: &str,
+    workorder_id: &str,
+) -> Result<Option<Value>> {
+    conn.query_row(
+        "SELECT id, status, summary, next_action, created_at
+         FROM results
+         WHERE target_id = ?1 AND workorder_id = ?2
+         ORDER BY id DESC
+         LIMIT 1",
+        params![target_id, workorder_id],
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "status": row.get::<_, String>(1)?,
+                "summary": row.get::<_, String>(2)?,
+                "next_action": row.get::<_, String>(3)?,
+                "created_at": row.get::<_, String>(4)?,
+            }))
+        },
+    )
+    .optional()
+    .context("failed to query latest workorder result")
+}
+
+fn result_allows_integration(status: &str) -> bool {
+    matches!(status, "fixed" | "tests_passed")
+}
+
+fn git_status_paths(root: &Path) -> Result<Vec<String>> {
+    let output = git_required(
+        root,
+        &["status", "--porcelain=v1"],
+        "failed to inspect changed paths",
+    )?;
+    let mut paths = Vec::new();
+    for line in output.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path = line[3..].trim();
+        if path.is_empty() {
+            continue;
+        }
+        let normalized = path.split(" -> ").last().unwrap_or(path).trim().to_owned();
+        paths.push(normalized);
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn git_diff_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{base}..{head}");
+    let output = git_required(
+        root,
+        &["diff", "--name-only", &range],
+        "failed to inspect diff",
+    )?;
+    let mut paths: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn path_matches_risk_pattern(path: &str, pattern: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let pattern = pattern
+        .trim()
+        .trim_matches('*')
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    path == pattern
+        || path.starts_with(&format!("{pattern}/"))
+        || path.contains(&format!("/{pattern}/"))
+        || path.ends_with(&format!("/{pattern}"))
+        || path.contains(&pattern)
+}
+
+fn high_risk_changed_paths(paths: &[String], policy: &Value) -> Vec<String> {
+    let patterns: Vec<String> = policy
+        .get("high_risk_path_patterns")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    paths
+        .iter()
+        .filter(|path| {
+            patterns
+                .iter()
+                .any(|pattern| path_matches_risk_pattern(path, pattern))
+        })
+        .cloned()
+        .collect()
+}
+
+fn command_success(root: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn run_required_tests(worktree_path: &Path, policy: &Value, dry_run: bool) -> Result<Value> {
+    let tests = policy
+        .get("required_tests")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if tests.is_empty() {
+        return Ok(json!({"status": "skipped", "reason": "no_required_tests"}));
+    }
+    let mut results = Vec::new();
+    for test in tests {
+        let command = test
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .context("integration_policy.required_tests items must be non-empty strings")?;
+        if dry_run {
+            results.push(json!({"command": command, "status": "planned"}));
+            continue;
+        }
+        let output = Command::new("sh")
+            .arg("-lc")
+            .arg(command)
+            .current_dir(worktree_path)
+            .output()
+            .with_context(|| format!("failed to run required test command: {command}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let status = output.status.code().unwrap_or(-1);
+        let passed = output.status.success();
+        results.push(json!({
+            "command": command,
+            "status": status,
+            "passed": passed,
+            "stdout": stdout,
+            "stderr": stderr,
+        }));
+        if !passed {
+            return Ok(json!({
+                "status": "failed",
+                "failed_command": command,
+                "results": results,
+            }));
+        }
+    }
+    Ok(json!({"status": "passed", "results": results}))
+}
+
+fn block_integration(reason: &str, details: Value) -> Value {
+    json!({
+        "status": "blocked",
+        "reason": reason,
+        "details": details,
+    })
 }
 
 fn active_workorder(
@@ -395,6 +813,7 @@ fn render_runner_prompt(
     workorder: &Value,
     worker: &Option<Value>,
     custom_instructions: &PromptCustomInstructions,
+    approval_gate: &Value,
 ) -> Result<String> {
     let repo_path = target
         .get("repo_path")
@@ -443,6 +862,7 @@ fn render_runner_prompt(
     );
     let result_command = result_submit_prefix(target_id, workorder_id);
     let repository_state = repository_state_block(target, workorder)?;
+    let approval_gate = approval_gate_block(approval_gate);
     let result_examples = if sandbox == "read-only" || workorder_kind.contains("discovery") {
         format!(
             r#"{result_command} --status discovery_no_findings --summary "..." --next-action no_action --json
@@ -478,12 +898,16 @@ You are acting as a Codex automation worker from a Codex App handoff.
 
 {repository_state}
 
+## Approval Gate
+
+{approval_gate}
+
 ## Operating Boundaries
 
 - Obey the target repository instructions, including AGENTS.md files.
 - Open and work inside the Working directory. Do not edit the canonical repository path directly.
 - Do not specify model or model_reasoning_effort in Codex calls.
-- Do not push, deploy, delete data, or start long-running services unless the workorder explicitly grants that authority.
+- Do not push, deploy, delete data, or start long-running services unless the workorder payload and Approval Gate explicitly grant that authority.
 - Respect the worker sandbox, approval policy, autonomy profile, and instructions below.
 - Record completion through the codex-automation CLI when available. Do not edit SQLite or app-state files by hand.
 
@@ -911,6 +1335,12 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
     let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
     let scan = repo_scan(&repo_path)?;
     let git = inspect_git_state(&repo_path);
+    let integration_policy = integration_policy(conn, target_id).unwrap_or_else(|error| {
+        json!({
+            "status": "unavailable",
+            "reason": error.to_string(),
+        })
+    });
     let dirs = ensure_app_dirs()?;
     let target_segment = path_segment(target_id, "target id")?;
     let pack_root = dirs.artifacts.join("targets").join(target_segment);
@@ -925,6 +1355,7 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
         "generated_at": generated_at,
         "target": target,
         "git": git,
+        "integration_policy": integration_policy,
         "scan": scan,
     });
     fs::write(&pack_path, serde_json::to_string_pretty(&pack)?)
@@ -1392,6 +1823,314 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
     }))
 }
 
+fn integrate_runner(
+    conn: &Connection,
+    target_id: &str,
+    runner: &Value,
+    policy: &Value,
+    dry_run: bool,
+) -> Result<Value> {
+    let runner_id = runner
+        .get("id")
+        .and_then(Value::as_i64)
+        .context("runner id is missing")?;
+    let runner_status = runner
+        .get("runner_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if runner_status != "completed_from_result" {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "skipped",
+            "reason": "runner_not_completed",
+            "runner_status": runner_status,
+        }));
+    }
+    if runner
+        .pointer("/command/integration/status")
+        .and_then(Value::as_str)
+        == Some("integrated")
+    {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "skipped",
+            "reason": "already_integrated",
+        }));
+    }
+    let workorder_id = runner
+        .get("workorder_id")
+        .and_then(Value::as_str)
+        .context("runner workorder_id is missing")?;
+    let Some(result) = latest_result_for_workorder(conn, target_id, workorder_id)? else {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "skipped",
+            "reason": "no_result",
+        }));
+    };
+    let result_status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !result_allows_integration(result_status) {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "skipped",
+            "reason": "result_status_not_integratable",
+            "result": result,
+        }));
+    }
+
+    let target = target_payload(conn, target_id)?;
+    let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
+    let worktree_path = PathBuf::from(value_string(
+        &target,
+        "/worktree_path",
+        "target worktree path",
+    )?);
+    if !worktree_path.is_dir() || !is_git_checkout(&worktree_path) {
+        return Ok(block_integration(
+            "shared_worktree_missing",
+            json!({"worktree_path": display_path(&worktree_path)}),
+        ));
+    }
+
+    let mode = policy
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fast_forward_only");
+    if mode != "fast_forward_only" {
+        return Ok(block_integration(
+            "unsupported_integration_mode",
+            json!({"mode": mode, "supported": ["fast_forward_only"]}),
+        ));
+    }
+    let expected_branch = policy
+        .get("canonical_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let actual_branch = run_git(&repo_path, &["branch", "--show-current"]).unwrap_or_default();
+    if expected_branch.is_empty() {
+        return Ok(block_integration(
+            "canonical_branch_unresolved",
+            json!({"actual_branch": actual_branch}),
+        ));
+    }
+    if actual_branch != expected_branch {
+        return Ok(block_integration(
+            "canonical_branch_mismatch",
+            json!({"expected": expected_branch, "actual": actual_branch}),
+        ));
+    }
+
+    let repo_git = inspect_git_state(&repo_path);
+    let repo_dirty = repo_git
+        .get("dirty")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let dirty_policy = policy
+        .get("canonical_dirty_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("block");
+    if dirty_policy == "block" && repo_dirty {
+        return Ok(block_integration("canonical_repo_dirty", repo_git));
+    }
+
+    let auto_commit = policy
+        .get("auto_commit")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let changed_paths = git_status_paths(&worktree_path)?;
+    let high_risk = high_risk_changed_paths(&changed_paths, policy);
+    if !high_risk.is_empty() {
+        return Ok(block_integration(
+            "high_risk_changed_paths",
+            json!({"paths": high_risk, "all_changed_paths": changed_paths}),
+        ));
+    }
+    if !changed_paths.is_empty() {
+        if !auto_commit {
+            return Ok(block_integration(
+                "worktree_dirty_auto_commit_disabled",
+                json!({"changed_paths": changed_paths}),
+            ));
+        }
+        if dry_run {
+            return Ok(json!({
+                "runner_id": runner_id,
+                "status": "planned",
+                "action": "auto_commit_then_fast_forward",
+                "changed_paths": changed_paths,
+            }));
+        }
+        git_required(
+            &worktree_path,
+            &["add", "--all"],
+            "failed to stage shared worktree changes",
+        )?;
+        let message = format!("codex-automation: integrate {workorder_id}");
+        git_required(
+            &worktree_path,
+            &["commit", "-m", &message],
+            "failed to auto-commit shared worktree changes",
+        )?;
+    }
+
+    let repo_head = git_required(
+        &repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read repo HEAD",
+    )?;
+    let worktree_head = git_required(
+        &worktree_path,
+        &["rev-parse", "HEAD"],
+        "failed to read shared worktree HEAD",
+    )?;
+    if repo_head == worktree_head {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "no_changes",
+            "repo_head": repo_head,
+            "worktree_head": worktree_head,
+        }));
+    }
+    if !command_success(
+        &worktree_path,
+        &["merge-base", "--is-ancestor", &repo_head, &worktree_head],
+    ) {
+        return Ok(block_integration(
+            "not_fast_forward",
+            json!({"repo_head": repo_head, "worktree_head": worktree_head}),
+        ));
+    }
+    let diff_paths = git_diff_paths(&worktree_path, &repo_head, &worktree_head)?;
+    let high_risk = high_risk_changed_paths(&diff_paths, policy);
+    if !high_risk.is_empty() {
+        return Ok(block_integration(
+            "high_risk_committed_paths",
+            json!({"paths": high_risk, "all_changed_paths": diff_paths}),
+        ));
+    }
+
+    let test_result = run_required_tests(&worktree_path, policy, dry_run)?;
+    if test_result.get("status").and_then(Value::as_str) == Some("failed") {
+        return Ok(block_integration("required_tests_failed", test_result));
+    }
+    if dry_run {
+        return Ok(json!({
+            "runner_id": runner_id,
+            "status": "planned",
+            "action": "fast_forward",
+            "repo_head": repo_head,
+            "worktree_head": worktree_head,
+            "changed_paths": diff_paths,
+            "tests": test_result,
+        }));
+    }
+
+    git_required(
+        &repo_path,
+        &["merge", "--ff-only", &worktree_head],
+        "failed to fast-forward canonical repository",
+    )?;
+    let integration = json!({
+        "status": "integrated",
+        "mode": "fast_forward_only",
+        "runner_id": runner_id,
+        "workorder_id": workorder_id,
+        "result": result,
+        "from": repo_head,
+        "to": worktree_head,
+        "branch": actual_branch,
+        "changed_paths": diff_paths,
+        "tests": test_result,
+        "push_policy": policy.get("push_policy").cloned().unwrap_or_else(|| json!("never")),
+        "integrated_at": now_iso(),
+    });
+    write_event(
+        conn,
+        "worktree_integrated",
+        Some(target_id),
+        Some(workorder_id),
+        &integration,
+    )?;
+    Ok(integration)
+}
+
+pub fn integrate_target(conn: &mut Connection, target_id: &str, dry_run: bool) -> Result<Value> {
+    ensure_target_exists(conn, target_id)?;
+    let policy = integration_policy(conn, target_id)?;
+    if !policy
+        .get("auto_merge")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(json!({
+            "status": "disabled",
+            "target_id": target_id,
+            "reason": "auto_merge_disabled",
+            "policy": policy,
+        }));
+    }
+    if policy
+        .get("requires_user_confirmation")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        return Ok(json!({
+            "status": "blocked",
+            "target_id": target_id,
+            "reason": "policy_requires_user_confirmation",
+            "policy": policy,
+        }));
+    }
+    let runners = list_runner_runs(conn, target_id)?;
+    let mut integrations = Vec::new();
+    for runner in runners
+        .get("runner_runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let integration = integrate_runner(conn, target_id, &runner, &policy, dry_run)?;
+        let runner_id = runner
+            .get("id")
+            .and_then(Value::as_i64)
+            .context("runner id is missing")?;
+        let mut command = runner
+            .get("command")
+            .cloned()
+            .context("runner command is missing")?;
+        command["integration"] = integration.clone();
+        if !dry_run {
+            let runner_status = runner
+                .get("runner_status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed_from_result");
+            set_runner_state(conn, target_id, runner_id, runner_status, &command)?;
+        }
+        integrations.push(integration);
+    }
+    let integrated_count = integrations
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("integrated"))
+        .count();
+    let blocked_count = integrations
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("blocked"))
+        .count();
+    Ok(json!({
+        "status": "ok",
+        "target_id": target_id,
+        "dry_run": dry_run,
+        "policy": policy,
+        "integrated_count": integrated_count,
+        "blocked_count": blocked_count,
+        "integrations": integrations,
+    }))
+}
+
 pub fn run_heartbeat(
     conn: &mut Connection,
     target_id: &str,
@@ -1404,6 +2143,7 @@ pub fn run_heartbeat(
     } else {
         refresh_runner_runs(conn, target_id)?
     };
+    let integration = integrate_target(conn, target_id, dry_run)?;
     let pack = if dry_run {
         json!({"status": "planned", "target_id": target_id, "action": "generate_target_pack"})
     } else {
@@ -1489,6 +2229,7 @@ pub fn run_heartbeat(
         "execution": "codex_app_handoff",
         "runner_execution": "package_only",
         "refresh": refresh,
+        "integration": integration,
         "target_pack": pack,
         "actions": actions,
         "dispatch_summary": dispatch_summary,
@@ -1508,7 +2249,7 @@ pub fn dispatch_runner_plan(
     if status == "handoff_ready" {
         bail!("workorder already has a runner handoff: {workorder_id}");
     }
-    if status != "queued" && status != "ready_for_worker" {
+    if status != "queued" && status != "ready_for_worker" && status != "needs_user" {
         bail!("workorder {workorder_id} is not dispatchable from status {status}");
     }
     if let Some(active) = active_workorder(conn, target_id, Some(workorder_id))? {
@@ -1527,8 +2268,11 @@ pub fn dispatch_runner_plan(
     let worker = worker_id
         .map(|id| ensure_worker_matches_workorder(conn, target_id, workorder_id, id))
         .transpose()?;
+    let workorder = get_workorder(conn, target_id, workorder_id)?;
+    let approval_gate = approval_gate_for_dispatch(conn, target_id, &workorder, &worker)?;
     let target = target_payload(conn, target_id)?;
     let worktree = ensure_shared_worktree(conn, target_id, &target)?;
+    let control_workspace = control_workspace_path(conn, target_id)?;
     let working_directory = worktree
         .get("path")
         .and_then(Value::as_str)
@@ -1554,7 +2298,6 @@ pub fn dispatch_runner_plan(
         ],
     )?;
     let runner_id = conn.last_insert_rowid();
-    let workorder = get_workorder(conn, target_id, workorder_id)?;
     let custom_instructions = prompt_custom_instructions(conn, target_id, &worker)?;
     let dirs = ensure_app_dirs()?;
     let target_segment = path_segment(target_id, "target id")?;
@@ -1579,13 +2322,19 @@ pub fn dispatch_runner_plan(
         &workorder,
         &worker,
         &custom_instructions,
+        &approval_gate,
     )?;
     fs::write(&prompt_path, prompt)
         .with_context(|| format!("failed to write {}", display_path(&prompt_path)))?;
     let handoff = format!(
         r#"# Codex Automation Handoff
 
-Open the shared worktree in Codex App and give the worker the contents of:
+This package is for the control-plane thread. Create a Codex App worker thread
+in the control workspace project, then give that worker the contents of:
+
+`{}`
+
+Control workspace project:
 
 `{}`
 
@@ -1610,6 +2359,7 @@ Then run:
 ```
 "#,
         display_path(&prompt_path),
+        display_path(&control_workspace),
         working_directory,
         display_path(&result_path),
     );
@@ -1627,11 +2377,21 @@ Then run:
         "workorder": workorder,
         "working_directory": working_directory,
         "worktree": worktree,
+        "control_workspace": display_path(&control_workspace),
+        "approval_gate": approval_gate,
         "handoff": {
             "status": "ready",
             "medium": "codex_app",
-            "instructions": "Open prompt_path in Codex App or paste its contents into a worker thread. codex-automation does not launch Codex processes.",
+            "instructions": "Create a Codex App worker thread in the control_workspace project and send prompt_path to that thread. The worker prompt tells the worker to open working_directory before reading or editing target source. codex-automation does not launch Codex processes.",
             "result_path": display_path(&result_path)
+        },
+        "codex_app_thread": {
+            "type": "project",
+            "projectId": display_path(&control_workspace),
+            "environment": {
+                "type": "local"
+            },
+            "worker_working_directory": working_directory
         },
         "package": {
             "root": display_path(&package_dir),
@@ -1702,6 +2462,7 @@ pub fn render_prompt_for_workorder(
     let target = target_payload(conn, target_id)?;
     let workorder = get_workorder(conn, target_id, workorder_id)?;
     let custom_instructions = prompt_custom_instructions(conn, target_id, &worker)?;
+    let approval_gate = approval_gate_preview(&workorder, &worker);
     let prompt = render_runner_prompt(
         target_id,
         workorder_id,
@@ -1709,6 +2470,7 @@ pub fn render_prompt_for_workorder(
         &workorder,
         &worker,
         &custom_instructions,
+        &approval_gate,
     )?;
     Ok(json!({
         "status": "rendered",
@@ -1720,6 +2482,7 @@ pub fn render_prompt_for_workorder(
             "target": custom_instructions.target,
             "worker": custom_instructions.worker,
         },
+        "approval_gate": approval_gate,
         "prompt": prompt,
     }))
 }

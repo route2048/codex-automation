@@ -9,11 +9,18 @@ pub const SCHEMA_VERSION: i64 = 3;
 const RESULT_STATUSES: &[&str] = &[
     "approval_required",
     "blocked",
+    "deploy_blocked",
+    "deployed",
     "discovery_findings",
     "discovery_no_findings",
     "failed",
     "fixed",
     "needs_more_investigation",
+    "production_deploy_blocked",
+    "production_deployed",
+    "push_blocked",
+    "push_completed",
+    "release_published",
     "safe_fix_candidate",
     "staging_deploy_blocked",
     "staging_deployed",
@@ -194,7 +201,6 @@ pub fn db_doctor() -> Result<Value> {
         "schema_version": schema_version.and_then(|value| value.parse::<i64>().ok()),
         "database": display_path(&dirs.database),
         "state_root": display_path(&dirs.state_root),
-        "worktrees": display_path(&dirs.worktrees),
         "target_count": target_count,
         "result_count": result_count,
         "workorder_count": workorder_count,
@@ -267,9 +273,22 @@ fn required_string(payload: &Value, key: &str) -> Result<String> {
 
 fn workorder_status_for_result(status: &str) -> &'static str {
     match status {
-        "discovery_no_findings" | "fixed" | "staging_deployed" | "tests_passed" => "completed",
+        "deployed"
+        | "discovery_no_findings"
+        | "fixed"
+        | "production_deployed"
+        | "push_completed"
+        | "release_published"
+        | "staging_deployed"
+        | "tests_passed" => "completed",
         "approval_required" | "safe_fix_candidate" => "needs_user",
-        "failed" | "blocked" | "stale_or_invalid" | "staging_deploy_blocked" => "failed",
+        "deploy_blocked"
+        | "failed"
+        | "blocked"
+        | "production_deploy_blocked"
+        | "push_blocked"
+        | "staging_deploy_blocked"
+        | "stale_or_invalid" => "failed",
         _ => "result_submitted",
     }
 }

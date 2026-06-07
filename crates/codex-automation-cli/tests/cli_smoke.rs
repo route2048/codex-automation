@@ -51,6 +51,26 @@ fn git(path: &Path, args: &[&str]) {
     );
 }
 
+fn git_output(path: &Path, args: &[&str]) -> String {
+    let output = StdCommand::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git output should be utf8")
+        .trim()
+        .to_owned()
+}
+
 fn init_git_repo(path: &Path) {
     git(path, &["init"]);
     git(path, &["config", "user.email", "codex@example.test"]);
@@ -78,7 +98,7 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");
     let init_codex_home = temp.path().join("init-codex-home");
-    let workspace = temp.path().join("codex-automation");
+    let workspace = temp.path().join("codex-automation-control");
     let target = temp.path().join("target-repo");
     std::fs::create_dir(&target).expect("target repo dir");
     std::fs::write(target.join("README.md"), "demo").expect("readme");
@@ -156,6 +176,11 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     assert_eq!(init["target_id"], "demo-init");
     assert_eq!(init["setup_skill"]["status"], "external");
     assert_eq!(init["workspace_action"], "initialized");
+    assert_eq!(init["workspace"]["project_boundary"]["mode"], "git_root");
+    assert_eq!(
+        init["workspace_project_boundary"]["mode"],
+        "existing_git_root"
+    );
     assert_eq!(init["target_registration"]["status"], "registered");
     assert_eq!(init["workspace_destination"]["collision"], false);
     assert_eq!(init["target_git"]["unchanged"], true);
@@ -169,7 +194,68 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     assert_eq!(init["heartbeat"]["status"], "ok");
     assert_eq!(init["heartbeat"]["runner_execution"], "package_only");
     assert!(init["handoff"]["binary_path"].as_str().is_some());
+    assert_eq!(
+        init["handoff"]["next_prompt"],
+        "Create a Codex App control-plane thread from handoff.control_plane_thread. The setup thread should not perform ongoing orchestration itself."
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["codex_app_tool"],
+        "create_thread"
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["requires_saved_project"],
+        true
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["saved_project"]["path"],
+        workspace.to_str().expect("workspace path")
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["saved_project"]["registration_supported_by_cli"],
+        false
+    );
+    assert!(init["handoff"]["control_plane_thread"]["resume_command"]
+        .as_str()
+        .expect("resume command")
+        .contains("update --workspace"));
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["codex_app_target"]["projectId"],
+        workspace.to_str().expect("workspace path")
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["codex_app_target"]["environment"]["type"],
+        "local"
+    );
+    let control_plane_prompt = init["handoff"]["control_plane_thread"]["initial_prompt"]
+        .as_str()
+        .expect("control-plane prompt");
+    assert!(control_plane_prompt.contains("codex-automation control plane"));
+    assert!(control_plane_prompt.contains("runner list demo-init"));
+    assert!(control_plane_prompt.contains("create a Codex App worker thread"));
+    assert!(control_plane_prompt.contains("multiple targets"));
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["project_identity"]["expected_project_root"],
+        workspace.to_str().expect("workspace path")
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["project_identity"]
+            ["must_not_use_parent_workspace"],
+        true
+    );
     assert!(workspace.join("codex-automation.toml").is_file());
+    assert!(workspace.join(".git").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".gitignore")).expect("workspace gitignore"),
+        "worktrees/\n"
+    );
+    let workspace_git_root = git_output(&workspace, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        workspace_git_root,
+        workspace
+            .canonicalize()
+            .expect("workspace canonical path")
+            .to_string_lossy()
+    );
     assert!(workspace.join("targets").join("demo-init.toml").is_file());
     assert!(app_home.join("codex-automation.sqlite").is_file());
     assert!(setup_skill.join("SKILL.md").is_file());
@@ -223,10 +309,56 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
 }
 
 #[test]
+fn cli_workspace_init_creates_project_boundary_inside_parent_git_repo() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let parent = temp.path().join("workspace");
+    std::fs::create_dir(&parent).expect("parent workspace dir");
+    std::fs::write(parent.join("README.md"), "parent workspace").expect("parent readme");
+    init_git_repo(&parent);
+
+    let control_workspace = parent.join("codex-automation-control");
+    let init = run_json(
+        &[
+            "workspace",
+            "init",
+            control_workspace.to_str().expect("control workspace path"),
+        ],
+        &app_home,
+    );
+
+    assert_eq!(init["status"], "initialized");
+    assert_eq!(init["project_boundary"]["mode"], "git_root");
+    assert_eq!(
+        init["project_boundary"]["previous_git_root"]
+            .as_str()
+            .expect("previous git root"),
+        parent
+            .canonicalize()
+            .expect("parent canonical path")
+            .to_string_lossy()
+    );
+    assert_eq!(
+        git_output(&control_workspace, &["rev-parse", "--show-toplevel"]),
+        control_workspace
+            .canonicalize()
+            .expect("control workspace canonical path")
+            .to_string_lossy()
+    );
+    assert_eq!(
+        git_output(&parent, &["rev-parse", "--show-toplevel"]),
+        parent
+            .canonicalize()
+            .expect("parent canonical path")
+            .to_string_lossy()
+    );
+}
+
+#[test]
 fn cli_registers_target_and_records_result() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");
-    let workspace = temp.path().join("codex-automation");
+    let workspace = temp.path().join("codex-automation-control");
     let target = temp.path().join("target-repo");
     std::fs::create_dir(&target).expect("target repo dir");
     std::fs::create_dir_all(target.join(".github").join("workflows")).expect("workflow dir");
@@ -264,6 +396,14 @@ fn cli_registers_target_and_records_result() {
     );
     assert_eq!(init["status"], "initialized");
     assert!(workspace.join("codex-automation.toml").is_file());
+    assert!(workspace.join(".git").is_dir());
+    assert_eq!(
+        git_output(&workspace, &["rev-parse", "--show-toplevel"]),
+        workspace
+            .canonicalize()
+            .expect("workspace canonical path")
+            .to_string_lossy()
+    );
     assert!(workspace.join("targets").is_dir());
     assert!(workspace
         .join("workers")
@@ -278,12 +418,17 @@ fn cli_registers_target_and_records_result() {
         .join("workers")
         .join("release-manager.toml")
         .is_file());
-    assert!(!workspace.join("worktrees").exists());
+    assert!(workspace
+        .join("workers")
+        .join("deploy-manager.example.toml")
+        .is_file());
+    assert!(workspace.join("worktrees").is_dir());
     let workspace_config =
         std::fs::read_to_string(workspace.join("codex-automation.toml")).expect("workspace config");
+    assert!(workspace_config.contains("[workspace_paths]"));
+    assert!(workspace_config.contains("worktrees = "));
     assert!(workspace_config.contains("[app_state]"));
     assert!(workspace_config.contains("database = "));
-    assert!(workspace_config.contains("worktrees = "));
     assert!(workspace_config.contains("logs = "));
     assert!(workspace_config.contains("artifacts = "));
     assert!(workspace_config.contains("backups = "));
@@ -319,6 +464,24 @@ fn cli_registers_target_and_records_result() {
     );
     assert_eq!(target_payload["status"], "registered");
     assert_eq!(target_payload["runtime_state_location"], "app_state");
+    assert_eq!(target_payload["worktree_location"], "control_workspace");
+    assert_eq!(target_payload["integration"]["policy"]["auto_merge"], false);
+    assert_eq!(
+        target_payload["integration"]["policy"]["mode"],
+        "fast_forward_only"
+    );
+    assert_eq!(
+        target_payload["integration"]["policy"]["requires_user_confirmation"],
+        true
+    );
+    assert!(target_payload["integration"]["questions"]
+        .as_array()
+        .expect("integration questions")
+        .iter()
+        .any(|question| question
+            .as_str()
+            .expect("question")
+            .contains("Which branch")));
     assert!(workspace.join("targets").join("demo.toml").is_file());
     assert!(!target.join(".codex-automation").exists());
     let target_config = std::fs::read_to_string(workspace.join("targets").join("demo.toml"))
@@ -327,6 +490,10 @@ fn cli_registers_target_and_records_result() {
     assert!(target_config.contains("custom_instructions"));
     assert!(target_config.contains("logs = "));
     assert!(target_config.contains("artifacts = "));
+    assert!(target_config.contains("[integration_policy]"));
+    assert!(target_config.contains("auto_merge = false"));
+    assert!(target_config.contains("requires_user_confirmation = true"));
+    assert!(target_config.contains("[integration_discovery]"));
 
     let worker = run_json(
         &[
@@ -356,6 +523,7 @@ fn cli_registers_target_and_records_result() {
     let pack = run_json(&["target", "pack", "demo"], &app_home);
     assert_eq!(pack["status"], "generated");
     assert!(pack["pack"]["git"]["status"].as_str().is_some());
+    assert_eq!(pack["pack"]["integration_policy"]["auto_merge"], false);
     let pack_text = std::fs::read_to_string(
         pack["pack_path"]
             .as_str()
@@ -366,11 +534,19 @@ fn cli_registers_target_and_records_result() {
     assert!(pack_text.contains(".github/workflows/ci.yml"));
     assert!(pack_text.contains("repo-maintainer"));
     assert!(pack_text.contains("ops-analyst"));
-    assert!(!pack_text.contains(".env"));
-    assert!(!pack_text.contains(".DS_Store"));
-    assert!(!pack_text.contains(".runtime"));
-    assert!(!pack_text.contains(".pytest_cache"));
-    assert!(!pack_text.contains("out/bundle.js"));
+    let scan_files = pack["pack"]["scan"]["sample_files"]
+        .as_array()
+        .expect("sample files");
+    assert!(!scan_files.iter().any(|value| value == ".env"));
+    assert!(!scan_files.iter().any(|value| value == ".DS_Store"));
+    assert!(!scan_files
+        .iter()
+        .any(|value| value.as_str().expect("sample file").contains(".runtime")));
+    assert!(!scan_files.iter().any(|value| value
+        .as_str()
+        .expect("sample file")
+        .contains(".pytest_cache")));
+    assert!(!scan_files.iter().any(|value| value == "out/bundle.js"));
 
     let submitted = run_json(
         &[
@@ -420,6 +596,22 @@ fn cli_registers_target_and_records_result() {
     assert_eq!(updated["heartbeat"]["dry_run"], true);
     assert_eq!(updated["runner_execution"], "not_supported");
     assert_eq!(updated["runner_handoff"], "codex_app");
+    assert_eq!(
+        updated["handoff"]["control_plane_thread"]["codex_app_tool"],
+        "create_thread"
+    );
+    assert_eq!(
+        updated["handoff"]["control_plane_thread"]["requires_saved_project"],
+        true
+    );
+    assert!(updated["handoff"]["control_plane_thread"]["resume_command"]
+        .as_str()
+        .expect("update resume command")
+        .contains("update --workspace"));
+    assert!(updated["handoff"]["control_plane_thread"]["initial_prompt"]
+        .as_str()
+        .expect("update control-plane prompt")
+        .contains("heartbeat run demo"));
 
     let checked = run_json(
         &[
@@ -495,6 +687,15 @@ fn cli_registers_target_and_records_result() {
     let working_directory = runner["command"]["working_directory"]
         .as_str()
         .expect("working directory");
+    assert_eq!(
+        Path::new(working_directory),
+        workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .join("worktrees")
+            .join("demo")
+            .as_path()
+    );
     assert!(Path::new(working_directory).join(".git").exists());
     assert!(prompt.contains("codex-automation result submit demo --workorder-id wo-2"));
     let rendered = run_json(
@@ -526,12 +727,25 @@ fn cli_registers_target_and_records_result() {
         .as_str()
         .expect("result command")
         .contains("result submit demo --workorder-id wo-2"));
+    assert!(command_json["handoff"]["instructions"]
+        .as_str()
+        .expect("handoff instructions")
+        .contains("Create a Codex App worker thread"));
+    assert_eq!(
+        command_json["codex_app_thread"]["projectId"]
+            .as_str()
+            .expect("worker thread project id"),
+        workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .to_string_lossy()
+    );
     let handoff_path = runner["command"]["package"]["handoff_path"]
         .as_str()
         .expect("handoff path");
-    assert!(std::fs::read_to_string(handoff_path)
-        .expect("handoff should exist")
-        .contains("Codex Automation Handoff"));
+    let handoff_text = std::fs::read_to_string(handoff_path).expect("handoff should exist");
+    assert!(handoff_text.contains("Codex Automation Handoff"));
+    assert!(handoff_text.contains("control-plane thread"));
     let result_path = runner["command"]["package"]["result_path"]
         .as_str()
         .expect("result path");
@@ -597,6 +811,151 @@ fn cli_registers_target_and_records_result() {
 }
 
 #[test]
+fn cli_requires_approval_for_deploy_worker_handoff() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+    init_git_repo(&target);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "release",
+        ],
+        &app_home,
+    );
+    let worker = run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("deploy-manager.example.toml")
+                .to_str()
+                .expect("deploy worker path"),
+        ],
+        &app_home,
+    );
+    assert_eq!(worker["worker_id"], "deploy-manager");
+
+    let workorder = run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "deploy-1",
+            "--kind",
+            "staging_deploy",
+            "--title",
+            "Deploy staging",
+            "--payload-json",
+            r#"{"environment":"staging","authority":{"deploy":true},"rollback":"use previous image"}"#,
+        ],
+        &app_home,
+    );
+    assert_eq!(workorder["workorder_status"], "queued");
+
+    let error = run_failure(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "deploy-1",
+            "--worker",
+            "deploy-manager",
+        ],
+        &app_home,
+    );
+    assert!(error.contains("requires an approved approval before dispatch"));
+    let runners = run_json(&["runner", "list", "demo"], &app_home);
+    assert!(runners["runner_runs"]
+        .as_array()
+        .expect("runner runs")
+        .is_empty());
+
+    let approval = run_json(
+        &[
+            "approval",
+            "request",
+            "demo",
+            "--workorder-id",
+            "deploy-1",
+            "--approval-id",
+            "approval-deploy-1",
+            "--reason",
+            "Approve staging deploy",
+        ],
+        &app_home,
+    );
+    assert_eq!(approval["status"], "pending");
+
+    run_json(
+        &[
+            "approval",
+            "record",
+            "demo",
+            "approval-deploy-1",
+            "--decision",
+            "approved",
+            "--decided-by",
+            "test",
+            "--message",
+            "staging deploy approved",
+        ],
+        &app_home,
+    );
+
+    let runner = run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "deploy-1",
+            "--worker",
+            "deploy-manager",
+        ],
+        &app_home,
+    );
+    assert_eq!(runner["status"], "handoff_ready");
+    assert_eq!(runner["command"]["worker"]["id"], "deploy-manager");
+    assert_eq!(runner["command"]["approval_gate"]["status"], "approved");
+    assert_eq!(
+        runner["command"]["approval_gate"]["approval"]["approval_id"],
+        "approval-deploy-1"
+    );
+    let prompt_path = runner["command"]["package"]["prompt_path"]
+        .as_str()
+        .expect("prompt path");
+    let prompt = std::fs::read_to_string(prompt_path).expect("prompt should exist");
+    assert!(prompt.contains("Approval Gate"));
+    assert!(prompt.contains("approval-deploy-1"));
+    assert!(prompt.contains("staging_deploy"));
+}
+
+#[test]
 fn cli_heartbeat_generates_pack_and_dispatches_ready_work() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");
@@ -655,6 +1014,15 @@ fn cli_heartbeat_generates_pack_and_dispatches_ready_work() {
     let heartbeat_working_directory = heartbeat["dispatched"][0]["command"]["working_directory"]
         .as_str()
         .expect("heartbeat working directory");
+    assert_eq!(
+        Path::new(heartbeat_working_directory),
+        workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .join("worktrees")
+            .join("demo")
+            .as_path()
+    );
     assert!(Path::new(heartbeat_working_directory).join(".git").exists());
     assert!(std::fs::read_to_string(
         heartbeat["target_pack"]["pack_path"]
@@ -672,6 +1040,139 @@ fn cli_heartbeat_generates_pack_and_dispatches_ready_work() {
         "active_workorder_exists"
     );
     assert_eq!(idle_heartbeat["dispatch_summary"]["dispatched_count"], 0);
+}
+
+#[test]
+fn cli_heartbeat_integrates_completed_worktree_on_configured_branch() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo\n").expect("readme");
+    init_git_repo(&target);
+    git(&target, &["branch", "-M", "trunk"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    let target_config_path = workspace.join("targets").join("demo.toml");
+    let target_config = std::fs::read_to_string(&target_config_path).expect("target config");
+    assert!(target_config.contains("canonical_branch = \"trunk\""));
+    std::fs::write(
+        &target_config_path,
+        target_config
+            .replace("auto_merge = false", "auto_merge = true")
+            .replace(
+                "requires_user_confirmation = true",
+                "requires_user_confirmation = false",
+            ),
+    )
+    .expect("enable auto merge");
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "wo-fix",
+            "--kind",
+            "maintenance_fix",
+            "--title",
+            "Update readme",
+            "--payload-json",
+            r#"{"scope":"README.md"}"#,
+        ],
+        &app_home,
+    );
+    let runner = run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "wo-fix",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    let working_directory = runner["command"]["working_directory"]
+        .as_str()
+        .expect("working directory");
+    std::fs::write(
+        Path::new(working_directory).join("README.md"),
+        "demo\nworker change\n",
+    )
+    .expect("worker edit");
+    let result_path = runner["command"]["package"]["result_path"]
+        .as_str()
+        .expect("result path");
+    std::fs::write(
+        result_path,
+        r#"{"workorder_id":"wo-fix","status":"fixed","summary":"updated README","next_action":"no_action"}"#,
+    )
+    .expect("result file");
+
+    let heartbeat = run_json(
+        &["heartbeat", "run", "demo", "--max-dispatches", "0"],
+        &app_home,
+    );
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["integration"]["status"], "ok");
+    assert_eq!(heartbeat["integration"]["integrated_count"], 1);
+    assert_eq!(heartbeat["integration"]["blocked_count"], 0);
+    assert_eq!(
+        heartbeat["integration"]["integrations"][0]["status"],
+        "integrated"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("README.md")).expect("canonical readme"),
+        "demo\nworker change\n"
+    );
+    assert_eq!(git_output(&target, &["branch", "--show-current"]), "trunk");
+    assert!(git_output(&target, &["log", "-1", "--pretty=%s"]).contains("wo-fix"));
+
+    let second_integrate = run_json(&["target", "integrate", "demo"], &app_home);
+    assert_eq!(second_integrate["status"], "ok");
+    assert_eq!(second_integrate["integrations"][0]["status"], "skipped");
+    assert_eq!(
+        second_integrate["integrations"][0]["reason"],
+        "already_integrated"
+    );
 }
 
 #[test]

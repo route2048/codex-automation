@@ -12,8 +12,8 @@ human first.
 - `release`: release preparation is allowed, but push and deploy still require approval.
 
 The current Rust core records the selected profile on each registered target.
-Runner dispatch creates a Codex App handoff package for a worker. It must not
-start headless Codex processes.
+Runner dispatch creates a Codex App handoff package for the control-plane thread
+to give to a worker thread. It must not start headless Codex processes.
 The target profile is an upper bound, not permission to skip explicit approval
 gates.
 

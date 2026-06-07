@@ -3,8 +3,9 @@
 `codex-automation` treats skills as reusable worker operating manuals.
 
 The setup entrypoint is `skills/codex-automation-setup/`. It is the only skill
-normal users install. It bootstraps this tool and hands ongoing work to the CLI
-control surface.
+normal users install. It bootstraps this tool, creates the Codex App
+control-plane thread, and hands ongoing work to that thread plus the CLI control
+surface.
 
 The maintainer verification entrypoint is `skills/codex-automation-dev/`. It
 runs release-readiness checks for this project itself. It is public so
@@ -17,7 +18,8 @@ branches, create tags, and verify GitHub Releases.
 ## Implemented
 
 - `codex-automation-setup`: install, update, doctor, initialize a thin control
-  workspace, register target repos, and explain result submission.
+  workspace, register target repos, create the control-plane thread, and explain
+  result submission.
 - `codex-automation-dev`: verify Rust tests, clean local install, optional
   Docker install, release-packaged setup skill installation, and fixture
   dry-run smoke before publication.
@@ -29,6 +31,8 @@ branches, create tags, and verify GitHub Releases.
   operational evidence.
 - `release-manager`: read-only release-readiness worker with approval gates for
   publishing, deployment, and update decisions.
+- `deploy-manager.example`: disabled example worker generated for targets that
+  explicitly opt into deployment, push, or publish workorders.
 
 ## Worker Model
 
@@ -38,11 +42,24 @@ release/update planning through `release-manager`. Add new workers only when a
 target repeatedly needs a distinct sandbox, approval policy, or expertise
 boundary.
 
+Deployment workers are target-defined extensions, not default automation.
+`workers/deploy-manager.example.toml` can be copied or loaded explicitly, but
+high-risk deploy/push/publish/destructive workorders still require an approved
+approval record before runner dispatch.
+
 Skills are selected through worker definitions. Runner packages include only
-the relevant skill names, worker boundaries, and the current workorder
-contract. Worker handoffs use the shared target worktree as the working
-directory so source edits stay out of the canonical target checkout until a
-merge/apply step handles them.
+the relevant skill names, worker boundaries, and the current workorder contract.
+The setup skill creates the control-plane thread; that thread creates worker
+threads from runner packages. Worker handoffs use the shared target worktree as
+the working directory so source edits stay out of the canonical target checkout
+until a merge/apply step handles them.
+
+Target setup writes an `[integration_policy]` section and an
+`[integration_discovery]` section into `targets/<id>.toml`. The discovery
+records the observed branch instead of assuming `develop`, plus the questions
+that should be confirmed before enabling automatic source integration. Heartbeat
+will only fast-forward the canonical checkout when that policy explicitly opts
+in and all safety gates pass.
 
 Custom instructions live in the same TOML files that define the actor:
 `workers/control-plane.toml`, runnable `workers/*.toml`, and

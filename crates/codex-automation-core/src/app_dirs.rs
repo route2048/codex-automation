@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 pub struct AppDirs {
     pub state_root: PathBuf,
     pub database: PathBuf,
-    pub worktrees: PathBuf,
     pub logs: PathBuf,
     pub artifacts: PathBuf,
     pub backups: PathBuf,
@@ -18,7 +17,6 @@ impl AppDirs {
         json!({
             "state_root": display_path(&self.state_root),
             "database": display_path(&self.database),
-            "worktrees": display_path(&self.worktrees),
             "logs": display_path(&self.logs),
             "artifacts": display_path(&self.artifacts),
             "backups": display_path(&self.backups),
@@ -84,7 +82,6 @@ pub fn app_dirs() -> Result<AppDirs> {
     let state_root = resolve_state_root()?;
     Ok(AppDirs {
         database: state_root.join("codex-automation.sqlite"),
-        worktrees: state_root.join("worktrees"),
         logs: state_root.join("logs"),
         artifacts: state_root.join("artifacts"),
         backups: state_root.join("backups"),
@@ -96,8 +93,6 @@ pub fn ensure_app_dirs() -> Result<AppDirs> {
     let dirs = app_dirs()?;
     std::fs::create_dir_all(&dirs.state_root)
         .with_context(|| format!("failed to create {}", display_path(&dirs.state_root)))?;
-    std::fs::create_dir_all(&dirs.worktrees)
-        .with_context(|| format!("failed to create {}", display_path(&dirs.worktrees)))?;
     std::fs::create_dir_all(&dirs.logs)
         .with_context(|| format!("failed to create {}", display_path(&dirs.logs)))?;
     std::fs::create_dir_all(&dirs.artifacts)
@@ -117,6 +112,7 @@ pub fn paths_summary(workspace: Option<&Path>) -> Result<Value> {
             "config": path_json(&path.join("codex-automation.toml")),
             "targets": path_json(&path.join("targets")),
             "workers": path_json(&path.join("workers")),
+            "worktrees": path_json(&path.join("worktrees")),
             "reports": path_json(&path.join("reports")),
         })
     });
@@ -130,7 +126,6 @@ pub fn paths_summary(workspace: Option<&Path>) -> Result<Value> {
         "app_state": {
             "state_root": path_json(&dirs.state_root),
             "database": path_json(&dirs.database),
-            "worktrees": path_json(&dirs.worktrees),
             "logs": path_json(&dirs.logs),
             "artifacts": path_json(&dirs.artifacts),
             "backups": path_json(&dirs.backups),

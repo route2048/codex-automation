@@ -76,6 +76,19 @@ def copy_skill(source: Path, destination: Path) -> dict[str, Any]:
     return {"status": "installed", "path": str(destination)}
 
 
+def initialize_git_fixture(path: Path) -> dict[str, Any]:
+    """Make the copied fixture a real Git checkout for worktree-based smoke tests."""
+    commands = [
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "codex@example.test"],
+        ["git", "config", "user.name", "Codex Automation Test"],
+        ["git", "add", "."],
+        ["git", "commit", "-q", "-m", "fixture"],
+    ]
+    records = [run_command(command, cwd=path) for command in commands]
+    return {"status": "initialized", "commands": records}
+
+
 def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: bool) -> dict[str, Any]:
     """Run the clean install smoke."""
     temp_context = tempfile.TemporaryDirectory(prefix="codex-automation-clean-")
@@ -95,6 +108,7 @@ def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: b
     clones = temp_root / "clones"
     target = temp_root / "target"
     shutil.copytree(fixture, target)
+    target_git = initialize_git_fixture(target)
 
     install = run_command(
         [
@@ -171,6 +185,14 @@ def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: b
         raise AssertionError("control workspace config was not written")
     if not (app_home / "codex-automation.sqlite").is_file():
         raise AssertionError("SQLite app database was not created")
+    expected_worktree = control.resolve() / "worktrees" / target_id
+    setup_worktree = Path(str(setup.get("target_registration", {}).get("worktree_path", "")))
+    if setup_worktree != expected_worktree:
+        raise AssertionError(f"worktree path was {setup_worktree}, expected {expected_worktree}")
+    if not (expected_worktree / ".git").exists():
+        raise AssertionError("control workspace worktree was not created")
+    if (app_home / "worktrees").exists():
+        raise AssertionError("app-state worktrees directory should not be created")
     dispatched = setup.get("heartbeat", {}).get("dispatched", [])
     if not any(item.get("status") == "handoff_ready" for item in dispatched):
         raise AssertionError("setup heartbeat did not create a runner handoff")
@@ -189,11 +211,13 @@ def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: b
             "doctor": doctor["status"],
             "db_doctor": db["status"],
             "skill_install": skill_install["status"],
+            "target_git": target_git["status"],
             "setup": setup["status"],
             "target_pack": target_pack["status"],
             "heartbeat": heartbeat["status"],
             "target_clean": not (target / ".codex-automation").exists(),
             "control_workspace": str(control / "codex-automation.toml"),
+            "control_worktree": str(expected_worktree),
             "database": str(app_home / "codex-automation.sqlite"),
         },
     }
