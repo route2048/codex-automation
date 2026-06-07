@@ -74,6 +74,10 @@ enum Command {
         #[command(subcommand)]
         command: RunnerCommand,
     },
+    Supervisor {
+        #[command(subcommand)]
+        command: SupervisorCommand,
+    },
     Approval {
         #[command(subcommand)]
         command: ApprovalCommand,
@@ -358,6 +362,34 @@ struct RunnerRefreshArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum SupervisorCommand {
+    Install(SupervisorInstallArgs),
+    Status(SupervisorStatusArgs),
+}
+
+#[derive(Debug, Args)]
+struct SupervisorInstallArgs {
+    target_id: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long)]
+    thread_id: String,
+    #[arg(long)]
+    automation_id: String,
+    #[arg(long, default_value = "paused")]
+    status: String,
+    #[arg(long, default_value = "manual")]
+    source: String,
+}
+
+#[derive(Debug, Args)]
+struct SupervisorStatusArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    target_id: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
 enum ApprovalCommand {
     Request(ApprovalRequestArgs),
     List(ApprovalListArgs),
@@ -553,6 +585,19 @@ fn run(command: Command) -> Result<Value> {
                 control::refresh_runner_runs(&mut conn, &args.target_id)
             }
         },
+        Command::Supervisor { command } => match command {
+            SupervisorCommand::Install(args) => workspace::install_supervisor(
+                &args.workspace,
+                &args.target_id,
+                &args.thread_id,
+                &args.automation_id,
+                &args.status,
+                &args.source,
+            ),
+            SupervisorCommand::Status(args) => {
+                workspace::supervisor_status(&args.workspace, args.target_id.as_deref())
+            }
+        },
         Command::Approval { command } => match command {
             ApprovalCommand::Request(args) => {
                 let conn = storage::connect()?;
@@ -659,8 +704,13 @@ fn control_plane_thread_handoff(
     source: &str,
 ) -> Value {
     let control_workspace_path = display_path(control_workspace);
+    let supervisor_state_path = display_path(&control_workspace.join("control-plane-state.toml"));
     let resume_command = format!(
         "{binary_path} update --workspace {control_workspace_path} --target-id {target_id} --check --json"
+    );
+    let heartbeat_name = format!("codex-automation-{target_id}-control-plane-heartbeat");
+    let record_command_template = format!(
+        "{binary_path} supervisor install {target_id} --workspace {control_workspace_path} --thread-id <created_control_plane_thread_id> --automation-id <created_heartbeat_automation_id> --status <created_heartbeat_status> --source {source} --json"
     );
     json!({
         "status": "ready",
@@ -689,6 +739,28 @@ fn control_plane_thread_handoff(
             "must_not_use_parent_workspace": true,
             "reason": "control workspaces can supervise multiple targets and must run as their own Codex App project",
         },
+        "supervisor_install": {
+            "status": "required",
+            "policy": {
+                "discard_existing_heartbeats": true,
+                "reuse_existing_heartbeat": false,
+                "setup_complete_requires_recorded_heartbeat": true,
+                "activation_requires_user_confirmation": true,
+                "reason": "stale heartbeat automations can keep pointing at retired control-plane threads",
+            },
+            "heartbeat_automation": {
+                "codex_app_tool": "automation_update",
+                "kind": "heartbeat",
+                "name": heartbeat_name,
+                "rrule": "RRULE:FREQ=MINUTELY;INTERVAL=30",
+                "status": "PAUSED",
+                "target_thread_id_source": "created_control_plane_thread_id",
+                "prompt": render_control_plane_heartbeat_prompt(target_id, &control_workspace_path, binary_path),
+            },
+            "state_file": supervisor_state_path,
+            "record_command_template": record_command_template,
+            "completion_gate": "After create_thread succeeds, delete or retire stale matching heartbeat automations, create a new heartbeat targeting the created control-plane thread, record both ids and the heartbeat status with supervisor install, then report setup complete. Keep the heartbeat PAUSED unless the user explicitly asks to start it.",
+        },
         "suggested_title": "codex-automation control plane",
         "initial_prompt": render_control_plane_thread_prompt(
             target_id,
@@ -696,8 +768,18 @@ fn control_plane_thread_handoff(
             binary_path,
         ),
         "resume_command": resume_command,
-        "after_create": "The setup thread should report the new control-plane thread id and stop doing orchestration work itself."
+        "after_create": "Create a fresh heartbeat automation for the new control-plane thread, record it with supervisor install, then report the ids, heartbeat status, and stop doing orchestration work in the setup thread. Keep the heartbeat PAUSED unless the user explicitly asks to start it."
     })
+}
+
+fn render_control_plane_heartbeat_prompt(
+    target_id: &str,
+    control_workspace: &str,
+    binary_path: &str,
+) -> String {
+    format!(
+        "Run one bounded codex-automation control-plane heartbeat for target `{target_id}`. Confirm the control-plane thread is running from `{control_workspace}`; if the current directory or Git top-level is different, stop and report the incorrect root. Use `{binary_path}` for commands. Reconcile DB, paths, supervisor status, target status, runner list, and result list; refresh runner state; then run one bounded heartbeat. If a runner package is `handoff_ready`, create the Codex App worker thread from that package prompt in the same control workspace project. If a worker result was submitted, run `runner refresh`, inspect `result list`, then run one more bounded heartbeat. Do not edit the canonical target repository directly. Do not push, deploy, delete, migrate, publish, or change provider state unless an explicit workorder payload and approval gate grant that authority. Report the current target status, supervisor generation, active workorder, runner package, worker thread ids created, and any user decision needed in concise Japanese."
+    )
 }
 
 fn render_control_plane_thread_prompt(
@@ -723,6 +805,7 @@ pwd
 git rev-parse --show-toplevel
 {binary_path} db doctor --json
 {binary_path} paths --workspace . --json
+{binary_path} supervisor status --workspace . {target_id} --json
 {binary_path} target status {target_id} --json
 {binary_path} runner list {target_id} --json
 {binary_path} result list {target_id} --json
@@ -733,6 +816,7 @@ Control-plane duties:
 
 - First verify that `pwd` and `git rev-parse --show-toplevel` resolve to `{control_workspace}`. If this thread is running from a parent workspace project, stop and report the incorrect project root.
 - Treat this thread as the long-running supervisor for this control workspace. It may supervise multiple targets; `{target_id}` is only the initial target.
+- Treat `control-plane-state.toml` as the local supervisor generation record. If this thread has not been installed with a fresh heartbeat automation, report `pending_supervisor_install`. If the recorded heartbeat is PAUSED, report that recurring heartbeat is installed but not running.
 - Read `AGENTS.md`, `README.md`, `workers/control-plane.toml`, and `targets/{target_id}.toml` before changing orchestration.
 - Do not edit the canonical target repository directly.
 - When a runner package is `handoff_ready`, create a Codex App worker thread in this control workspace project and send it the package `prompt.md` contents. The worker prompt tells the worker to open the package `working_directory` under `worktrees/<target-id>/`.
@@ -1074,7 +1158,7 @@ fn run_init(args: InitArgs) -> Result<Value> {
             "target_config_path": target_config_path,
             "worker_config_paths": worker_config_paths,
             "control_plane_thread": control_plane_thread,
-            "next_prompt": "Create a Codex App control-plane thread from handoff.control_plane_thread. The setup thread should not perform ongoing orchestration itself.",
+            "next_prompt": "Create a Codex App control-plane thread from handoff.control_plane_thread, discard stale heartbeat automations, create a fresh PAUSED heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread unless the user explicitly asks to start it.",
         },
     }))
 }

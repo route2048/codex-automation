@@ -2,12 +2,14 @@ use crate::app_dirs::{display_path, ensure_app_dirs};
 use crate::storage::{connect, now_iso, write_event};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const WORKSPACE_CONFIG: &str = "codex-automation.toml";
+const SUPERVISOR_STATE: &str = "control-plane-state.toml";
 const CONTROL_WORKSPACE_README: &str = include_str!("../templates/control-workspace/README.md");
 const CONTROL_WORKSPACE_AGENTS: &str = include_str!("../templates/control-workspace/AGENTS.md");
 const CONTROL_WORKSPACE_GITIGNORE: &str = "worktrees/\n";
@@ -90,6 +92,72 @@ pub fn validate_target_id(target_id: &str) -> Result<()> {
 
 fn workspace_config_path(workspace: &Path) -> PathBuf {
     workspace.join(WORKSPACE_CONFIG)
+}
+
+fn supervisor_state_path(workspace: &Path) -> PathBuf {
+    workspace.join(SUPERVISOR_STATE)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SupervisorStateFile {
+    version: u32,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    targets: Vec<SupervisorTargetState>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SupervisorTargetState {
+    target_id: String,
+    control_plane_thread_id: String,
+    heartbeat_automation_id: String,
+    generation: u64,
+    status: String,
+    source: String,
+    installed_at: String,
+    updated_at: String,
+    #[serde(default)]
+    retired_thread_ids: Vec<String>,
+    #[serde(default)]
+    retired_automation_ids: Vec<String>,
+}
+
+fn default_supervisor_state() -> SupervisorStateFile {
+    SupervisorStateFile {
+        version: 1,
+        updated_at: now_iso(),
+        targets: Vec::new(),
+    }
+}
+
+fn read_supervisor_state(workspace: &Path) -> Result<SupervisorStateFile> {
+    let path = supervisor_state_path(workspace);
+    if !path.exists() {
+        return Ok(default_supervisor_state());
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", display_path(&path)))?;
+    let mut state: SupervisorStateFile = toml::from_str(&text)
+        .with_context(|| format!("supervisor state is invalid: {}", display_path(&path)))?;
+    if state.version == 0 {
+        state.version = 1;
+    }
+    Ok(state)
+}
+
+fn write_supervisor_state(workspace: &Path, state: &SupervisorStateFile) -> Result<()> {
+    let path = supervisor_state_path(workspace);
+    let text = toml::to_string_pretty(state)
+        .with_context(|| format!("failed to serialize {}", display_path(&path)))?;
+    fs::write(&path, text).with_context(|| format!("failed to write {}", display_path(&path)))?;
+    Ok(())
+}
+
+fn push_unique(values: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !values.iter().any(|existing| existing == value) {
+        values.push(value.to_owned());
+    }
 }
 
 fn workspace_id_from_config(workspace: &Path) -> Result<String> {
@@ -499,6 +567,9 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
     )?;
     write_text_if_missing(&workspace.join("AGENTS.md"), CONTROL_WORKSPACE_AGENTS)?;
     write_text_if_missing(&workspace.join(".gitignore"), CONTROL_WORKSPACE_GITIGNORE)?;
+    if !supervisor_state_path(&workspace).exists() {
+        write_supervisor_state(&workspace, &default_supervisor_state())?;
+    }
     for (file_name, text) in DEFAULT_WORKER_TEMPLATES {
         write_text_if_missing(&workspace.join("workers").join(file_name), text)?;
     }
@@ -532,6 +603,7 @@ pub fn initialize_workspace(path: &Path, name: Option<&str>, overwrite: bool) ->
         "workspace_id": workspace_id,
         "workspace": display_path(&workspace),
         "config_path": display_path(&config_path),
+        "supervisor_state_path": display_path(&supervisor_state_path(&workspace)),
         "project_boundary": project_boundary,
         "app_state": ensure_app_dirs()?.as_json(),
     }))
@@ -563,6 +635,7 @@ fn ensure_workspace_registered(conn: &Connection, workspace: &Path) -> Result<St
 pub fn workspace_status(path: &Path) -> Result<Value> {
     let workspace = path.expand_home()?;
     let workspace_id = workspace_id_from_config(&workspace)?;
+    let supervisor = supervisor_status(&workspace, None)?;
     let conn = connect()?;
     let registered: Option<String> = conn
         .query_row(
@@ -597,6 +670,118 @@ pub fn workspace_status(path: &Path) -> Result<Value> {
         "workspace": display_path(&workspace),
         "registered": registered.is_some(),
         "targets": targets,
+        "supervisor": supervisor,
+    }))
+}
+
+pub fn supervisor_status(workspace: &Path, target_id: Option<&str>) -> Result<Value> {
+    let workspace = workspace.expand_home()?;
+    let workspace_id = workspace_id_from_config(&workspace)?;
+    let path = supervisor_state_path(&workspace);
+    let exists = path.exists();
+    let state = read_supervisor_state(&workspace)?;
+    let targets: Vec<Value> = state
+        .targets
+        .iter()
+        .filter(|entry| {
+            target_id
+                .map(|requested| requested == entry.target_id)
+                .unwrap_or(true)
+        })
+        .map(|entry| {
+            json!({
+                "target_id": entry.target_id,
+                "control_plane_thread_id": entry.control_plane_thread_id,
+                "heartbeat_automation_id": entry.heartbeat_automation_id,
+                "generation": entry.generation,
+                "status": entry.status,
+                "source": entry.source,
+                "installed_at": entry.installed_at,
+                "updated_at": entry.updated_at,
+                "retired_thread_ids": entry.retired_thread_ids,
+                "retired_automation_ids": entry.retired_automation_ids,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "status": "ok",
+        "workspace_id": workspace_id,
+        "workspace": display_path(&workspace),
+        "state_path": display_path(&path),
+        "state_exists": exists,
+        "version": state.version,
+        "updated_at": state.updated_at,
+        "targets": targets,
+    }))
+}
+
+pub fn install_supervisor(
+    workspace: &Path,
+    target_id: &str,
+    thread_id: &str,
+    automation_id: &str,
+    status: &str,
+    source: &str,
+) -> Result<Value> {
+    validate_target_id(target_id)?;
+    if thread_id.trim().is_empty() {
+        bail!("--thread-id is required");
+    }
+    if automation_id.trim().is_empty() {
+        bail!("--automation-id is required");
+    }
+    let workspace = workspace.expand_home()?;
+    let workspace_id = workspace_id_from_config(&workspace)?;
+    let mut state = read_supervisor_state(&workspace)?;
+    let now = now_iso();
+    state.version = 1;
+    state.updated_at = now.clone();
+    let mut retired_thread_ids = Vec::new();
+    let mut retired_automation_ids = Vec::new();
+    let mut generation = 1;
+    let mut installed_at = now.clone();
+    state.targets.retain(|entry| {
+        if entry.target_id == target_id {
+            generation = entry.generation.saturating_add(1);
+            installed_at = entry.installed_at.clone();
+            retired_thread_ids = entry.retired_thread_ids.clone();
+            retired_automation_ids = entry.retired_automation_ids.clone();
+            if entry.control_plane_thread_id != thread_id {
+                push_unique(&mut retired_thread_ids, &entry.control_plane_thread_id);
+            }
+            if entry.heartbeat_automation_id != automation_id {
+                push_unique(&mut retired_automation_ids, &entry.heartbeat_automation_id);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    state.targets.push(SupervisorTargetState {
+        target_id: target_id.to_owned(),
+        control_plane_thread_id: thread_id.to_owned(),
+        heartbeat_automation_id: automation_id.to_owned(),
+        generation,
+        status: status.to_owned(),
+        source: source.to_owned(),
+        installed_at,
+        updated_at: now,
+        retired_thread_ids,
+        retired_automation_ids,
+    });
+    state.targets.sort_by(|left, right| {
+        left.target_id
+            .cmp(&right.target_id)
+            .then(left.generation.cmp(&right.generation))
+    });
+    write_supervisor_state(&workspace, &state)?;
+    let status = supervisor_status(&workspace, Some(target_id))?;
+    Ok(json!({
+        "status": "installed",
+        "workspace_id": workspace_id,
+        "target_id": target_id,
+        "state_path": display_path(&supervisor_state_path(&workspace)),
+        "supervisor": status,
     }))
 }
 

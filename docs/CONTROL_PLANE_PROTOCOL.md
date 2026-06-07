@@ -7,6 +7,22 @@ rooted at the generated control workspace. That control-plane thread supervises
 heartbeats and creates worker threads from runner handoff packages; the setup
 thread should not become the long-running supervisor.
 
+Thread creation is not enough to complete setup. After creating the
+control-plane thread, setup must discard stale heartbeat automations, create a
+fresh heartbeat targeting the new thread, and record both ids. Keep the new
+heartbeat `PAUSED` unless the user explicitly asks to start it:
+
+```bash
+codex-automation supervisor install <target-id> \
+  --thread-id <created-control-plane-thread-id> \
+  --automation-id <created-heartbeat-automation-id> \
+  --status <heartbeat-status> \
+  --source setup \
+  --json
+```
+
+Until that record exists, the state is `pending_supervisor_install`.
+
 Codex App project threads require a saved project. When the control workspace is
 not yet registered as a saved project, setup must stop with the exact path and a
 resume command instead of creating a thread in a parent workspace project.
@@ -14,6 +30,8 @@ resume command instead of creating a thread in a parent workspace project.
 ## State Owners
 
 - Thin control workspace: human-facing config and reports.
+- Control workspace `control-plane-state.toml`: active supervisor thread and
+  heartbeat automation generation per target.
 - SQLite app database: workspaces, targets, workers, workorders, results,
   approvals, loop runs, runner package records, and events.
 - Control workspace `worktrees/`: shared worker Git worktrees.
@@ -242,6 +260,12 @@ The heartbeat refreshes runner state, regenerates the target pack, advances one
 loop step, selects a compatible worker for ready work, materializes the shared
 worktree, and creates one runner handoff package. It does not launch Codex
 processes.
+
+The Codex App heartbeat automation must target the control-plane thread recorded
+by `codex-automation supervisor status <target-id> --json`. Do not reuse a
+heartbeat automation whose `target_thread_id` points at an older thread; retire
+it and create a fresh heartbeat for the new supervisor generation. Creating and
+recording the heartbeat is separate from starting it.
 
 ## Runner
 

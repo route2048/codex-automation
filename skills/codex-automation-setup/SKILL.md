@@ -114,8 +114,18 @@ repository to `codex-automation`.
 12. Start the control plane by creating a new Codex App thread from the `init`
     output. Use `handoff.control_plane_thread.codex_app_target` as the
     `create_thread` target and `handoff.control_plane_thread.initial_prompt` as
-    the prompt. The setup thread must not keep doing orchestration work after the
-    control-plane thread is created.
+    the prompt. Thread creation alone is not a completed supervisor install.
+    After `create_thread` succeeds, read
+    `handoff.control_plane_thread.supervisor_install`.
+    Use the Codex App `automation_update` tool to delete or retire stale
+    heartbeat automations for this target/control workspace, then create a fresh
+    heartbeat automation targeting the newly created control-plane thread. Keep
+    the new heartbeat `PAUSED` unless the user explicitly asks to start it. Do
+    not reuse a heartbeat whose `target_thread_id` points at an older thread.
+    Record the new thread id and heartbeat automation id with:
+    `codex-automation supervisor install <target-id> --workspace <control-workspace> --thread-id <created-thread-id> --automation-id <created-automation-id> --status <heartbeat-status> --source setup --json`.
+    The setup thread must not keep doing orchestration work after this
+    supervisor install is recorded.
 13. Before creating the thread, read
     `handoff.control_plane_thread.saved_project`. Codex App `create_thread`
     requires the control workspace to already be a saved project. If the exact
@@ -123,7 +133,8 @@ repository to `codex-automation`.
     to add that exact path as a Codex App project. Include the path and
     `handoff.control_plane_thread.resume_command`, then wait for the user to say
     to continue. Do not create the thread in a parent workspace project.
-14. Report the new control-plane thread id to the user. If the Codex App
+14. Report the new control-plane thread id and heartbeat automation id to the
+    user only after `supervisor install` succeeds. If the Codex App
     `create_thread` tool is unavailable, or if saved-project registration is
     missing, stop and report that setup reached `ready_for_handoff` but could not
     launch the control-plane thread; do not silently continue as the control
@@ -131,6 +142,10 @@ repository to `codex-automation`.
     If the created thread starts in a parent workspace project instead of the
     exact control workspace, treat that as setup failure and do not continue
     orchestration in the wrong project.
+    If `automation_update` is unavailable, or if a fresh heartbeat cannot be
+    created and recorded, report `pending_supervisor_install` instead of saying
+    setup is complete. If the heartbeat is recorded but paused, report
+    `supervisor_installed_heartbeat_paused` rather than implying it is running.
 15. To reset a local setup, preview with:
     `codex-automation uninstall --workspace <control-workspace> --json`.
 16. Remove generated state only with explicit flags:
@@ -146,11 +161,17 @@ repository to `codex-automation`.
   the target repo during setup.
 - Treat `codex-automation.toml`, `targets/<id>.toml`, and SQLite as the source
   of truth.
+- Treat `control-plane-state.toml` as the control workspace supervisor
+  generation record. Stale control-plane threads or heartbeat automations must
+  not be treated as active if this file points at a newer generation.
 - Do not treat email, silence, or generated summaries as approvals.
 - Do not enable auto-commit during setup. It is a post-bootstrap control-plane
   operation and must be represented as an explicit CLI policy.
 - Do not start detached or headless Codex runners during setup. The supported
   path is Codex App handoff plus result ingestion.
+- Do not edit Codex App automation TOML files by hand. Use the app
+  `automation_update` tool, then record the resulting automation id with
+  `codex-automation supervisor install`.
 - Do not ask the user to install the binary manually when this skill can install
   a released binary itself.
 - Do not ask the user to manually open the generated control workspace. This
@@ -188,8 +209,10 @@ targets, regenerates the target pack when `--target-id` is provided, and runs a
 heartbeat dry-run. It must not start detached runners during update. When both
 `--workspace` and `--target-id` are provided, use
 `handoff.control_plane_thread` to create or restart the control-plane thread
-after the update. If the wrapper is not available, `state_update.handoff` has
-the same handoff payload.
+after the update. Complete the supervisor install by creating a fresh heartbeat
+automation for that new thread and recording it with `supervisor install`. Keep
+the heartbeat paused unless the user explicitly asks to start it. If the wrapper
+is not available, `state_update.handoff` has the same handoff payload.
 Binary download checksum verification is fail-closed by default. Use
 `--allow-missing-checksum` only for trusted local testing.
 

@@ -130,6 +130,14 @@ resolved binary path, so agents can use an absolute command when
 `codex-automation` is not on `PATH`. Setup output includes target Git state
 before and after setup, plus an `unchanged` flag.
 
+Creating the control-plane thread is only part of setup. The handoff also
+includes a `supervisor_install` payload: agents should discard stale heartbeat
+automations, create a fresh heartbeat targeting the new control-plane thread,
+then record the pair with `codex-automation supervisor install`. The new
+heartbeat should stay `PAUSED` unless the user explicitly asks to start it.
+Until that record exists in `control-plane-state.toml`, the supervisor is
+pending.
+
 Target setup also records integration discovery in
 `codex-automation-control/targets/<id>.toml`. It captures the observed current
 branch, `origin/HEAD` when available, upstream, dirty state, default high-risk

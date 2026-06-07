@@ -18,8 +18,9 @@ branches, create tags, and verify GitHub Releases.
 ## Implemented
 
 - `codex-automation-setup`: install, update, doctor, initialize a thin control
-  workspace, register target repos, create the control-plane thread, and explain
-  result submission.
+  workspace, register target repos, create the control-plane thread, create a
+  fresh paused heartbeat automation for that thread, record the supervisor
+  generation, and explain result submission.
 - `codex-automation-dev`: verify Rust tests, clean local install, optional
   Docker install, release-packaged setup skill installation, and fixture
   dry-run smoke before publication.
@@ -49,9 +50,13 @@ approval record before runner dispatch.
 
 Skills are selected through worker definitions. Runner packages include only
 the relevant skill names, worker boundaries, and the current workorder contract.
-The setup skill creates the control-plane thread; that thread creates worker
-threads from runner packages. Worker handoffs use the shared target worktree as
-the working directory so source edits stay out of the canonical target checkout
+The setup skill creates the control-plane thread, discards stale heartbeat
+automations, creates a fresh heartbeat for the new thread, keeps it paused
+unless the user explicitly asks to start it, and records both ids with
+`codex-automation supervisor install`. A setup that stops after thread creation
+is `pending_supervisor_install`. The control-plane thread creates worker threads
+from runner packages. Worker handoffs use the shared target worktree as the
+working directory so source edits stay out of the canonical target checkout
 until a merge/apply step handles them.
 
 Target setup writes an `[integration_policy]` section and an

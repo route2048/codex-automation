@@ -196,7 +196,7 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     assert!(init["handoff"]["binary_path"].as_str().is_some());
     assert_eq!(
         init["handoff"]["next_prompt"],
-        "Create a Codex App control-plane thread from handoff.control_plane_thread. The setup thread should not perform ongoing orchestration itself."
+        "Create a Codex App control-plane thread from handoff.control_plane_thread, discard stale heartbeat automations, create a fresh PAUSED heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread unless the user explicitly asks to start it."
     );
     assert_eq!(
         init["handoff"]["control_plane_thread"]["codex_app_tool"],
@@ -219,6 +219,41 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
         .expect("resume command")
         .contains("update --workspace"));
     assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["status"],
+        "required"
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["policy"]
+            ["discard_existing_heartbeats"],
+        true
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["policy"]
+            ["activation_requires_user_confirmation"],
+        true
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["heartbeat_automation"]
+            ["status"],
+        "PAUSED"
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["heartbeat_automation"]
+            ["codex_app_tool"],
+        "automation_update"
+    );
+    assert_eq!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["heartbeat_automation"]
+            ["target_thread_id_source"],
+        "created_control_plane_thread_id"
+    );
+    assert!(
+        init["handoff"]["control_plane_thread"]["supervisor_install"]["record_command_template"]
+            .as_str()
+            .expect("record command")
+            .contains("supervisor install demo-init")
+    );
+    assert_eq!(
         init["handoff"]["control_plane_thread"]["codex_app_target"]["projectId"],
         workspace.to_str().expect("workspace path")
     );
@@ -231,6 +266,9 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
         .expect("control-plane prompt");
     assert!(control_plane_prompt.contains("codex-automation control plane"));
     assert!(control_plane_prompt.contains("runner list demo-init"));
+    assert!(control_plane_prompt.contains("supervisor status --workspace . demo-init"));
+    assert!(control_plane_prompt.contains("pending_supervisor_install"));
+    assert!(control_plane_prompt.contains("recurring heartbeat is installed but not running"));
     assert!(control_plane_prompt.contains("create a Codex App worker thread"));
     assert!(control_plane_prompt.contains("multiple targets"));
     assert_eq!(
@@ -243,6 +281,7 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
         true
     );
     assert!(workspace.join("codex-automation.toml").is_file());
+    assert!(workspace.join("control-plane-state.toml").is_file());
     assert!(workspace.join(".git").is_dir());
     assert_eq!(
         std::fs::read_to_string(workspace.join(".gitignore")).expect("workspace gitignore"),
@@ -261,6 +300,71 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     assert!(setup_skill.join("SKILL.md").is_file());
     assert!(!target.join(".codex-automation").exists());
 
+    let supervisor_installed = run_json(
+        &[
+            "supervisor",
+            "install",
+            "demo-init",
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--thread-id",
+            "thread-new",
+            "--automation-id",
+            "heartbeat-new",
+            "--source",
+            "test",
+        ],
+        &app_home,
+    );
+    assert_eq!(supervisor_installed["status"], "installed");
+    assert_eq!(
+        supervisor_installed["supervisor"]["targets"][0]["control_plane_thread_id"],
+        "thread-new"
+    );
+    assert_eq!(
+        supervisor_installed["supervisor"]["targets"][0]["generation"],
+        1
+    );
+    assert_eq!(
+        supervisor_installed["supervisor"]["targets"][0]["status"],
+        "paused"
+    );
+
+    let supervisor_reinstalled = run_json(
+        &[
+            "supervisor",
+            "install",
+            "demo-init",
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--thread-id",
+            "thread-next",
+            "--automation-id",
+            "heartbeat-next",
+            "--source",
+            "test",
+        ],
+        &app_home,
+    );
+    assert_eq!(
+        supervisor_reinstalled["supervisor"]["targets"][0]["generation"],
+        2
+    );
+    assert!(
+        supervisor_reinstalled["supervisor"]["targets"][0]["retired_thread_ids"]
+            .as_array()
+            .expect("retired thread ids")
+            .iter()
+            .any(|value| value == "thread-new")
+    );
+    assert!(
+        supervisor_reinstalled["supervisor"]["targets"][0]["retired_automation_ids"]
+            .as_array()
+            .expect("retired automation ids")
+            .iter()
+            .any(|value| value == "heartbeat-new")
+    );
+
     let uninstall_plan = run_json_with_env(
         &[
             "uninstall",
@@ -275,6 +379,7 @@ fn cli_init_bootstraps_workspace_without_embedded_skill() {
     assert_eq!(uninstall_plan["status"], "planned");
     assert_eq!(uninstall_plan["dry_run"], true);
     assert!(workspace.join("codex-automation.toml").is_file());
+    assert!(workspace.join("control-plane-state.toml").is_file());
     assert!(app_home.join("codex-automation.sqlite").is_file());
     assert!(init_codex_home
         .join("skills")
