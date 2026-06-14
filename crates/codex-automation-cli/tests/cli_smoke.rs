@@ -3003,7 +3003,10 @@ fn cli_heartbeat_creates_threat_model_from_security_surfaces() {
     assert_eq!(payload["mode"], "threat_model");
     assert_eq!(payload["read_only"], true);
     assert_eq!(payload["preferred_worker"], "security-auditor");
-    assert!(payload["security_surface_hash"].as_str().is_some());
+    let surface_hash = payload["security_surface_hash"]
+        .as_str()
+        .expect("security surface hash")
+        .to_owned();
     let surfaces = payload["security_surface_model"]["surfaces"]
         .as_array()
         .expect("security surfaces");
@@ -3047,6 +3050,22 @@ fn cli_heartbeat_creates_threat_model_from_security_surfaces() {
     );
     assert_eq!(result["status"], "recorded");
     assert_eq!(result["workorder_status"], "completed");
+
+    let completed_workorder = run_json(&["workorder", "status", "demo", workorder_id], &app_home);
+    assert_eq!(completed_workorder["status"], "ok");
+    assert_eq!(
+        completed_workorder["payload"]["security_surface_hash"],
+        surface_hash
+    );
+
+    let rerun = run_json(&["heartbeat", "run", "demo", "--dry-run"], &app_home);
+    assert_eq!(rerun["status"], "ok");
+    assert_eq!(rerun["threat_model"]["status"], "skipped");
+    assert_eq!(rerun["threat_model"]["reason"], "threat_model_current");
+    assert_eq!(
+        rerun["threat_model"]["existing_workorder"]["payload"]["security_surface_hash"],
+        surface_hash
+    );
 }
 
 #[test]

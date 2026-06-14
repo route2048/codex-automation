@@ -768,7 +768,6 @@ pub fn submit_result(conn: &mut Connection, target_id: &str, payload: Value) -> 
          VALUES (?1, ?2, 'external_result', ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id, target_id) DO UPDATE SET
              status = excluded.status,
-             payload_json = excluded.payload_json,
              updated_at = excluded.updated_at",
         params![
             workorder_id,

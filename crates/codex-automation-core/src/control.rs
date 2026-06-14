@@ -1532,6 +1532,34 @@ fn worker_registered_for_kind(conn: &Connection, target_id: &str, kind: &str) ->
     }))
 }
 
+fn threat_model_runner_payload_for_surface(
+    conn: &Connection,
+    target_id: &str,
+    workorder_id: &str,
+    surface_hash: &str,
+) -> Result<Option<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT command_json
+         FROM runner_runs
+         WHERE target_id = ?1 AND workorder_id = ?2
+         ORDER BY id DESC",
+    )?;
+    let rows = statement.query_map(params![target_id, workorder_id], |row| {
+        let command_text: String = row.get(0)?;
+        Ok(serde_json::from_str::<Value>(&command_text).unwrap_or_else(|_| json!({})))
+    })?;
+    for row in rows {
+        let command = row?;
+        let Some(payload) = command.pointer("/workorder/payload") else {
+            continue;
+        };
+        if payload.get("security_surface_hash").and_then(Value::as_str) == Some(surface_hash) {
+            return Ok(Some(payload.clone()));
+        }
+    }
+    Ok(None)
+}
+
 fn existing_threat_model_for_surface(
     conn: &Connection,
     target_id: &str,
@@ -1574,6 +1602,17 @@ fn existing_threat_model_for_surface(
             == Some(surface_hash)
         {
             return Ok(Some(row));
+        }
+        let workorder_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+        if let Some(payload) =
+            threat_model_runner_payload_for_surface(conn, target_id, workorder_id, surface_hash)?
+        {
+            let mut enriched = row;
+            if let Some(object) = enriched.as_object_mut() {
+                object.insert("payload".to_owned(), payload);
+                object.insert("dedupe_source".to_owned(), json!("runner_command"));
+            }
+            return Ok(Some(enriched));
         }
     }
     Ok(None)
