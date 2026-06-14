@@ -136,11 +136,13 @@ codex-automation target status my-app --json
 codex-automation heartbeat run my-app --json
 ```
 
-`workers/security-auditor.toml` is registered by default but remains idle until
-an explicit security workorder is created. It prefers Codex Security plugin
-skills when they exist and otherwise performs baseline local review. Detailed
-threat models and security reports should be stored under
-`reports/security/<target-id>/...` in the control workspace.
+`workers/security-auditor.toml` is registered by default for explicit security
+workorders and for automatic `[security]` policy escalations. Security-sensitive
+discovery findings can be routed to a read-only `security_review` before a fix
+workorder is created. The worker prefers Codex Security plugin skills when they
+exist and otherwise performs baseline local review. Detailed threat models and
+security reports should be stored under `reports/security/<target-id>/...` in
+the control workspace.
 
 `workers/deploy-manager.example.toml` is generated but not registered by
 default. Load it, or a target-specific copy, only when the target should run

@@ -144,10 +144,11 @@ Until that record exists in `control-plane-state.toml`, the supervisor is
 pending.
 
 Target setup also expands `--profile` into explicit `[autonomy]`,
-`[approval_policy]`, and `[release_policy]` sections in
-`codex-automation-control/targets/<id>.toml`. The profile is only a preset label;
-the generated policy booleans are the source of truth. `release` is not a target
-profile; release work belongs to `release-manager` and `[release_policy]`.
+`[approval_policy]`, `[security]`, `[integration_policy]`, and
+`[release_policy]` sections in `codex-automation-control/targets/<id>.toml`.
+The profile is only a preset label; the generated policy booleans are the
+source of truth. `release` is not a target profile; release work belongs to
+`release-manager` and `[release_policy]`.
 
 Target setup also writes `[language_policy]`. By default, generated operational
 prompts stay compact in English while final user-facing reports and
@@ -291,14 +292,16 @@ policy, autonomy profile, concurrency, and `custom_instructions`. The
 orchestration instructions live beside them in `workers/control-plane.toml`;
 target-specific instructions live in `targets/<target-id>.toml`.
 
-`workers/security-auditor.toml` is registered by default, but it runs only for
-explicit security workorders such as `security_scan`, `threat_model`,
-`attack_path_analysis`, and `security_review`. It treats the target source as
-read-only and writes detailed threat models or security reports to the control
-workspace under `reports/security/<target-id>/...`. Codex Security plugin
-skills are preferred when available; without them, the worker performs a
-baseline local security review and records that plugin-backed coverage was not
-used.
+`workers/security-auditor.toml` is registered by default. It handles explicit
+security workorders such as `security_scan`, `threat_model`,
+`attack_path_analysis`, and `security_review`; the generated `[security]`
+target policy can also auto-escalate security-sensitive discovery findings to a
+read-only `security_review` before a fix workorder is created. It treats the
+target source as read-only and writes detailed threat models or security
+reports to the control workspace under `reports/security/<target-id>/...`.
+Codex Security plugin skills are preferred when available; without them, the
+worker performs a baseline local security review and records that plugin-backed
+coverage was not used.
 
 Generated workspaces also include `workers/deploy-manager.example.toml`. Load
 that example, or a target-specific copy of it, only when the target should be

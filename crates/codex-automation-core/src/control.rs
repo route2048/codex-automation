@@ -824,6 +824,64 @@ fn default_discovery_shards() -> Vec<String> {
     .collect()
 }
 
+fn default_security_sensitive_terms() -> Vec<String> {
+    [
+        "auth",
+        "authentication",
+        "authorization",
+        "admin",
+        "permission",
+        "role",
+        "claim",
+        "access",
+        "token",
+        "secret",
+        "credential",
+        "session",
+        "cookie",
+        "csrf",
+        "xss",
+        "injection",
+        "ssrf",
+        "redirect",
+        "webhook",
+        "payment",
+        "payments",
+        "billing",
+        "stripe",
+        "deploy",
+        "production",
+        "runtime",
+        "sandbox",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn default_security_sensitive_path_patterns() -> Vec<String> {
+    [
+        "auth",
+        "admin",
+        "security",
+        "secret",
+        "secrets",
+        "payment",
+        "payments",
+        "billing",
+        "stripe",
+        "deploy",
+        ".github/workflows",
+        "session-runtime",
+        "session-orchestrator",
+        "runtime",
+        "middleware",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 fn toml_scope_string_array(scope: &toml::Value, key: &str) -> Result<Vec<String>> {
     match scope.get(key) {
         Some(value) => {
@@ -982,6 +1040,35 @@ fn discovery_policy(conn: &Connection, target_id: &str) -> Result<Value> {
         "scope_registry": scope_registry,
         "scopes": registry_scopes,
         "shards": shards,
+    }))
+}
+
+fn security_policy(conn: &Connection, target_id: &str) -> Result<Value> {
+    let config_path = target_config_path(conn, target_id)?;
+    let config = target_config(conn, target_id)?;
+    let section = config.get("security");
+    let mut sensitive_terms = toml_string_array(section, "sensitive_terms");
+    if sensitive_terms.is_empty() {
+        sensitive_terms = default_security_sensitive_terms();
+    }
+    let mut sensitive_path_patterns = toml_string_array(section, "sensitive_path_patterns");
+    if sensitive_path_patterns.is_empty() {
+        sensitive_path_patterns = default_security_sensitive_path_patterns();
+    }
+    Ok(json!({
+        "config_path": display_path(&config_path),
+        "mode": toml_string(section, "mode", "auto"),
+        "scan_on_high_risk_findings": toml_bool(section, "scan_on_high_risk_findings", true),
+        "require_security_review_before_fix": toml_bool(
+            section,
+            "require_security_review_before_fix",
+            true,
+        ),
+        "plugin_preferred": toml_bool(section, "plugin_preferred", true),
+        "fallback_local_review": toml_bool(section, "fallback_local_review", true),
+        "report_root": toml_string(section, "report_root", "reports/security"),
+        "sensitive_terms": sensitive_terms,
+        "sensitive_path_patterns": sensitive_path_patterns,
     }))
 }
 
@@ -1165,6 +1252,129 @@ fn followup_title_for_result_status(status: &str) -> &'static str {
     }
 }
 
+fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if !text.is_empty() {
+                out.push(text.to_owned());
+            }
+        }
+        Value::Array(values) => {
+            for item in values {
+                collect_json_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                out.push(key.to_owned());
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn security_policy_auto_enabled(policy: &Value) -> bool {
+    matches!(
+        policy.get("mode").and_then(Value::as_str).unwrap_or("auto"),
+        "auto" | "enabled" | "on"
+    )
+}
+
+fn security_escalation_for_result(
+    result_status: &str,
+    result: &Value,
+    policy: &Value,
+) -> Option<Value> {
+    if !matches!(
+        result_status,
+        "discovery_findings" | "needs_more_investigation"
+    ) {
+        return None;
+    }
+    if !security_policy_auto_enabled(policy)
+        || !policy
+            .get("scan_on_high_risk_findings")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        return None;
+    }
+
+    let mut strings = Vec::new();
+    collect_json_strings(result, &mut strings);
+    let joined = strings.join("\n").to_ascii_lowercase();
+    let terms: Vec<String> = policy
+        .get("sensitive_terms")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(default_security_sensitive_terms);
+    let mut matched_terms: Vec<String> = terms
+        .iter()
+        .filter(|term| joined.contains(&term.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    matched_terms.sort();
+    matched_terms.dedup();
+
+    let path_patterns: Vec<String> = policy
+        .get("sensitive_path_patterns")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(default_security_sensitive_path_patterns);
+    let mut matched_path_patterns: Vec<String> = path_patterns
+        .iter()
+        .filter(|pattern| {
+            strings
+                .iter()
+                .any(|candidate| path_matches_risk_pattern(candidate, pattern))
+        })
+        .cloned()
+        .collect();
+    matched_path_patterns.sort();
+    matched_path_patterns.dedup();
+
+    if matched_terms.is_empty() && matched_path_patterns.is_empty() {
+        return None;
+    }
+
+    Some(json!({
+        "reason": "security_sensitive_discovery_finding",
+        "source_status": result_status,
+        "matched_terms": matched_terms,
+        "matched_path_patterns": matched_path_patterns,
+        "plugin_preferred": policy
+            .get("plugin_preferred")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "fallback_local_review": policy
+            .get("fallback_local_review")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "report_root": policy
+            .get("report_root")
+            .and_then(Value::as_str)
+            .unwrap_or("reports/security"),
+    }))
+}
+
 fn workorder_exists(conn: &Connection, target_id: &str, workorder_id: &str) -> Result<bool> {
     let exists: Option<String> = conn
         .query_row(
@@ -1248,6 +1458,7 @@ fn create_pending_followup_workorders(
 ) -> Result<Value> {
     ensure_target_exists(conn, target_id)?;
     let results = pending_result_followups(conn, target_id)?;
+    let security = security_policy(conn, target_id)?;
     let mut followups = Vec::new();
     let mut current_head: Option<String> = None;
     for result in results {
@@ -1264,7 +1475,7 @@ fn create_pending_followup_workorders(
             .and_then(Value::as_str)
             .context("result status is missing")?;
         let followup_workorder_id = format!("followup-{source_workorder_id}-{result_id}");
-        let Some(kind) = followup_kind_for_result_status(result_status) else {
+        let Some(mut kind) = followup_kind_for_result_status(result_status) else {
             followups.push(json!({
                 "status": "skipped",
                 "reason": "unsupported_result_status",
@@ -1273,6 +1484,20 @@ fn create_pending_followup_workorders(
                 "source_status": result_status,
             }));
             continue;
+        };
+        let security_escalation = security_escalation_for_result(result_status, &result, &security);
+        if security_escalation.is_some()
+            && security
+                .get("require_security_review_before_fix")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        {
+            kind = "security_review";
+        }
+        let title = if kind == "security_review" && security_escalation.is_some() {
+            "Review discovery finding with Codex Security"
+        } else {
+            followup_title_for_result_status(result_status)
         };
         if workorder_exists(conn, target_id, &followup_workorder_id)? {
             followups.push(json!({
@@ -1325,7 +1550,7 @@ fn create_pending_followup_workorders(
             }));
             continue;
         }
-        let payload = json!({
+        let mut payload = json!({
             "created_by": "result_next_action",
             "source_result": result,
             "source_result_id": result_id,
@@ -1333,8 +1558,26 @@ fn create_pending_followup_workorders(
             "source_status": result_status,
             "source_head": result_source_head,
             "current_head": head,
-            "mode": if kind == "repo_discovery" { "observe" } else { "worktree_fix" },
+            "mode": if kind == "repo_discovery" {
+                "observe"
+            } else if workorder_is_security_review(kind) {
+                "security_review"
+            } else {
+                "worktree_fix"
+            },
         });
+        if let Some(security_escalation) = security_escalation {
+            if let Some(payload) = payload.as_object_mut() {
+                payload.insert("security_escalation".to_owned(), security_escalation);
+                if workorder_is_security_review(kind) {
+                    payload.insert("read_only".to_owned(), Value::Bool(true));
+                    payload.insert(
+                        "preferred_worker".to_owned(),
+                        Value::String("security-auditor".to_owned()),
+                    );
+                }
+            }
+        }
         if dry_run {
             followups.push(json!({
                 "status": "planned",
@@ -1342,7 +1585,7 @@ fn create_pending_followup_workorders(
                 "source_workorder_id": source_workorder_id,
                 "workorder_id": followup_workorder_id,
                 "kind": kind,
-                "title": followup_title_for_result_status(result_status),
+                "title": title,
                 "payload": payload,
             }));
             continue;
@@ -1352,7 +1595,7 @@ fn create_pending_followup_workorders(
             target_id,
             &followup_workorder_id,
             kind,
-            followup_title_for_result_status(result_status),
+            title,
             payload,
         )?;
         followups.push(json!({
@@ -3291,6 +3534,8 @@ fn render_runner_prompt(
     let approval_gate = approval_gate_block(approval_gate);
     let autonomy_policy_block =
         serde_json::to_string_pretty(target.get("autonomy_policy").unwrap_or(&Value::Null))?;
+    let security_policy_block =
+        serde_json::to_string_pretty(target.get("security_policy").unwrap_or(&Value::Null))?;
     let language_policy_section =
         language_policy_block(target.get("language_policy").unwrap_or(&Value::Null))?;
     let result_summary_language = language_label(value_string_or(
@@ -3368,6 +3613,18 @@ publish, provider-state mutation, destructive commands, dependency changes,
 secret handling, auth/security-sensitive production behavior, or DB schema
 changes. Use `safe_fix_candidate` only for work that crosses those approval
 boundaries or cannot be made safely inside the assigned working directory.
+
+## Security Policy
+
+Security-sensitive discovery findings may be escalated to `security-auditor`
+before fix workorders are created. Prefer Codex Security plugin skills when
+`plugin_preferred=true`; if unavailable and `fallback_local_review=true`,
+perform a clearly labeled local security review instead of claiming plugin
+coverage.
+
+```json
+{security_policy_block}
+```
 
 {language_policy_section}
 ## Operating Boundaries
@@ -3922,6 +4179,12 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
     let git = inspect_git_state(&repo_path);
     let language_policy = target_language_policy(conn, target_id)?;
     let autonomy_policy = autonomy_policy(conn, target_id)?;
+    let security_policy = security_policy(conn, target_id).unwrap_or_else(|error| {
+        json!({
+            "status": "unavailable",
+            "reason": error.to_string(),
+        })
+    });
     let integration_policy = integration_policy(conn, target_id).unwrap_or_else(|error| {
         json!({
             "status": "unavailable",
@@ -3957,6 +4220,7 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
         "git": git,
         "language_policy": language_policy,
         "autonomy_policy": autonomy_policy,
+        "security_policy": security_policy,
         "integration_policy": integration_policy,
         "scope_registry_generation": scope_registry_generation,
         "discovery_policy": discovery_policy,
@@ -5241,6 +5505,7 @@ pub fn dispatch_runner_plan(
     let autonomy = autonomy_policy(conn, target_id)?;
     ensure_autonomy_allows_dispatch(target_id, &workorder, &autonomy)?;
     let language = target_language_policy(conn, target_id)?;
+    let security = security_policy(conn, target_id)?;
     let shared_worktree_path = target
         .get("worktree_path")
         .and_then(Value::as_str)
@@ -5253,6 +5518,10 @@ pub fn dispatch_runner_plan(
         .as_object_mut()
         .context("target payload is not an object")?
         .insert("language_policy".to_owned(), language);
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("security_policy".to_owned(), security);
     let now = now_iso();
     let placeholder = json!({
         "runner": "codex-app",
@@ -5497,6 +5766,7 @@ pub fn render_prompt_for_workorder(
     let mut target = target_payload(conn, target_id)?;
     let autonomy = autonomy_policy(conn, target_id)?;
     let language = target_language_policy(conn, target_id)?;
+    let security = security_policy(conn, target_id)?;
     target
         .as_object_mut()
         .context("target payload is not an object")?
@@ -5505,6 +5775,10 @@ pub fn render_prompt_for_workorder(
         .as_object_mut()
         .context("target payload is not an object")?
         .insert("language_policy".to_owned(), language);
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("security_policy".to_owned(), security);
     let workorder = get_workorder(conn, target_id, workorder_id)?;
     let custom_instructions = prompt_custom_instructions(conn, target_id, &worker)?;
     let approval_gate = approval_gate_preview(conn, target_id, &workorder, &worker);

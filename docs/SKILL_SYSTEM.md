@@ -33,9 +33,10 @@ branches, create tags, and verify GitHub Releases.
 - `release-manager`: read-only release-readiness worker with approval gates for
   publishing, deployment, and update decisions.
 - `security-auditor`: optional security and threat-modeling worker. It is
-  registered by default but runs only for explicit security workorders. Codex
-  Security plugin skills are preferred when available; baseline local review is
-  still allowed when they are not.
+  registered by default for explicit security workorders and automatic
+  `[security]` policy escalations from security-sensitive discovery findings.
+  Codex Security plugin skills are preferred when available; baseline local
+  review is still allowed when they are not.
 - `deploy-manager.example`: disabled example worker generated for targets that
   explicitly opt into deployment, push, or publish workorders.
 
@@ -43,11 +44,12 @@ branches, create tags, and verify GitHub Releases.
 
 Keep the default worker set small. Route most source work through
 `repo-maintainer`, diagnostic evidence gathering through `ops-analyst`, and
-release/update planning through `release-manager`. Security scans and threat
-models route through `security-auditor` only when a workorder explicitly asks
-for `security_scan`, `threat_model`, `attack_path_analysis`, or
-`security_review`. Add more workers only when a target repeatedly needs a
-distinct sandbox, approval policy, or expertise boundary.
+release/update planning through `release-manager`. Security scans, threat
+models, and security-sensitive discovery escalations route through
+`security-auditor` when a workorder asks for `security_scan`, `threat_model`,
+`attack_path_analysis`, or `security_review`. Add more workers only when a
+target repeatedly needs a distinct sandbox, approval policy, or expertise
+boundary.
 
 Security reports and threat models are private control-plane artifacts by
 default. Store detailed output under

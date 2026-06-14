@@ -1004,6 +1004,10 @@ fn cli_registers_target_and_records_result() {
     assert!(target_config.contains("auto_merge = false"));
     assert!(target_config.contains("requires_user_confirmation = true"));
     assert!(target_config.contains("[integration_discovery]"));
+    assert!(target_config.contains("[security]"));
+    assert!(target_config.contains("mode = \"auto\""));
+    assert!(target_config.contains("scan_on_high_risk_findings = true"));
+    assert!(target_config.contains("require_security_review_before_fix = true"));
 
     let worker = run_json(
         &[
@@ -2753,6 +2757,165 @@ fn cli_heartbeat_creates_followup_workorder_from_result_next_action() {
             .len(),
         2
     );
+}
+
+#[test]
+fn cli_heartbeat_escalates_security_sensitive_discovery_to_security_auditor() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir_all(target.join("container").join("auth")).expect("auth dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+    std::fs::write(
+        target.join("container").join("auth").join("handler.py"),
+        "def check_token():\n    return True\n",
+    )
+    .expect("auth source");
+    init_git_repo(&target);
+    let scanned_head = git_output(&target, &["rev-parse", "HEAD"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("repo-maintainer worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("security-auditor.toml")
+                .to_str()
+                .expect("security-auditor worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "scan-auth",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Inspect auth",
+            "--payload-json",
+            &format!(r#"{{"scope":"source:auth","target_head":"{scanned_head}"}}"#),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "scan-auth",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "result",
+            "submit",
+            "demo",
+            "--workorder-id",
+            "scan-auth",
+            "--status",
+            "discovery_findings",
+            "--summary",
+            "Auth token handling in container/auth/handler.py may allow admin access without a permission check",
+            "--next-action",
+            "create_followup_workorder",
+        ],
+        &app_home,
+    );
+
+    let heartbeat = run_json(&["heartbeat", "run", "demo"], &app_home);
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["followups"]["created_count"], 1);
+    let followup = &heartbeat["followups"]["followups"][0];
+    assert_eq!(followup["workorder"]["kind"], "security_review");
+    assert_eq!(
+        followup["workorder"]["title"],
+        "Review discovery finding with Codex Security"
+    );
+
+    assert_eq!(heartbeat["dispatch_summary"]["status"], "dispatched");
+    assert_eq!(
+        heartbeat["dispatched"][0]["workorder_id"],
+        "followup-scan-auth-1"
+    );
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["worker"]["id"],
+        "security-auditor"
+    );
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["workorder"]["kind"],
+        "security_review"
+    );
+    let dispatched_payload = &heartbeat["dispatched"][0]["command"]["workorder"]["payload"];
+    assert_eq!(dispatched_payload["mode"], "security_review");
+    assert_eq!(dispatched_payload["read_only"], true);
+    assert_eq!(dispatched_payload["preferred_worker"], "security-auditor");
+    assert!(dispatched_payload["security_escalation"]["matched_terms"]
+        .as_array()
+        .expect("matched terms")
+        .iter()
+        .any(|term| term.as_str() == Some("auth")));
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["workorder"]["payload"]["source_head"],
+        scanned_head
+    );
+    let prompt = std::fs::read_to_string(
+        heartbeat["dispatched"][0]["command"]["package"]["prompt_path"]
+            .as_str()
+            .expect("prompt path"),
+    )
+    .expect("prompt");
+    assert!(prompt.contains("## Security Policy"));
+    assert!(prompt.contains("codex-security:security-scan"));
+    assert!(prompt.contains("--status security_finding"));
+    assert!(prompt.contains("security_plugin_used=true/false"));
 }
 
 #[test]

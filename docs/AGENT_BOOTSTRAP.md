@@ -54,10 +54,12 @@ to bring a target repository under automation.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/security-auditor.toml --json`.
-   Use the security auditor only for explicit `security_scan`, `threat_model`,
-   `attack_path_analysis`, or `security_review` workorders. Prefer Codex
-   Security plugin skills when available; otherwise record baseline local
-   review coverage and store detailed reports under
+   Use the security auditor for explicit `security_scan`, `threat_model`,
+   `attack_path_analysis`, or `security_review` workorders. The generated
+   `[security]` policy may also auto-escalate security-sensitive discovery
+   findings to a read-only `security_review` before a fix workorder is created.
+   Prefer Codex Security plugin skills when available; otherwise record
+   baseline local review coverage and store detailed reports under
    `<control-workspace>/reports/security/<id>/...`.
    Do not load `workers/deploy-manager.example.toml` unless the user explicitly
    wants deployment, push, or publish workorders for this target.

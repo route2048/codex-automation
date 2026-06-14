@@ -292,6 +292,71 @@ fn discovery_policy_text() -> String {
     .join("\n")
 }
 
+fn security_policy_text() -> String {
+    let sensitive_terms = [
+        "auth",
+        "authentication",
+        "authorization",
+        "admin",
+        "permission",
+        "role",
+        "claim",
+        "access",
+        "token",
+        "secret",
+        "credential",
+        "session",
+        "cookie",
+        "csrf",
+        "xss",
+        "injection",
+        "ssrf",
+        "redirect",
+        "webhook",
+        "payment",
+        "payments",
+        "billing",
+        "stripe",
+        "deploy",
+        "production",
+        "runtime",
+        "sandbox",
+    ];
+    let sensitive_path_patterns = [
+        "auth",
+        "admin",
+        "security",
+        "secret",
+        "secrets",
+        "payment",
+        "payments",
+        "billing",
+        "stripe",
+        "deploy",
+        ".github/workflows",
+        "session-runtime",
+        "session-orchestrator",
+        "runtime",
+        "middleware",
+    ];
+    [
+        "[security]".to_owned(),
+        "# When enabled, security-sensitive discovery findings are reviewed by security-auditor before fix workorders are created.".to_owned(),
+        "mode = \"auto\"".to_owned(),
+        "scan_on_high_risk_findings = true".to_owned(),
+        "require_security_review_before_fix = true".to_owned(),
+        "plugin_preferred = true".to_owned(),
+        "fallback_local_review = true".to_owned(),
+        "report_root = \"reports/security\"".to_owned(),
+        format!("sensitive_terms = {}", toml_string_array(&sensitive_terms)),
+        format!(
+            "sensitive_path_patterns = {}",
+            toml_string_array(&sensitive_path_patterns)
+        ),
+    ]
+    .join("\n")
+}
+
 #[derive(Clone, Debug)]
 struct GeneratedScope {
     id: String,
@@ -1884,6 +1949,8 @@ fn target_config_text(
         autonomy_policy_text(profile)?,
         String::new(),
         discovery_policy_text(),
+        String::new(),
+        security_policy_text(),
         String::new(),
         approval_policy_text(),
         String::new(),

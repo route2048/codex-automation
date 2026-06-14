@@ -43,11 +43,13 @@ runnable workers with
 `codex-automation worker add <target-id> --from-file workers/<worker>.toml`.
 Do not register `workers/control-plane.toml` as a runnable worker; it is read by
 the control-plane thread as orchestration policy.
-`workers/security-auditor.toml` is loaded by default but stays idle until an
-explicit security workorder is created. It prefers Codex Security plugin skills
-when available, falls back to baseline local review when not, and stores
-detailed threat models or security reports under
-`reports/security/<target-id>/...` in this control workspace.
+`workers/security-auditor.toml` is loaded by default for explicit security
+workorders and automatic `[security]` policy escalations. Security-sensitive
+discovery findings can become read-only `security_review` workorders before fix
+workorders are created. It prefers Codex Security plugin skills when available,
+falls back to baseline local review when not, and stores detailed threat models
+or security reports under `reports/security/<target-id>/...` in this control
+workspace.
 `workers/deploy-manager.example.toml` is not loaded by default; load a
 target-specific deploy worker only when deployment, push, or publish workorders
 are explicitly desired and approval-gated.

@@ -259,11 +259,12 @@ runner dispatch. Target-specific instructions live under
 Runner dispatch with `--worker` validates that the worker allows the selected
 workorder kind before creating a runner package.
 
-`workers/security-auditor.toml` is registered by default but only dispatches
-for explicit security workorders: `security_scan`, `threat_model`,
-`attack_path_analysis`, and `security_review`. It prefers Codex Security plugin
-skills when available and otherwise performs baseline local review. Detailed
-threat models and security reports should stay in the control workspace under
+`workers/security-auditor.toml` is registered by default for explicit security
+workorders and automatic `[security]` policy escalations. Security-sensitive
+discovery findings can become read-only `security_review` workorders before fix
+workorders are created. The worker prefers Codex Security plugin skills when
+available and otherwise performs baseline local review. Detailed threat models
+and security reports should stay in the control workspace under
 `reports/security/<target-id>/...` unless the target explicitly requests a
 sanitized repo-facing artifact.
 

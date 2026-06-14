@@ -93,12 +93,15 @@ repository to `codex-automation`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/security-auditor.toml --json`.
-   The security auditor is available by default but should run only for explicit
-   `security_scan`, `threat_model`, `attack_path_analysis`, or `security_review`
-   workorders. It prefers Codex Security plugin skills when present and falls
-   back to a baseline local review when they are unavailable. Detailed threat
-   models and security reports belong under the control workspace
-   `reports/security/<id>/...`, not in the target repository by default.
+   The security auditor is available by default for explicit `security_scan`,
+   `threat_model`, `attack_path_analysis`, or `security_review` workorders.
+   The generated `[security]` target policy may also auto-escalate
+   security-sensitive discovery findings to a read-only `security_review`
+   before a fix workorder is created. It prefers Codex Security plugin skills
+   when present and falls back to a baseline local review when they are
+   unavailable. Detailed threat models and security reports belong under the
+   control workspace `reports/security/<id>/...`, not in the target repository
+   by default.
    Do not load `workers/deploy-manager.example.toml` unless the user explicitly
    asks to enable deployment, push, or publish workorders for this target.
 5. Generate repository context:
