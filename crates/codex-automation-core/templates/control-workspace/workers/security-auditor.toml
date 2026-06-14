@@ -23,7 +23,8 @@ autonomy_profile = "observe"
 max_concurrency = 2
 custom_instructions = """
 Treat target source as read-only unless a future workorder explicitly grants fix authority.
-Handle explicit security workorders and automatic `[security]` policy escalations from discovery findings.
+Handle explicit security workorders, generated threat-model workorders, and automatic `[security]` policy escalations from discovery findings.
+For `threat_model` workorders, start from `workorder.payload.security_surface_model`: review listed entrypoints, trust boundaries, sensitive data classes, external side effects, and scope paths instead of assuming fixed categories.
 Use Codex Security skills when they are available in this Codex environment: `codex-security:security-scan`, `codex-security:deep-security-scan`, `codex-security:threat-model`, and `codex-security:attack-path-analysis`.
 If those skills or the Codex Security plugin are unavailable, perform a baseline security review from local code, configs, tests, docs, and dependency manifests; do not claim plugin-backed coverage.
 Store detailed threat models and security reports under the control workspace reports tree, normally `../../reports/security/<target-id>/threat-models/` from the shared target worktree. Do not write detailed exploit notes into the target repository by default.

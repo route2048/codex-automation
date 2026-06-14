@@ -976,6 +976,12 @@ fn load_scope_registry(conn: &Connection, target_id: &str) -> Result<Value> {
         let thread_reuse = toml_scope_string(scope, "thread_reuse", "per_scope")?;
         let scan_policy = toml_scope_string(scope, "scan_policy", "diff_or_periodic")?;
         let is_enabled = toml_scope_bool(scope, "enabled", true)?;
+        let security_relevant = toml_scope_bool(scope, "security_relevant", false)?;
+        let security_signals = toml_scope_string_array(scope, "security_signals")?;
+        let trust_boundaries = toml_scope_string_array(scope, "trust_boundaries")?;
+        let data_classes = toml_scope_string_array(scope, "data_classes")?;
+        let external_entrypoints = toml_scope_string_array(scope, "external_entrypoints")?;
+        let external_side_effects = toml_scope_string_array(scope, "external_side_effects")?;
         if !is_enabled {
             continue;
         }
@@ -989,6 +995,12 @@ fn load_scope_registry(conn: &Connection, target_id: &str) -> Result<Value> {
             "thread_reuse": thread_reuse,
             "scan_policy": scan_policy,
             "enabled": true,
+            "security_relevant": security_relevant,
+            "security_signals": security_signals,
+            "trust_boundaries": trust_boundaries,
+            "data_classes": data_classes,
+            "external_entrypoints": external_entrypoints,
+            "external_side_effects": external_side_effects,
         }));
     }
     Ok(json!({
@@ -1058,6 +1070,13 @@ fn security_policy(conn: &Connection, target_id: &str) -> Result<Value> {
     Ok(json!({
         "config_path": display_path(&config_path),
         "mode": toml_string(section, "mode", "auto"),
+        "auto_threat_model": toml_bool(section, "auto_threat_model", true),
+        "threat_model_on_surface_change": toml_bool(
+            section,
+            "threat_model_on_surface_change",
+            true,
+        ),
+        "threat_model_min_surface_count": toml_i64(section, "threat_model_min_surface_count", 1),
         "scan_on_high_risk_findings": toml_bool(section, "scan_on_high_risk_findings", true),
         "require_security_review_before_fix": toml_bool(
             section,
@@ -1372,6 +1391,314 @@ fn security_escalation_for_result(
             .get("report_root")
             .and_then(Value::as_str)
             .unwrap_or("reports/security"),
+    }))
+}
+
+fn value_string_array_field(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn push_unique_string(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|existing| existing == value) {
+        values.push(value.to_owned());
+    }
+}
+
+fn stable_hash_json(value: &Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn security_surface_from_scope(scope: &Value, security: &Value) -> Option<Value> {
+    let explicit_relevant = scope
+        .get("security_relevant")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let high_risk = scope
+        .get("risk")
+        .and_then(Value::as_str)
+        .is_some_and(|risk| risk.eq_ignore_ascii_case("high"));
+    let inferred = security_escalation_for_result("discovery_findings", scope, security);
+    if !explicit_relevant && !high_risk && inferred.is_none() {
+        return None;
+    }
+
+    let mut signals = value_string_array_field(scope, "security_signals");
+    if high_risk {
+        push_unique_string(&mut signals, "high_risk_scope");
+    }
+    if let Some(inferred) = inferred.as_ref() {
+        for key in ["matched_terms", "matched_path_patterns"] {
+            for value in inferred
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                push_unique_string(&mut signals, value);
+            }
+        }
+    }
+
+    let mut trust_boundaries = value_string_array_field(scope, "trust_boundaries");
+    let mut data_classes = value_string_array_field(scope, "data_classes");
+    let external_entrypoints = value_string_array_field(scope, "external_entrypoints");
+    let external_side_effects = value_string_array_field(scope, "external_side_effects");
+    if trust_boundaries.is_empty() && !signals.is_empty() {
+        trust_boundaries.push("inferred security boundary from scope metadata".to_owned());
+    }
+    if data_classes.is_empty() && !signals.is_empty() {
+        data_classes
+            .push("target-specific data identified by security surface inference".to_owned());
+    }
+
+    Some(json!({
+        "scope_id": scope.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+        "title": scope.get("title").and_then(Value::as_str).unwrap_or("Security surface"),
+        "risk": scope.get("risk").and_then(Value::as_str).unwrap_or("medium"),
+        "paths": scope.get("paths").cloned().unwrap_or_else(|| json!([])),
+        "tests": scope.get("tests").cloned().unwrap_or_else(|| json!([])),
+        "signals": signals,
+        "trust_boundaries": trust_boundaries,
+        "data_classes": data_classes,
+        "external_entrypoints": external_entrypoints,
+        "external_side_effects": external_side_effects,
+    }))
+}
+
+fn security_surface_model(discovery: &Value, security: &Value) -> Value {
+    let mut surfaces: Vec<Value> = discovery
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(|scope| security_surface_from_scope(scope, security))
+                .collect()
+        })
+        .unwrap_or_default();
+    surfaces.sort_by(|left, right| {
+        left.get("scope_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .cmp(
+                right
+                    .get("scope_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+    });
+    let hash_payload = json!({
+        "version": 1,
+        "surfaces": surfaces,
+    });
+    let surface_hash = stable_hash_json(&hash_payload);
+    json!({
+        "status": if surfaces.is_empty() { "empty" } else { "ok" },
+        "source": "scope_registry",
+        "surface_count": surfaces.len(),
+        "surface_hash": surface_hash,
+        "surfaces": surfaces,
+    })
+}
+
+fn worker_registered_for_kind(conn: &Connection, target_id: &str, kind: &str) -> Result<bool> {
+    let workers = list_workers(conn, target_id)?;
+    let Some(rows) = workers.get("workers").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    Ok(rows.iter().any(|worker| {
+        worker.get("status").and_then(Value::as_str) == Some("active")
+            && worker_allows_kind(worker, kind)
+            && worker_is_dispatchable_for_kind(worker, kind)
+    }))
+}
+
+fn existing_threat_model_for_surface(
+    conn: &Connection,
+    target_id: &str,
+    surface_hash: &str,
+    exact_surface_hash: bool,
+) -> Result<Option<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT id, status, title, payload_json, created_at, updated_at
+         FROM workorders
+         WHERE target_id = ?1 AND kind = 'threat_model'
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        let payload_text: String = row.get(3)?;
+        let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "status": row.get::<_, String>(1)?,
+            "title": row.get::<_, String>(2)?,
+            "payload": payload,
+            "created_at": row.get::<_, String>(4)?,
+            "updated_at": row.get::<_, String>(5)?,
+        }))
+    })?;
+    for row in rows {
+        let row = row?;
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(status, "failed" | "stale_or_invalid") {
+            continue;
+        }
+        if !exact_surface_hash {
+            return Ok(Some(row));
+        }
+        if row
+            .pointer("/payload/security_surface_hash")
+            .and_then(Value::as_str)
+            == Some(surface_hash)
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+fn create_pending_threat_model_workorder(
+    conn: &Connection,
+    target_id: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    ensure_target_exists(conn, target_id)?;
+    let security = security_policy(conn, target_id)?;
+    if !security_policy_auto_enabled(&security)
+        || !security
+            .get("auto_threat_model")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        return Ok(json!({
+            "status": "skipped",
+            "reason": "auto_threat_model_disabled",
+            "target_id": target_id,
+        }));
+    }
+    if !worker_registered_for_kind(conn, target_id, "threat_model")? {
+        return Ok(json!({
+            "status": "skipped",
+            "reason": "security_worker_unavailable",
+            "target_id": target_id,
+            "required_workorder_kind": "threat_model",
+        }));
+    }
+
+    let discovery = discovery_policy(conn, target_id)?;
+    let surface_model = security_surface_model(&discovery, &security);
+    let surface_count = surface_model
+        .get("surface_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let min_surface_count = security
+        .get("threat_model_min_surface_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as u64;
+    if surface_count < min_surface_count {
+        return Ok(json!({
+            "status": "skipped",
+            "reason": "no_security_surfaces",
+            "target_id": target_id,
+            "surface_model": surface_model,
+            "min_surface_count": min_surface_count,
+        }));
+    }
+
+    let surface_hash = surface_model
+        .get("surface_hash")
+        .and_then(Value::as_str)
+        .context("security surface hash is missing")?;
+    let exact_surface_hash = security
+        .get("threat_model_on_surface_change")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if let Some(existing) =
+        existing_threat_model_for_surface(conn, target_id, surface_hash, exact_surface_hash)?
+    {
+        return Ok(json!({
+            "status": "skipped",
+            "reason": "threat_model_current",
+            "target_id": target_id,
+            "existing_workorder": existing,
+            "surface_model": surface_model,
+        }));
+    }
+
+    let current_head = current_target_head(conn, target_id)?;
+    let report_root = security
+        .get("report_root")
+        .and_then(Value::as_str)
+        .unwrap_or("reports/security");
+    let workorder_id = format!(
+        "threat-model-{}-{}",
+        Utc::now().timestamp_millis(),
+        &surface_hash[..8]
+    );
+    let payload = json!({
+        "created_by": "security_policy",
+        "mode": "threat_model",
+        "read_only": true,
+        "preferred_worker": "security-auditor",
+        "target_head": current_head,
+        "security_surface_hash": surface_hash,
+        "security_surface_model": surface_model,
+        "report_root": report_root,
+        "plugin_preferred": security
+            .get("plugin_preferred")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "fallback_local_review": security
+            .get("fallback_local_review")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    });
+    if dry_run {
+        return Ok(json!({
+            "status": "planned",
+            "target_id": target_id,
+            "action": "create_threat_model_workorder",
+            "workorder_id": workorder_id,
+            "kind": "threat_model",
+            "title": "Create or refresh target threat model",
+            "payload": payload,
+        }));
+    }
+    let created = create_workorder(
+        conn,
+        target_id,
+        &workorder_id,
+        "threat_model",
+        "Create or refresh target threat model",
+        payload,
+    )?;
+    Ok(json!({
+        "status": "created",
+        "target_id": target_id,
+        "workorder": created,
     }))
 }
 
@@ -2408,6 +2735,10 @@ fn parallel_read_only_workorder_kind(kind: &str) -> bool {
             | "log_analysis"
             | "incident_analysis"
             | "code_review"
+            | "security_scan"
+            | "threat_model"
+            | "attack_path_analysis"
+            | "security_review"
             | "release_readiness"
             | "deploy_plan"
             | "update_check"
@@ -4204,6 +4535,17 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
             "reason": error.to_string(),
         })
     });
+    let security_surface_model = if security_policy.get("status").and_then(Value::as_str)
+        == Some("unavailable")
+        || discovery_policy.get("status").and_then(Value::as_str) == Some("unavailable")
+    {
+        json!({
+            "status": "unavailable",
+            "reason": "security or discovery policy unavailable",
+        })
+    } else {
+        security_surface_model(&discovery_policy, &security_policy)
+    };
     let dirs = ensure_app_dirs()?;
     let target_segment = path_segment(target_id, "target id")?;
     let pack_root = dirs.artifacts.join("targets").join(target_segment);
@@ -4221,6 +4563,7 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
         "language_policy": language_policy,
         "autonomy_policy": autonomy_policy,
         "security_policy": security_policy,
+        "security_surface_model": security_surface_model,
         "integration_policy": integration_policy,
         "scope_registry_generation": scope_registry_generation,
         "discovery_policy": discovery_policy,
@@ -5294,6 +5637,8 @@ pub fn run_heartbeat(
     let followups = create_pending_followup_workorders(conn, target_id, dry_run)?;
     let followups_for_output = followups.clone();
     let integration = integrate_target(conn, target_id, dry_run)?;
+    let threat_model = create_pending_threat_model_workorder(conn, target_id, dry_run)?;
+    let threat_model_for_output = threat_model.clone();
     let pack = if dry_run {
         json!({"status": "planned", "target_id": target_id, "action": "generate_target_pack"})
     } else {
@@ -5309,6 +5654,12 @@ pub fn run_heartbeat(
     if has_planned_followups {
         actions.push(json!({"phase": "followup", "result": followups}));
     } else {
+        if matches!(
+            threat_model.get("status").and_then(Value::as_str),
+            Some("created" | "planned")
+        ) {
+            actions.push(json!({"phase": "security", "result": threat_model}));
+        }
         let mut created_workorders = 0usize;
         let mut loop_iterations = 0usize;
         let max_loop_iterations = max_loop_actions
@@ -5452,6 +5803,7 @@ pub fn run_heartbeat(
         "stale_handoffs": stale_handoffs,
         "followups": followups_for_output,
         "integration": integration,
+        "threat_model": threat_model_for_output,
         "target_pack": pack,
         "actions": actions,
         "dispatch_summary": dispatch_summary,

@@ -44,12 +44,15 @@ runnable workers with
 Do not register `workers/control-plane.toml` as a runnable worker; it is read by
 the control-plane thread as orchestration policy.
 `workers/security-auditor.toml` is loaded by default for explicit security
-workorders and automatic `[security]` policy escalations. Security-sensitive
-discovery findings can become read-only `security_review` workorders before fix
-workorders are created. It prefers Codex Security plugin skills when available,
-falls back to baseline local review when not, and stores detailed threat models
-or security reports under `reports/security/<target-id>/...` in this control
-workspace.
+workorders, generated threat models, and automatic `[security]` policy
+escalations. Target scope registries expose security surfaces as entrypoints,
+trust boundaries, sensitive data classes, and external side effects; heartbeat
+creates a read-only `threat_model` workorder when those surfaces are new or
+changed. Security-sensitive discovery findings can become read-only
+`security_review` workorders before fix workorders are created. It prefers
+Codex Security plugin skills when available, falls back to baseline local
+review when not, and stores detailed threat models or security reports under
+`reports/security/<target-id>/...` in this control workspace.
 `workers/deploy-manager.example.toml` is not loaded by default; load a
 target-specific deploy worker only when deployment, push, or publish workorders
 are explicitly desired and approval-gated.

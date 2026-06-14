@@ -343,11 +343,15 @@ fn security_policy_text() -> String {
         "[security]".to_owned(),
         "# When enabled, security-sensitive discovery findings are reviewed by security-auditor before fix workorders are created.".to_owned(),
         "mode = \"auto\"".to_owned(),
+        "auto_threat_model = true".to_owned(),
+        "threat_model_on_surface_change = true".to_owned(),
+        "threat_model_min_surface_count = 1".to_owned(),
         "scan_on_high_risk_findings = true".to_owned(),
         "require_security_review_before_fix = true".to_owned(),
         "plugin_preferred = true".to_owned(),
         "fallback_local_review = true".to_owned(),
         "report_root = \"reports/security\"".to_owned(),
+        "# Seed hints only; security surfaces are generated from scope metadata, trust boundaries, data, and side effects.".to_owned(),
         format!("sensitive_terms = {}", toml_string_array(&sensitive_terms)),
         format!(
             "sensitive_path_patterns = {}",
@@ -394,6 +398,18 @@ fn target_scopes_path(workspace: &Path, target_id: &str) -> PathBuf {
 
 fn path_exists(repo: &Path, rel: &str) -> bool {
     repo.join(rel).exists()
+}
+
+fn existing_paths(repo: &Path, candidates: &[&str]) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| path_exists(repo, candidate))
+        .map(|candidate| (*candidate).to_owned())
+        .collect()
+}
+
+fn glob_children(paths: &[String]) -> Vec<String> {
+    paths.iter().map(|path| format!("{path}/**")).collect()
 }
 
 fn push_scope(
@@ -548,6 +564,36 @@ fn generate_target_scopes(repo: &Path) -> Vec<GeneratedScope> {
         }
     }
 
+    let entrypoint_roots = existing_paths(
+        repo,
+        &[
+            "api",
+            "app/api",
+            "pages/api",
+            "src/api",
+            "src/routes",
+            "server/routes",
+            "routes",
+            "functions",
+            "lambda",
+        ],
+    );
+    if !entrypoint_roots.is_empty() {
+        let entrypoint_globs = glob_children(&entrypoint_roots);
+        let entrypoint_refs: Vec<&str> = entrypoint_globs.iter().map(String::as_str).collect();
+        push_scope(
+            &mut scopes,
+            &mut seen,
+            GeneratedScope::discovery(
+                "source:entrypoints",
+                "Inspect external entrypoints, request routing, and boundary validation",
+                &entrypoint_refs,
+                &["tests/**", "test/**", "**/*test*", "**/*spec*"],
+                "high",
+            ),
+        );
+    }
+
     push_scope(
         &mut scopes,
         &mut seen,
@@ -640,6 +686,189 @@ fn toml_vec_string_array(values: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
+#[derive(Default)]
+struct SecuritySurfaceProfile {
+    relevant: bool,
+    signals: Vec<String>,
+    trust_boundaries: Vec<String>,
+    data_classes: Vec<String>,
+    external_entrypoints: Vec<String>,
+    external_side_effects: Vec<String>,
+}
+
+fn text_has_any(text: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| text.contains(term))
+}
+
+fn security_surface_profile(scope: &GeneratedScope) -> SecuritySurfaceProfile {
+    let mut profile = SecuritySurfaceProfile::default();
+    let mut text_parts = vec![scope.id.as_str(), scope.title.as_str(), scope.risk.as_str()];
+    text_parts.extend(scope.paths.iter().map(String::as_str));
+    let text = text_parts.join("\n").to_ascii_lowercase();
+
+    if scope.risk.eq_ignore_ascii_case("high") {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "high_risk_scope");
+    }
+    if text_has_any(
+        &text,
+        &[
+            "api",
+            "route",
+            "router",
+            "controller",
+            "endpoint",
+            "webhook",
+            "graphql",
+            "http",
+            "mcp",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "external_entrypoint");
+        push_unique(
+            &mut profile.trust_boundaries,
+            "untrusted input crosses into application code",
+        );
+        for path in &scope.paths {
+            if text_has_any(
+                &path.to_ascii_lowercase(),
+                &["api", "route", "controller", "webhook", "graphql", "mcp"],
+            ) {
+                push_unique(&mut profile.external_entrypoints, path);
+            }
+        }
+    }
+    if text_has_any(
+        &text,
+        &[
+            "auth",
+            "admin",
+            "permission",
+            "role",
+            "claim",
+            "access",
+            "session",
+            "token",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "identity_or_authorization_boundary");
+        push_unique(
+            &mut profile.trust_boundaries,
+            "principal identity or privilege level changes",
+        );
+        push_unique(
+            &mut profile.data_classes,
+            "identity/session/authorization data",
+        );
+    }
+    if text_has_any(
+        &text,
+        &["secret", "credential", ".env", "key", "cookie", "jwt"],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "secret_or_session_material");
+        push_unique(&mut profile.data_classes, "secret or credential material");
+    }
+    if text_has_any(
+        &text,
+        &[
+            "payment",
+            "billing",
+            "stripe",
+            "invoice",
+            "subscription",
+            "checkout",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "financial_or_provider_boundary");
+        push_unique(
+            &mut profile.data_classes,
+            "billing/customer/payment metadata",
+        );
+        push_unique(
+            &mut profile.external_side_effects,
+            "payment provider mutation",
+        );
+    }
+    if text_has_any(
+        &text,
+        &[
+            "deploy",
+            ".github/workflows",
+            "terraform",
+            "cloud",
+            "aws",
+            "gcp",
+            "azure",
+            "fly",
+            "k8s",
+            "kubernetes",
+            "docker",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "delivery_or_infrastructure_boundary");
+        push_unique(
+            &mut profile.trust_boundaries,
+            "source changes can mutate runtime or provider state",
+        );
+        push_unique(
+            &mut profile.external_side_effects,
+            "deployment/provider mutation",
+        );
+    }
+    if text_has_any(
+        &text,
+        &[
+            "runtime", "sandbox", "worker", "exec", "process", "agent", "tool",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "code_execution_or_tool_boundary");
+        push_unique(
+            &mut profile.trust_boundaries,
+            "generated or user-controlled work crosses an execution boundary",
+        );
+        push_unique(
+            &mut profile.external_side_effects,
+            "tool or process execution",
+        );
+    }
+    if text_has_any(
+        &text,
+        &[
+            "upload", "file", "blob", "object", "storage", "s3", "artifact",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "file_or_object_storage_boundary");
+        push_unique(
+            &mut profile.data_classes,
+            "user-controlled files or artifacts",
+        );
+    }
+    if text_has_any(
+        &text,
+        &[
+            "database",
+            "db",
+            "migration",
+            "sql",
+            "postgres",
+            "redis",
+            "cache",
+        ],
+    ) {
+        profile.relevant = true;
+        push_unique(&mut profile.signals, "data_store_boundary");
+        push_unique(&mut profile.data_classes, "persistent application data");
+    }
+    profile
+}
+
 fn target_scopes_text(target_id: &str, repo_path: &Path, generated_at: &str) -> String {
     let mut lines = vec![
         "version = 1".to_owned(),
@@ -650,8 +879,10 @@ fn target_scopes_text(target_id: &str, repo_path: &Path, generated_at: &str) -> 
         String::new(),
         "# Edit this file to add, disable, rename, or narrow discovery scopes.".to_owned(),
         "# Each enabled scope gets stable per-scope worker thread reuse.".to_owned(),
+        "# Security fields are generated hints, not fixed categories; edit them to match target-specific trust boundaries.".to_owned(),
     ];
     for scope in generate_target_scopes(repo_path) {
+        let security = security_surface_profile(&scope);
         lines.push(String::new());
         lines.push("[[scopes]]".to_owned());
         lines.push(format!("id = {}", toml_quote(&scope.id)));
@@ -666,6 +897,27 @@ fn target_scopes_text(target_id: &str, repo_path: &Path, generated_at: &str) -> 
         ));
         lines.push(format!("scan_policy = {}", toml_quote(&scope.scan_policy)));
         lines.push(format!("enabled = {}", scope.enabled));
+        lines.push(format!("security_relevant = {}", security.relevant));
+        lines.push(format!(
+            "security_signals = {}",
+            toml_vec_string_array(&security.signals)
+        ));
+        lines.push(format!(
+            "trust_boundaries = {}",
+            toml_vec_string_array(&security.trust_boundaries)
+        ));
+        lines.push(format!(
+            "data_classes = {}",
+            toml_vec_string_array(&security.data_classes)
+        ));
+        lines.push(format!(
+            "external_entrypoints = {}",
+            toml_vec_string_array(&security.external_entrypoints)
+        ));
+        lines.push(format!(
+            "external_side_effects = {}",
+            toml_vec_string_array(&security.external_side_effects)
+        ));
     }
     lines.join("\n")
 }

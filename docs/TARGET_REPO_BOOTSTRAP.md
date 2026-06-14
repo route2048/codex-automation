@@ -58,10 +58,10 @@ scope definition in every generated discovery workorder, and records dynamic
 scope run state in SQLite `scope_states`.
 
 Focused edit workorders can run in parallel through per-runner worktrees.
-High-risk path labels such as deploy, payments, auth, or security are context
-signals for local maintenance when `can_edit_local_high_risk_paths=true`, not
-deployment or provider-state authority. Shared-worktree edit, deploy, push,
-publish, provider-state, and destructive lanes remain single-active per target.
+High-risk path labels and generated security surfaces are context signals for
+local maintenance when `can_edit_local_high_risk_paths=true`, not deployment or
+provider-state authority. Shared-worktree edit, deploy, push, publish,
+provider-state, and destructive lanes remain single-active per target.
 
 ## Commands
 
@@ -137,12 +137,15 @@ codex-automation heartbeat run my-app --json
 ```
 
 `workers/security-auditor.toml` is registered by default for explicit security
-workorders and for automatic `[security]` policy escalations. Security-sensitive
-discovery findings can be routed to a read-only `security_review` before a fix
-workorder is created. The worker prefers Codex Security plugin skills when they
-exist and otherwise performs baseline local review. Detailed threat models and
-security reports should be stored under `reports/security/<target-id>/...` in
-the control workspace.
+workorders, generated threat models, and automatic `[security]` policy
+escalations. Target scope registries describe security surfaces as entrypoints,
+trust boundaries, sensitive data classes, and external side effects. Heartbeat
+can create a read-only `threat_model` workorder when those surfaces are new or
+changed, and security-sensitive discovery findings can be routed to a read-only
+`security_review` before a fix workorder is created. The worker prefers Codex
+Security plugin skills when they exist and otherwise performs baseline local
+review. Detailed threat models and security reports should be stored under
+`reports/security/<target-id>/...` in the control workspace.
 
 `workers/deploy-manager.example.toml` is generated but not registered by
 default. Load it, or a target-specific copy, only when the target should run

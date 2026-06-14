@@ -25,9 +25,12 @@ const RESULT_STATUSES: &[&str] = &[
     "push_completed",
     "release_published",
     "safe_fix_candidate",
+    "security_finding",
     "staging_deploy_blocked",
     "staging_deployed",
     "stale_or_invalid",
+    "threat_model",
+    "threat_model_findings",
     "tests_failed",
     "tests_passed",
 ];
@@ -328,6 +331,7 @@ pub(crate) fn workorder_status_for_result(status: &str) -> &'static str {
         | "push_completed"
         | "release_published"
         | "staging_deployed"
+        | "threat_model"
         | "tests_passed" => "completed",
         "approval_required" | "safe_fix_candidate" => "needs_user",
         "deploy_blocked"

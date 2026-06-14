@@ -130,7 +130,7 @@ checkpointed as miscellaneous work, high-risk local paths are separated, and
 secret-like or oversized files block for operator handling. `observe` and
 `suggest` profiles remain confirmation-first.
 `[autonomy].can_edit_local_high_risk_paths` controls focused local edits in
-paths that match labels such as deploy, payments, auth, or security. For
+paths that match high-risk labels or generated security surfaces. For
 `balanced` and `active` it defaults to true, while push, deploy, publish,
 provider-state mutation, destructive commands, dependency changes, secret
 handling, and DB schema changes remain separate approval gates.
@@ -260,13 +260,16 @@ Runner dispatch with `--worker` validates that the worker allows the selected
 workorder kind before creating a runner package.
 
 `workers/security-auditor.toml` is registered by default for explicit security
-workorders and automatic `[security]` policy escalations. Security-sensitive
-discovery findings can become read-only `security_review` workorders before fix
-workorders are created. The worker prefers Codex Security plugin skills when
-available and otherwise performs baseline local review. Detailed threat models
-and security reports should stay in the control workspace under
-`reports/security/<target-id>/...` unless the target explicitly requests a
-sanitized repo-facing artifact.
+workorders, generated threat models, and automatic `[security]` policy
+escalations. Target scope registries describe security surfaces as entrypoints,
+trust boundaries, sensitive data classes, and external side effects. Heartbeat
+creates a read-only `threat_model` workorder when those surfaces are new or
+changed, and security-sensitive discovery findings can become read-only
+`security_review` workorders before fix workorders are created. The worker
+prefers Codex Security plugin skills when available and otherwise performs
+baseline local review. Detailed threat models and security reports should stay
+in the control workspace under `reports/security/<target-id>/...` unless the
+target explicitly requests a sanitized repo-facing artifact.
 
 `workers/deploy-manager.example.toml` is generated as a disabled example. It is
 not registered by `init`; load it explicitly only for targets that should run

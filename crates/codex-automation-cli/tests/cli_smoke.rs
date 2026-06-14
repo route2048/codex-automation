@@ -1006,8 +1006,12 @@ fn cli_registers_target_and_records_result() {
     assert!(target_config.contains("[integration_discovery]"));
     assert!(target_config.contains("[security]"));
     assert!(target_config.contains("mode = \"auto\""));
+    assert!(target_config.contains("auto_threat_model = true"));
+    assert!(target_config.contains("threat_model_on_surface_change = true"));
     assert!(target_config.contains("scan_on_high_risk_findings = true"));
     assert!(target_config.contains("require_security_review_before_fix = true"));
+    assert!(scope_registry.contains("security_relevant = "));
+    assert!(scope_registry.contains("security_signals = "));
 
     let worker = run_json(
         &[
@@ -2916,6 +2920,133 @@ fn cli_heartbeat_escalates_security_sensitive_discovery_to_security_auditor() {
     assert!(prompt.contains("codex-security:security-scan"));
     assert!(prompt.contains("--status security_finding"));
     assert!(prompt.contains("security_plugin_used=true/false"));
+}
+
+#[test]
+fn cli_heartbeat_creates_threat_model_from_security_surfaces() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir_all(target.join("src").join("api")).expect("api dir");
+    std::fs::write(
+        target.join("src").join("api").join("webhook.ts"),
+        "export function postWebhook() { return Response.json({ ok: true }); }\n",
+    )
+    .expect("api source");
+    init_git_repo(&target);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    let scope_registry =
+        std::fs::read_to_string(workspace.join("targets").join("demo.scopes.toml"))
+            .expect("scope registry");
+    assert!(scope_registry.contains("id = \"source:entrypoints\""));
+    assert!(scope_registry.contains("security_relevant = true"));
+    assert!(scope_registry.contains("external_entrypoint"));
+
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("security-auditor.toml")
+                .to_str()
+                .expect("security-auditor worker path"),
+        ],
+        &app_home,
+    );
+
+    let heartbeat = run_json(
+        &["heartbeat", "run", "demo", "--max-dispatches", "1"],
+        &app_home,
+    );
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["threat_model"]["status"], "created");
+    assert_eq!(
+        heartbeat["threat_model"]["workorder"]["kind"],
+        "threat_model"
+    );
+    assert_eq!(heartbeat["dispatch_summary"]["status"], "dispatched");
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["worker"]["id"],
+        "security-auditor"
+    );
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["workorder"]["kind"],
+        "threat_model"
+    );
+    let payload = &heartbeat["dispatched"][0]["command"]["workorder"]["payload"];
+    assert_eq!(payload["mode"], "threat_model");
+    assert_eq!(payload["read_only"], true);
+    assert_eq!(payload["preferred_worker"], "security-auditor");
+    assert!(payload["security_surface_hash"].as_str().is_some());
+    let surfaces = payload["security_surface_model"]["surfaces"]
+        .as_array()
+        .expect("security surfaces");
+    assert!(surfaces.iter().any(|surface| {
+        surface["scope_id"] == "source:entrypoints"
+            && surface["signals"]
+                .as_array()
+                .expect("signals")
+                .iter()
+                .any(|signal| signal.as_str() == Some("external_entrypoint"))
+    }));
+
+    let prompt = std::fs::read_to_string(
+        heartbeat["dispatched"][0]["command"]["package"]["prompt_path"]
+            .as_str()
+            .expect("prompt path"),
+    )
+    .expect("prompt");
+    assert!(prompt.contains("## Security Policy"));
+    assert!(prompt.contains("security_surface_hash"));
+    assert!(prompt.contains("--status threat_model"));
+
+    let workorder_id = heartbeat["dispatched"][0]["workorder_id"]
+        .as_str()
+        .expect("workorder id");
+    let result = run_json(
+        &[
+            "result",
+            "submit",
+            "demo",
+            "--workorder-id",
+            workorder_id,
+            "--status",
+            "threat_model",
+            "--summary",
+            "Threat model created with security_plugin_used=false",
+            "--next-action",
+            "no_action",
+        ],
+        &app_home,
+    );
+    assert_eq!(result["status"], "recorded");
+    assert_eq!(result["workorder_status"], "completed");
 }
 
 #[test]

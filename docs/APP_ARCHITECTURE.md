@@ -150,10 +150,10 @@ Read-only discovery workorders are scoped through the editable
 worktree through target `[discovery]` limits. Stable scope ids drive per-scope
 worker thread reuse; SQLite `scope_states` records dynamic run history and
 finding signals. Focused edit workorders can be launched in parallel through
-per-runner worktrees. High-risk path labels such as deploy, payments, auth, or
-security are context signals for local worktree edits. Release, deploy, push,
-publish, destructive, provider-state, and shared-worktree mutations stay
-single-active per target and require their own approval gates.
+per-runner worktrees. High-risk path labels and generated security surfaces are
+context signals for local worktree edits. Release, deploy, push, publish,
+destructive, provider-state, and shared-worktree mutations stay single-active
+per target and require their own approval gates.
 
 ## Update
 

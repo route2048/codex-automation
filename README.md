@@ -295,13 +295,16 @@ target-specific instructions live in `targets/<target-id>.toml`.
 `workers/security-auditor.toml` is registered by default. It handles explicit
 security workorders such as `security_scan`, `threat_model`,
 `attack_path_analysis`, and `security_review`; the generated `[security]`
-target policy can also auto-escalate security-sensitive discovery findings to a
-read-only `security_review` before a fix workorder is created. It treats the
-target source as read-only and writes detailed threat models or security
-reports to the control workspace under `reports/security/<target-id>/...`.
-Codex Security plugin skills are preferred when available; without them, the
-worker performs a baseline local security review and records that plugin-backed
-coverage was not used.
+target policy also builds a security-surface model from scope metadata such as
+entrypoints, trust boundaries, sensitive data classes, and external side
+effects. Heartbeat creates or refreshes a read-only `threat_model` workorder
+when that surface model changes, and can auto-escalate security-sensitive
+discovery findings to a read-only `security_review` before a fix workorder is
+created. It treats the target source as read-only and writes detailed threat
+models or security reports to the control workspace under
+`reports/security/<target-id>/...`. Codex Security plugin skills are preferred
+when available; without them, the worker performs a baseline local security
+review and records that plugin-backed coverage was not used.
 
 Generated workspaces also include `workers/deploy-manager.example.toml`. Load
 that example, or a target-specific copy of it, only when the target should be

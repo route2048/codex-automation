@@ -57,7 +57,7 @@ repository to `codex-automation`.
    blanket local-edit ban when `[autonomy].can_edit_local_high_risk_paths=true`;
    stop for the user only when the work requires push, deploy, publish,
    provider-state mutation, destructive commands, dependency changes, secret
-   handling, auth/security-sensitive production behavior, or DB schema changes.
+   handling, security-sensitive production behavior, or DB schema changes.
 6. Choose a control workspace. Prefer one generic user-visible directory for all
    targets, normally `codex-automation-control` under the chosen parent
    directory. Do not include the target id in the control workspace name unless
@@ -95,13 +95,16 @@ repository to `codex-automation`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/security-auditor.toml --json`.
    The security auditor is available by default for explicit `security_scan`,
    `threat_model`, `attack_path_analysis`, or `security_review` workorders.
-   The generated `[security]` target policy may also auto-escalate
-   security-sensitive discovery findings to a read-only `security_review`
-   before a fix workorder is created. It prefers Codex Security plugin skills
-   when present and falls back to a baseline local review when they are
-   unavailable. Detailed threat models and security reports belong under the
-   control workspace `reports/security/<id>/...`, not in the target repository
-   by default.
+   The generated `[security]` target policy builds security surfaces from
+   scope metadata such as entrypoints, trust boundaries, sensitive data
+   classes, and external side effects. Heartbeat may auto-create a read-only
+   `threat_model` workorder when those surfaces are new or changed, and may
+   auto-escalate security-sensitive discovery findings to a read-only
+   `security_review` before a fix workorder is created. It prefers Codex
+   Security plugin skills when present and falls back to a baseline local
+   review when they are unavailable. Detailed threat models and security
+   reports belong under the control workspace `reports/security/<id>/...`, not
+   in the target repository by default.
    Do not load `workers/deploy-manager.example.toml` unless the user explicitly
    asks to enable deployment, push, or publish workorders for this target.
 5. Generate repository context:
@@ -128,15 +131,15 @@ repository to `codex-automation`.
    rebased onto the checkpoint, and the canonical branch is fast-forwarded.
    Secret-like paths and oversized files stop for operator handling instead of
    being checkpointed.
-   High-risk path matches such as deploy, payments, auth, or security are
-   review and commit-separation signals for local maintenance. They are not
-   deployment authority and should not force `safe_fix_candidate` when
+   High-risk path matches and generated security surfaces are review and
+   commit-separation signals for local maintenance. They are not deployment
+   authority and should not force `safe_fix_candidate` when
    `[autonomy].can_edit_local_high_risk_paths=true` and the worker can complete
    the fix inside its assigned working directory.
    Preview the effective policy with:
    `codex-automation target integrate <id> --dry-run --json`.
    Do not promise GitHub push, deploy, publish, destructive commands, provider
-   mutation, dependency changes, auth/payments/security changes, or DB schema
+   mutation, dependency changes, security-sensitive production changes, or DB schema
    changes unless the target policy and approval gate explicitly allow them.
 8. Record worker results with:
     `codex-automation result submit <id> --workorder-id <workorder> --status fixed --summary "..." --next-action no_action --json`.

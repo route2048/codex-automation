@@ -37,8 +37,8 @@ gates.
   is false
 - `[autonomy].can_edit_local_high_risk_paths` separates local high-risk path
   edits from external side effects; `balanced` and `active` may make focused
-  local edits in paths such as deploy, payments, or security when no explicit
-  approval gate is crossed
+  local edits in paths matched by high-risk labels or generated security
+  surfaces when no explicit approval gate is crossed
 - worker definitions store sandbox, approval policy, autonomy profile, and
   allowed workorder kinds
 - runner dispatch with `--worker` validates worker/workorder kind compatibility
@@ -68,5 +68,5 @@ gates.
 Future loop, runner, approval, update, deploy, and commit commands may create
 local reversible commits when the target integration policy allows it. They must
 still require explicit approval for deploys, pushes, dependency updates, auth,
-payments, security-sensitive changes, database schema changes, secret handling,
-and destructive commands.
+financial/provider-impacting changes, security-sensitive changes, database
+schema changes, secret handling, and destructive commands.

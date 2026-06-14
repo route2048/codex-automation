@@ -56,17 +56,20 @@ to bring a target repository under automation.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/security-auditor.toml --json`.
    Use the security auditor for explicit `security_scan`, `threat_model`,
    `attack_path_analysis`, or `security_review` workorders. The generated
-   `[security]` policy may also auto-escalate security-sensitive discovery
-   findings to a read-only `security_review` before a fix workorder is created.
-   Prefer Codex Security plugin skills when available; otherwise record
-   baseline local review coverage and store detailed reports under
+   `[security]` policy builds security surfaces from scope metadata such as
+   entrypoints, trust boundaries, sensitive data classes, and external side
+   effects. Heartbeat may auto-create a read-only `threat_model` workorder when
+   those surfaces are new or changed, and may auto-escalate security-sensitive
+   discovery findings to a read-only `security_review` before a fix workorder
+   is created. Prefer Codex Security plugin skills when available; otherwise
+   record baseline local review coverage and store detailed reports under
    `<control-workspace>/reports/security/<id>/...`.
    Do not load `workers/deploy-manager.example.toml` unless the user explicitly
    wants deployment, push, or publish workorders for this target.
-   This does not prohibit focused local edits under paths named `deploy`,
-   `payments`, `auth`, or `security` when the generated target autonomy allows
-   `can_edit_local_high_risk_paths`; those path labels are not external
-   side-effect authority.
+   This does not prohibit focused local edits under high-risk labels or
+   generated security surfaces when the generated target autonomy allows
+   `can_edit_local_high_risk_paths`; those labels are review context, not
+   external side-effect authority.
 13. Generate repository context with:
     `codex-automation target pack <id> --json`.
     Target packs include Git branch/head/dirty counts when available.
