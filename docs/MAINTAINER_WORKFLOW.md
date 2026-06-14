@@ -37,6 +37,9 @@ codex-automation target list --json
 codex-automation init <target-path-or-git-url> --workspace ./codex-automation-control --profile balanced --json
 ```
 
+Add `--prompt-language en --final-response-language ja --result-summary-language ja`
+when verifying the default Japanese user-facing output contract.
+
 Run `init` only for a new target registration. For an already registered target,
 refresh the setup skill and run `skills/codex-automation-setup/scripts/update.py`
 or `codex-automation update --check --json`.
@@ -50,6 +53,7 @@ codex-automation target pack my-app --json
 codex-automation worker add my-app --from-file ./codex-automation-control/workers/repo-maintainer.toml
 codex-automation worker add my-app --from-file ./codex-automation-control/workers/ops-analyst.toml
 codex-automation worker add my-app --from-file ./codex-automation-control/workers/release-manager.toml
+codex-automation worker add my-app --from-file ./codex-automation-control/workers/security-auditor.toml
 codex-automation paths --workspace ./codex-automation-control --json
 codex-automation heartbeat run my-app --json
 codex-automation db doctor --json

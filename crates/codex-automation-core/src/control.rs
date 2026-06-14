@@ -1,10 +1,13 @@
 use crate::app_dirs::{display_path, ensure_app_dirs};
-use crate::storage::{ensure_target_exists, now_iso, submit_result, write_event};
+use crate::storage::{
+    ensure_target_exists, now_iso, submit_result, workorder_status_for_result, write_event,
+};
+use crate::workspace;
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,22 @@ struct PromptCustomInstructions {
     control_plane: String,
     target: String,
     worker: String,
+}
+
+const STALE_HANDOFF_READY_SECONDS: i64 = 10 * 60;
+
+#[derive(Debug, Clone)]
+struct DiscoveryScopeState {
+    status: String,
+    last_scan_head: Option<String>,
+    suggested_action: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct DiscoveryScopeSelection {
+    scopes: Vec<String>,
+    skipped_scopes: Vec<Value>,
+    current_head: Option<String>,
 }
 
 fn required(value: &str, name: &str) -> Result<String> {
@@ -203,13 +222,30 @@ fn workorder_target_pack_path(workorder: &Value) -> Option<String> {
 fn repository_state_block(target: &Value, workorder: &Value) -> Result<String> {
     let repo_path = value_string(target, "/repo_path", "target repo path")?;
     let worktree_path = value_string(target, "/worktree_path", "target worktree path")?;
+    let shared_worktree_path = target
+        .get("shared_worktree_path")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let worktree_mode = if shared_worktree_path
+        .as_deref()
+        .is_some_and(|shared| shared != worktree_path)
+    {
+        "per-runner"
+    } else {
+        "shared-per-target"
+    };
     let worktree = PathBuf::from(&worktree_path);
     let mut lines = vec![
         format!("Canonical repository: {repo_path}"),
-        format!("Shared working directory: {worktree_path}"),
+        format!("Worker working directory ({worktree_mode}): {worktree_path}"),
     ];
+    if let Some(shared_worktree_path) = shared_worktree_path {
+        if shared_worktree_path != worktree_path {
+            lines.push(format!("Shared target worktree: {shared_worktree_path}"));
+        }
+    }
     if worktree.exists() {
-        lines.push("Shared worktree Git state:".to_owned());
+        lines.push("Worker worktree Git state:".to_owned());
         lines.push("```json".to_owned());
         lines.push(
             serde_json::to_string_pretty(&inspect_git_state(&worktree))
@@ -218,7 +254,7 @@ fn repository_state_block(target: &Value, workorder: &Value) -> Result<String> {
         lines.push("```".to_owned());
     } else {
         lines.push(
-            "Shared worktree: not materialized yet; runner dispatch should create it before handoff."
+            "Worker worktree: not materialized yet; runner dispatch should create it before handoff."
                 .to_owned(),
         );
     }
@@ -270,18 +306,28 @@ fn ensure_worker_matches_workorder(
     if !is_allowed {
         bail!("worker {worker_id} does not allow workorder kind {workorder_kind}");
     }
+    ensure_worker_dispatchable_for_kind(&worker, &workorder_kind)?;
     Ok(worker)
 }
 
 fn string_has_high_risk_term(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     [
+        "auth",
+        "authentication",
+        "billing",
         "deploy",
+        "dependency",
         "prod",
         "production",
         "publish",
         "push",
+        "payment",
+        "payments",
         "release",
+        "security",
+        "secret",
+        "secrets",
         "delete",
         "destroy",
         "destructive",
@@ -318,11 +364,168 @@ fn workorder_payload(workorder: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+fn collect_high_risk_context_matches(
+    value: &Value,
+    pointer: &str,
+    matches: &mut Vec<Value>,
+    terms: &mut BTreeSet<String>,
+    path_candidates: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let mut matched_terms = Vec::new();
+            for term in [
+                "auth",
+                "authentication",
+                "billing",
+                "deploy",
+                "deployment",
+                "dependency",
+                "dependencies",
+                "migration",
+                "migrations",
+                "payment",
+                "payments",
+                "production",
+                "publish",
+                "push",
+                "release",
+                "security",
+                "secret",
+                "secrets",
+            ] {
+                if lower.contains(term) {
+                    terms.insert(term.to_owned());
+                    matched_terms.push(term);
+                }
+            }
+            if trimmed.contains('/') || trimmed.contains('\\') {
+                path_candidates.insert(trimmed.replace('\\', "/"));
+            }
+            if !matched_terms.is_empty() && matches.len() < 32 {
+                matches.push(json!({
+                    "pointer": pointer,
+                    "terms": matched_terms,
+                    "text": trimmed.chars().take(240).collect::<String>(),
+                }));
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_high_risk_context_matches(
+                    item,
+                    &format!("{pointer}/{index}"),
+                    matches,
+                    terms,
+                    path_candidates,
+                );
+            }
+        }
+        Value::Object(object) => {
+            for (key, item) in object {
+                let child_pointer =
+                    format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
+                if string_has_high_risk_term(key) {
+                    terms.insert(key.to_ascii_lowercase());
+                    if matches.len() < 32 {
+                        matches.push(json!({
+                            "pointer": child_pointer,
+                            "terms": [key],
+                            "text": format!("key:{key}"),
+                        }));
+                    }
+                }
+                collect_high_risk_context_matches(
+                    item,
+                    &child_pointer,
+                    matches,
+                    terms,
+                    path_candidates,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn workorder_high_risk_context(conn: &Connection, target_id: &str, workorder: &Value) -> Value {
+    let payload = workorder_payload(workorder);
+    let mut matches = Vec::new();
+    let mut terms = BTreeSet::new();
+    let mut path_candidates = BTreeSet::new();
+    collect_high_risk_context_matches(
+        &payload,
+        "/payload",
+        &mut matches,
+        &mut terms,
+        &mut path_candidates,
+    );
+    let scope_risk = payload
+        .pointer("/scope_definition/risk")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .pointer("/source_result/payload/scope_definition/risk")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let scope_is_high = scope_risk
+        .as_deref()
+        .is_some_and(|risk| risk.eq_ignore_ascii_case("high"));
+    if scope_is_high {
+        terms.insert("scope:risk=high".to_owned());
+    }
+    let policy = integration_policy(conn, target_id).unwrap_or_else(|_| {
+        json!({
+            "high_risk_path_patterns": [
+                "auth",
+                "authentication",
+                "billing",
+                "payments",
+                "security",
+                "secrets",
+                "deploy",
+                "deployment",
+                "migrations",
+                "migration",
+                ".env",
+                "package.json",
+                "Cargo.toml",
+                "Cargo.lock"
+            ]
+        })
+    });
+    let path_candidates: Vec<String> = path_candidates.into_iter().collect();
+    let high_risk_paths = high_risk_changed_paths(&path_candidates, &policy);
+    json!({
+        "has_high_risk_context": !terms.is_empty() || !high_risk_paths.is_empty() || scope_is_high,
+        "scope_risk": scope_risk,
+        "terms": terms.into_iter().collect::<Vec<_>>(),
+        "path_candidates": path_candidates,
+        "high_risk_paths": high_risk_paths,
+        "matches": matches,
+        "policy": {
+            "source": "integration_policy.high_risk_path_patterns",
+            "high_risk_path_patterns": policy.get("high_risk_path_patterns").cloned().unwrap_or_else(|| json!([])),
+        }
+    })
+}
+
 fn workorder_requires_approval(workorder: &Value) -> bool {
     let kind = workorder
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if workorder_is_security_review(kind) {
+        return false;
+    }
     if string_has_high_risk_term(kind) && !string_is_planning_kind(kind) {
         return true;
     }
@@ -385,12 +588,19 @@ fn approval_gate_for_dispatch(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let high_risk = workorder_requires_approval(workorder);
+    let risk_context = workorder_high_risk_context(conn, target_id, workorder);
+    let has_high_risk_context = risk_context
+        .get("has_high_risk_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let needs_user = workorder_status == "needs_user";
     if !high_risk && !needs_user {
         return Ok(json!({
             "required": false,
-            "status": "not_required",
-            "reason": "workorder kind and payload do not require explicit approval",
+            "status": if has_high_risk_context { "autonomous_high_risk_context" } else { "not_required" },
+            "reason": if has_high_risk_context { "high-risk context is visible but not an explicit approval gate" } else { "workorder kind and payload do not require explicit approval" },
+            "approval_policy": approval_policy(worker),
+            "risk_context": risk_context,
         }));
     }
     if high_risk && worker.is_none() {
@@ -412,11 +622,22 @@ fn approval_gate_for_dispatch(
         "reason": if high_risk { "high_risk_workorder" } else { "workorder_needs_user" },
         "approval_policy": policy,
         "approval": approval,
+        "risk_context": risk_context,
     }))
 }
 
-fn approval_gate_preview(workorder: &Value, worker: &Option<Value>) -> Value {
+fn approval_gate_preview(
+    conn: &Connection,
+    target_id: &str,
+    workorder: &Value,
+    worker: &Option<Value>,
+) -> Value {
     let high_risk = workorder_requires_approval(workorder);
+    let risk_context = workorder_high_risk_context(conn, target_id, workorder);
+    let has_high_risk_context = risk_context
+        .get("has_high_risk_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let workorder_status = workorder
         .get("workorder_status")
         .and_then(Value::as_str)
@@ -424,9 +645,10 @@ fn approval_gate_preview(workorder: &Value, worker: &Option<Value>) -> Value {
     let needs_user = workorder_status == "needs_user";
     json!({
         "required": high_risk || needs_user,
-        "status": if high_risk || needs_user { "approval_required_for_dispatch" } else { "not_required" },
-        "reason": if high_risk { "high_risk_workorder" } else if needs_user { "workorder_needs_user" } else { "workorder kind and payload do not require explicit approval" },
+        "status": if high_risk || needs_user { "approval_required_for_dispatch" } else if has_high_risk_context { "autonomous_high_risk_context" } else { "not_required" },
+        "reason": if high_risk { "high_risk_workorder" } else if needs_user { "workorder_needs_user" } else if has_high_risk_context { "high-risk context is visible but not an explicit approval gate" } else { "workorder kind and payload do not require explicit approval" },
         "approval_policy": approval_policy(worker),
+        "risk_context": risk_context,
     })
 }
 
@@ -476,6 +698,13 @@ fn target_config_path(conn: &Connection, target_id: &str) -> Result<PathBuf> {
         .join(format!("{target_id}.toml")))
 }
 
+fn target_scopes_path(conn: &Connection, target_id: &str) -> Result<PathBuf> {
+    let control_workspace = control_workspace_path(conn, target_id)?;
+    Ok(control_workspace
+        .join("targets")
+        .join(format!("{target_id}.scopes.toml")))
+}
+
 fn target_config(conn: &Connection, target_id: &str) -> Result<toml::Value> {
     let path = target_config_path(conn, target_id)?;
     let text = fs::read_to_string(&path)
@@ -500,6 +729,71 @@ fn toml_string(section: Option<&toml::Value>, key: &str, default: &str) -> Strin
         .to_owned()
 }
 
+fn toml_i64(section: Option<&toml::Value>, key: &str, default: i64) -> i64 {
+    section
+        .and_then(|value| value.get(key))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(default)
+}
+
+fn toml_required_section<'a>(
+    config: &'a toml::Value,
+    section_name: &str,
+    config_path: &Path,
+) -> Result<&'a toml::Value> {
+    config.get(section_name).with_context(|| {
+        format!(
+            "target config {} is missing required [{section_name}] section",
+            display_path(config_path)
+        )
+    })
+}
+
+fn toml_required_string(section: &toml::Value, section_name: &str, key: &str) -> Result<String> {
+    let value = section
+        .get(key)
+        .and_then(toml::Value::as_str)
+        .with_context(|| format!("required [{section_name}].{key} string is missing"))?
+        .trim()
+        .to_owned();
+    if value.is_empty() {
+        bail!("required [{section_name}].{key} string is empty");
+    }
+    Ok(value)
+}
+
+fn toml_required_bool(section: &toml::Value, section_name: &str, key: &str) -> Result<bool> {
+    section
+        .get(key)
+        .and_then(toml::Value::as_bool)
+        .with_context(|| format!("required [{section_name}].{key} boolean is missing"))
+}
+
+fn toml_required_i64(section: &toml::Value, section_name: &str, key: &str) -> Result<i64> {
+    section
+        .get(key)
+        .and_then(toml::Value::as_integer)
+        .with_context(|| format!("required [{section_name}].{key} integer is missing"))
+}
+
+fn toml_optional_bool(section: Option<&toml::Value>, key: &str, default: bool) -> Result<bool> {
+    match section.and_then(|value| value.get(key)) {
+        Some(value) => value
+            .as_bool()
+            .with_context(|| format!("optional [discovery].{key} must be a boolean")),
+        None => Ok(default),
+    }
+}
+
+fn toml_optional_i64(section: Option<&toml::Value>, key: &str, default: i64) -> Result<i64> {
+    match section.and_then(|value| value.get(key)) {
+        Some(value) => value
+            .as_integer()
+            .with_context(|| format!("optional [discovery].{key} must be an integer")),
+        None => Ok(default),
+    }
+}
+
 fn toml_string_array(section: Option<&toml::Value>, key: &str) -> Vec<String> {
     section
         .and_then(|value| value.get(key))
@@ -516,6 +810,241 @@ fn toml_string_array(section: Option<&toml::Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn default_discovery_shards() -> Vec<String> {
+    [
+        "repository-map",
+        "source-code",
+        "tests-and-quality",
+        "build-and-dependencies",
+        "docs-and-onboarding",
+        "ops-and-runtime",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn toml_scope_string_array(scope: &toml::Value, key: &str) -> Result<Vec<String>> {
+    match scope.get(key) {
+        Some(value) => {
+            let array = value
+                .as_array()
+                .with_context(|| format!("scope.{key} must be an array"))?;
+            let mut out = Vec::new();
+            for item in array {
+                let text = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .with_context(|| format!("scope.{key} items must be non-empty strings"))?;
+                out.push(text.to_owned());
+            }
+            Ok(out)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn toml_scope_string(scope: &toml::Value, key: &str, default: &str) -> Result<String> {
+    match scope.get(key) {
+        Some(value) => {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .with_context(|| format!("scope.{key} must be a string"))?;
+            if text.is_empty() {
+                bail!("scope.{key} must not be empty");
+            }
+            Ok(text.to_owned())
+        }
+        None => Ok(default.to_owned()),
+    }
+}
+
+fn toml_scope_bool(scope: &toml::Value, key: &str, default: bool) -> Result<bool> {
+    match scope.get(key) {
+        Some(value) => value
+            .as_bool()
+            .with_context(|| format!("scope.{key} must be a boolean")),
+        None => Ok(default),
+    }
+}
+
+fn load_scope_registry(conn: &Connection, target_id: &str) -> Result<Value> {
+    let path = target_scopes_path(conn, target_id)?;
+    if !path.exists() {
+        return Ok(json!({
+            "status": "missing",
+            "path": display_path(&path),
+            "enabled_count": 0,
+            "total_count": 0,
+            "scopes": [],
+        }));
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read scope registry {}", display_path(&path)))?;
+    let parsed: toml::Value = text
+        .parse()
+        .with_context(|| format!("scope registry TOML is invalid: {}", display_path(&path)))?;
+    let scopes = parsed
+        .get("scopes")
+        .and_then(toml::Value::as_array)
+        .with_context(|| {
+            format!(
+                "scope registry {} is missing [[scopes]] entries",
+                display_path(&path)
+            )
+        })?;
+    let mut seen = BTreeSet::new();
+    let mut enabled = Vec::new();
+    let mut total_count = 0usize;
+    for scope in scopes {
+        total_count += 1;
+        let id = toml_scope_string(scope, "id", "")?;
+        if id.is_empty() {
+            bail!(
+                "scope.id must be a non-empty string in {}",
+                display_path(&path)
+            );
+        }
+        if !seen.insert(id.clone()) {
+            bail!("duplicate scope id in {}: {id}", display_path(&path));
+        }
+        let title = toml_scope_string(scope, "title", &id)?;
+        let kind = toml_scope_string(scope, "kind", "repo_discovery")?;
+        let paths = toml_scope_string_array(scope, "paths")?;
+        let tests = toml_scope_string_array(scope, "tests")?;
+        let risk = toml_scope_string(scope, "risk", "medium")?;
+        let thread_reuse = toml_scope_string(scope, "thread_reuse", "per_scope")?;
+        let scan_policy = toml_scope_string(scope, "scan_policy", "diff_or_periodic")?;
+        let is_enabled = toml_scope_bool(scope, "enabled", true)?;
+        if !is_enabled {
+            continue;
+        }
+        enabled.push(json!({
+            "id": id,
+            "title": title,
+            "kind": kind,
+            "paths": paths,
+            "tests": tests,
+            "risk": risk,
+            "thread_reuse": thread_reuse,
+            "scan_policy": scan_policy,
+            "enabled": true,
+        }));
+    }
+    Ok(json!({
+        "status": "loaded",
+        "path": display_path(&path),
+        "enabled_count": enabled.len(),
+        "total_count": total_count,
+        "scopes": enabled,
+    }))
+}
+
+fn discovery_policy(conn: &Connection, target_id: &str) -> Result<Value> {
+    let config_path = target_config_path(conn, target_id)?;
+    let config = target_config(conn, target_id)?;
+    let section = config.get("discovery");
+    let allow_parallel_read_only = toml_optional_bool(section, "allow_parallel_read_only", false)?;
+    let max_parallel_workorders = toml_optional_i64(section, "max_parallel_workorders", 1)?;
+    let max_new_workorders_per_heartbeat =
+        toml_optional_i64(section, "max_new_workorders_per_heartbeat", 1)?;
+    if max_parallel_workorders < 1 {
+        bail!("optional [discovery].max_parallel_workorders must be at least 1");
+    }
+    if max_new_workorders_per_heartbeat < 1 {
+        bail!("optional [discovery].max_new_workorders_per_heartbeat must be at least 1");
+    }
+    let mut shards = toml_string_array(section, "shards");
+    if shards.is_empty() {
+        shards = default_discovery_shards();
+    }
+    let scope_registry = load_scope_registry(conn, target_id)?;
+    let registry_scopes = scope_registry
+        .get("scopes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !registry_scopes.is_empty() {
+        shards = registry_scopes
+            .iter()
+            .filter_map(|scope| scope.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+    }
+    Ok(json!({
+        "config_path": display_path(&config_path),
+        "allow_parallel_read_only": allow_parallel_read_only,
+        "max_parallel_workorders": max_parallel_workorders,
+        "max_new_workorders_per_heartbeat": max_new_workorders_per_heartbeat,
+        "rescan_quiet_same_head": toml_optional_bool(section, "rescan_quiet_same_head", false)?,
+        "scope_registry": scope_registry,
+        "scopes": registry_scopes,
+        "shards": shards,
+    }))
+}
+
+fn autonomy_policy(conn: &Connection, target_id: &str) -> Result<Value> {
+    let config_path = target_config_path(conn, target_id)?;
+    let config = target_config(conn, target_id)?;
+    let section = toml_required_section(&config, "autonomy", &config_path)?;
+    let profile = workspace::normalize_target_profile(&toml_required_string(
+        section, "autonomy", "profile",
+    )?)?;
+    let preset_source = toml_required_string(section, "autonomy", "preset_source")?;
+    let profile_is_preset_only = toml_required_bool(section, "autonomy", "profile_is_preset_only")?;
+    if !profile_is_preset_only {
+        bail!("required [autonomy].profile_is_preset_only must be true");
+    }
+    let max_dispatches_per_heartbeat =
+        toml_required_i64(section, "autonomy", "max_dispatches_per_heartbeat")?;
+    if max_dispatches_per_heartbeat < 1 {
+        bail!("required [autonomy].max_dispatches_per_heartbeat must be at least 1");
+    }
+    Ok(json!({
+        "config_path": display_path(&config_path),
+        "profile": profile,
+        "preset_source": preset_source,
+        "profile_is_preset_only": profile_is_preset_only,
+        "can_create_workorders": toml_required_bool(section, "autonomy", "can_create_workorders")?,
+        "can_dispatch_workers": toml_required_bool(section, "autonomy", "can_dispatch_workers")?,
+        "can_propose_changes": toml_required_bool(section, "autonomy", "can_propose_changes")?,
+        "can_edit_worktree": toml_required_bool(section, "autonomy", "can_edit_worktree")?,
+        "can_run_tests": toml_required_bool(section, "autonomy", "can_run_tests")?,
+        "can_refactor": toml_required_bool(section, "autonomy", "can_refactor")?,
+        "can_change_dependencies": toml_required_bool(section, "autonomy", "can_change_dependencies")?,
+        "can_integrate": toml_required_bool(section, "autonomy", "can_integrate")?,
+        "can_push": toml_required_bool(section, "autonomy", "can_push")?,
+        "can_deploy": toml_required_bool(section, "autonomy", "can_deploy")?,
+        "can_publish": toml_required_bool(section, "autonomy", "can_publish")?,
+        "can_edit_local_high_risk_paths": toml_required_bool(section, "autonomy", "can_edit_local_high_risk_paths")?,
+        "max_dispatches_per_heartbeat": max_dispatches_per_heartbeat,
+    }))
+}
+
+pub fn target_language_policy(conn: &Connection, target_id: &str) -> Result<Value> {
+    let config_path = target_config_path(conn, target_id)?;
+    let config = target_config(conn, target_id)?;
+    let section = toml_required_section(&config, "language_policy", &config_path)?;
+    Ok(json!({
+        "config_path": display_path(&config_path),
+        "prompt_language": workspace::normalize_language_code(
+            "prompt_language",
+            &toml_required_string(section, "language_policy", "prompt_language")?
+        )?,
+        "final_response_language": workspace::normalize_language_code(
+            "final_response_language",
+            &toml_required_string(section, "language_policy", "final_response_language")?
+        )?,
+        "result_summary_language": workspace::normalize_language_code(
+            "result_summary_language",
+            &toml_required_string(section, "language_policy", "result_summary_language")?
+        )?,
+        "purpose": "Keep operational prompts compact while controlling user-facing output language.",
+    }))
+}
+
 fn integration_policy(conn: &Connection, target_id: &str) -> Result<Value> {
     let config = target_config(conn, target_id)?;
     let section = config.get("integration_policy");
@@ -527,10 +1056,58 @@ fn integration_policy(conn: &Connection, target_id: &str) -> Result<Value> {
         "mode": toml_string(section, "mode", "fast_forward_only"),
         "canonical_branch": toml_string(section, "canonical_branch", ""),
         "canonical_branch_source": toml_string(section, "canonical_branch_source", "unresolved"),
-        "canonical_dirty_policy": toml_string(section, "canonical_dirty_policy", "block"),
+        "canonical_dirty_policy": toml_string(section, "canonical_dirty_policy", "checkpoint"),
+        "canonical_auto_commit": toml_bool(section, "canonical_auto_commit", true),
+        "canonical_checkpoint_include_untracked": toml_bool(
+            section,
+            "canonical_checkpoint_include_untracked",
+            true,
+        ),
         "worker_base": toml_string(section, "worker_base", "canonical_head"),
+        "worktree_sync": toml_string(section, "worktree_sync", "rebase_onto_canonical"),
+        "post_integrate_worktree_sync": toml_bool(section, "post_integrate_worktree_sync", true),
         "push_policy": toml_string(section, "push_policy", "never"),
         "requires_user_confirmation": toml_bool(section, "requires_user_confirmation", true),
+        "dirty_requires_user_confirmation": toml_bool(
+            section,
+            "dirty_requires_user_confirmation",
+            false,
+        ),
+        "canonical_checkpoint_mode": toml_string(
+            section,
+            "canonical_checkpoint_mode",
+            "classify_and_commit",
+        ),
+        "canonical_checkpoint_unknown_policy": toml_string(
+            section,
+            "canonical_checkpoint_unknown_policy",
+            "commit_misc",
+        ),
+        "canonical_checkpoint_high_risk_policy": toml_string(
+            section,
+            "canonical_checkpoint_high_risk_policy",
+            "commit_separately",
+        ),
+        "canonical_checkpoint_secret_policy": toml_string(
+            section,
+            "canonical_checkpoint_secret_policy",
+            "needs_user",
+        ),
+        "canonical_checkpoint_large_file_policy": toml_string(
+            section,
+            "canonical_checkpoint_large_file_policy",
+            "needs_user",
+        ),
+        "canonical_checkpoint_max_file_bytes": toml_i64(
+            section,
+            "canonical_checkpoint_max_file_bytes",
+            10_485_760,
+        ),
+        "canonical_checkpoint_max_files_per_commit": toml_i64(
+            section,
+            "canonical_checkpoint_max_files_per_commit",
+            50,
+        ),
         "required_tests": toml_string_array(section, "required_tests"),
         "high_risk_path_patterns": toml_string_array(section, "high_risk_path_patterns"),
     }))
@@ -566,6 +1143,250 @@ fn result_allows_integration(status: &str) -> bool {
     matches!(status, "fixed" | "tests_passed")
 }
 
+fn followup_kind_for_result_status(status: &str) -> Option<&'static str> {
+    match status {
+        "discovery_findings" => Some("maintenance_fix"),
+        "security_finding" => Some("maintenance_fix"),
+        "threat_model_findings" => Some("maintenance_fix"),
+        "needs_more_investigation" => Some("repo_discovery"),
+        "safe_fix_candidate" => Some("maintenance_fix"),
+        _ => None,
+    }
+}
+
+fn followup_title_for_result_status(status: &str) -> &'static str {
+    match status {
+        "discovery_findings" => "Follow up on discovery findings",
+        "security_finding" => "Follow up on security finding",
+        "threat_model_findings" => "Follow up on threat model findings",
+        "needs_more_investigation" => "Continue repository investigation",
+        "safe_fix_candidate" => "Review safe fix candidate",
+        _ => "Follow up on worker result",
+    }
+}
+
+fn workorder_exists(conn: &Connection, target_id: &str, workorder_id: &str) -> Result<bool> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM workorders WHERE target_id = ?1 AND id = ?2",
+            params![target_id, workorder_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT r.id, r.workorder_id, r.status, r.summary, r.next_action, r.payload_json, r.created_at,
+                ss.scope_id, ss.last_scan_head, ss.last_scan_at, ss.last_workorder_id
+         FROM scope_states ss
+         JOIN results r
+           ON r.target_id = ss.target_id AND r.id = ss.last_result_id
+         WHERE r.target_id = ?1 AND r.next_action = 'create_followup_workorder'
+         ORDER BY r.id",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        let payload_text: String = row.get(5)?;
+        let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+        let scope_id: Option<String> = row.get(7)?;
+        let last_scan_head: Option<String> = row.get(8)?;
+        let last_scan_at: Option<String> = row.get(9)?;
+        let last_workorder_id: Option<String> = row.get(10)?;
+        Ok(json!({
+            "id": row.get::<_, i64>(0)?,
+            "workorder_id": row.get::<_, String>(1)?,
+            "status": row.get::<_, String>(2)?,
+            "summary": row.get::<_, String>(3)?,
+            "next_action": row.get::<_, String>(4)?,
+            "payload": payload,
+            "created_at": row.get::<_, String>(6)?,
+            "candidate_source": "latest_scope_state",
+            "source_scan": {
+                "scope_id": scope_id,
+                "last_scan_head": last_scan_head,
+                "last_scan_at": last_scan_at,
+                "last_workorder_id": last_workorder_id,
+            },
+        }))
+    })?;
+    let mut results = Vec::new();
+    for row in rows {
+        results.push(row?);
+    }
+    Ok(results)
+}
+
+fn source_scan_head(result: &Value) -> Option<String> {
+    result
+        .pointer("/source_scan/last_scan_head")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            result
+                .pointer("/payload/target_head")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn current_target_head(conn: &Connection, target_id: &str) -> Result<String> {
+    let target = target_payload(conn, target_id)?;
+    let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
+    git_required(
+        &repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to inspect target repository HEAD",
+    )
+}
+
+fn create_pending_followup_workorders(
+    conn: &Connection,
+    target_id: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    ensure_target_exists(conn, target_id)?;
+    let results = pending_result_followups(conn, target_id)?;
+    let mut followups = Vec::new();
+    let mut current_head: Option<String> = None;
+    for result in results {
+        let result_id = result
+            .get("id")
+            .and_then(Value::as_i64)
+            .context("result id is missing")?;
+        let source_workorder_id = result
+            .get("workorder_id")
+            .and_then(Value::as_str)
+            .context("result workorder_id is missing")?;
+        let result_status = result
+            .get("status")
+            .and_then(Value::as_str)
+            .context("result status is missing")?;
+        let followup_workorder_id = format!("followup-{source_workorder_id}-{result_id}");
+        let Some(kind) = followup_kind_for_result_status(result_status) else {
+            followups.push(json!({
+                "status": "skipped",
+                "reason": "unsupported_result_status",
+                "source_result_id": result_id,
+                "source_workorder_id": source_workorder_id,
+                "source_status": result_status,
+            }));
+            continue;
+        };
+        if workorder_exists(conn, target_id, &followup_workorder_id)? {
+            followups.push(json!({
+                "status": "skipped",
+                "reason": "followup_exists",
+                "source_result_id": result_id,
+                "source_workorder_id": source_workorder_id,
+                "workorder_id": followup_workorder_id,
+                "kind": kind,
+            }));
+            continue;
+        }
+        let result_source_head = source_scan_head(&result);
+        let Some(source_head) = result_source_head.as_deref() else {
+            followups.push(json!({
+                "status": "skipped",
+                "reason": "unversioned_source_head",
+                "source_result_id": result_id,
+                "source_workorder_id": source_workorder_id,
+                "source_status": result_status,
+                "workorder_id": followup_workorder_id,
+                "kind": kind,
+                "source_head": Value::Null,
+                "source_scan": result.get("source_scan").cloned().unwrap_or(Value::Null),
+                "recommended_action": "rerun_discovery_before_followup",
+            }));
+            continue;
+        };
+        let head = match current_head.as_deref() {
+            Some(head) => head.to_owned(),
+            None => {
+                let head = current_target_head(conn, target_id)?;
+                current_head = Some(head.clone());
+                head
+            }
+        };
+        if head != source_head {
+            followups.push(json!({
+                "status": "skipped",
+                "reason": "stale_source_head",
+                "source_result_id": result_id,
+                "source_workorder_id": source_workorder_id,
+                "source_status": result_status,
+                "workorder_id": followup_workorder_id,
+                "kind": kind,
+                "source_head": source_head,
+                "current_head": head,
+                "source_scan": result.get("source_scan").cloned().unwrap_or(Value::Null),
+                "recommended_action": "rerun_discovery_before_followup",
+            }));
+            continue;
+        }
+        let payload = json!({
+            "created_by": "result_next_action",
+            "source_result": result,
+            "source_result_id": result_id,
+            "source_workorder_id": source_workorder_id,
+            "source_status": result_status,
+            "source_head": result_source_head,
+            "current_head": head,
+            "mode": if kind == "repo_discovery" { "observe" } else { "worktree_fix" },
+        });
+        if dry_run {
+            followups.push(json!({
+                "status": "planned",
+                "source_result_id": result_id,
+                "source_workorder_id": source_workorder_id,
+                "workorder_id": followup_workorder_id,
+                "kind": kind,
+                "title": followup_title_for_result_status(result_status),
+                "payload": payload,
+            }));
+            continue;
+        }
+        let created = create_workorder(
+            conn,
+            target_id,
+            &followup_workorder_id,
+            kind,
+            followup_title_for_result_status(result_status),
+            payload,
+        )?;
+        followups.push(json!({
+            "status": "created",
+            "source_result_id": result_id,
+            "source_workorder_id": source_workorder_id,
+            "workorder": created,
+        }));
+    }
+    let created_count = followups
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("created"))
+        .count();
+    let planned_count = followups
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("planned"))
+        .count();
+    let skipped_count = followups
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("skipped"))
+        .count();
+    Ok(json!({
+        "status": if dry_run { "planned" } else { "ok" },
+        "target_id": target_id,
+        "dry_run": dry_run,
+        "candidate_source": "latest_scope_states",
+        "checked_count": followups.len(),
+        "created_count": created_count,
+        "planned_count": planned_count,
+        "skipped_count": skipped_count,
+        "followups": followups,
+    }))
+}
+
 fn git_status_paths(root: &Path) -> Result<Vec<String>> {
     let output = git_required(
         root,
@@ -574,10 +1395,9 @@ fn git_status_paths(root: &Path) -> Result<Vec<String>> {
     )?;
     let mut paths = Vec::new();
     for line in output.lines() {
-        if line.len() < 4 {
+        let Some((_, path)) = parse_git_status_line(line) else {
             continue;
-        }
-        let path = line[3..].trim();
+        };
         if path.is_empty() {
             continue;
         }
@@ -587,6 +1407,16 @@ fn git_status_paths(root: &Path) -> Result<Vec<String>> {
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+fn parse_git_status_line(line: &str) -> Option<(&str, &str)> {
+    if line.len() >= 4 && line.as_bytes().get(2) == Some(&b' ') {
+        return Some((&line[..2], line[3..].trim()));
+    }
+    if line.len() >= 3 && line.as_bytes().get(1) == Some(&b' ') {
+        return Some((&line[..1], line[2..].trim()));
+    }
+    None
 }
 
 fn git_diff_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
@@ -645,6 +1475,46 @@ fn high_risk_changed_paths(paths: &[String], policy: &Value) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+fn workorder_requires_worktree_edit(kind: &str) -> bool {
+    matches!(kind, "maintenance_fix" | "test_repair")
+}
+
+fn workorder_is_security_review(kind: &str) -> bool {
+    matches!(
+        kind,
+        "security_scan" | "threat_model" | "attack_path_analysis" | "security_review"
+    )
+}
+
+fn ensure_autonomy_allows_dispatch(
+    target_id: &str,
+    workorder: &Value,
+    autonomy: &Value,
+) -> Result<()> {
+    let kind = workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .context("workorder.kind is missing")?;
+    if !autonomy
+        .get("can_dispatch_workers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!("target {target_id} autonomy policy does not allow worker dispatch");
+    }
+    if workorder_requires_worktree_edit(kind)
+        && !autonomy
+            .get("can_edit_worktree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        bail!(
+            "target {target_id} autonomy policy does not allow worktree edits for workorder kind {kind}"
+        );
+    }
+    Ok(())
 }
 
 fn command_success(root: &Path, args: &[&str]) -> bool {
@@ -713,15 +1583,632 @@ fn block_integration(reason: &str, details: Value) -> Value {
     })
 }
 
-fn active_workorder(
+fn policy_bool(policy: &Value, key: &str, default: bool) -> bool {
+    policy.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn policy_str<'a>(policy: &'a Value, key: &str, default: &'a str) -> &'a str {
+    policy.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+#[derive(Debug, Clone)]
+struct GitStatusEntry {
+    path: String,
+    untracked: bool,
+}
+
+fn git_status_entries(root: &Path) -> Result<Vec<GitStatusEntry>> {
+    let output = git_required(
+        root,
+        &["status", "--porcelain=v1"],
+        "failed to inspect changed paths",
+    )?;
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let Some((status, path)) = parse_git_status_line(line) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let normalized = path.split(" -> ").last().unwrap_or(path).trim().to_owned();
+        entries.push(GitStatusEntry {
+            path: normalized,
+            untracked: status == "??",
+        });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    entries.dedup_by(|left, right| left.path == right.path);
+    Ok(entries)
+}
+
+fn git_required_owned(root: &Path, args: &[String], context: &str) -> Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run git for {context}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let message = if stderr.is_empty() { stdout } else { stderr };
+        bail!("{context}: {message}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn path_has_segment(path: &str, segment: &str) -> bool {
+    path.split('/')
+        .any(|part| part.eq_ignore_ascii_case(segment))
+}
+
+fn secret_checkpoint_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower == ".env"
+        || lower.ends_with("/.env")
+        || lower.contains("/.env.")
+        || path_has_segment(&lower, "secrets")
+        || name == "id_rsa"
+        || name == "id_ed25519"
+        || name.ends_with(".pem")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.ends_with(".key")
+}
+
+fn large_checkpoint_path(repo_path: &Path, path: &str, max_file_bytes: u64) -> bool {
+    let full_path = repo_path.join(path);
+    let Ok(metadata) = fs::metadata(full_path) else {
+        return false;
+    };
+    metadata.is_file() && metadata.len() > max_file_bytes
+}
+
+fn checkpoint_bucket_for_path(path: &str, high_risk: bool, high_risk_policy: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if high_risk && high_risk_policy == "commit_separately" {
+        return "high-risk-local".to_owned();
+    }
+    if lower.starts_with("reports/") {
+        "reports".to_owned()
+    } else if lower.starts_with("reference/") {
+        "reference-content".to_owned()
+    } else if lower.starts_with("tests/") {
+        "tests".to_owned()
+    } else if lower.starts_with("client/") {
+        "frontend".to_owned()
+    } else if lower.starts_with("container/") {
+        "runtime".to_owned()
+    } else if lower.starts_with("docs/")
+        || lower.starts_with("specs/")
+        || lower.starts_with("tasks/")
+        || lower == "readme.md"
+    {
+        "docs".to_owned()
+    } else if lower.starts_with("scripts/") {
+        "scripts".to_owned()
+    } else if lower.starts_with("mobile/") {
+        "mobile".to_owned()
+    } else {
+        "misc".to_owned()
+    }
+}
+
+fn checkpoint_message(bucket: &str, workorder_id: &str) -> String {
+    match bucket {
+        "reports" => format!("chore(reports): checkpoint local reports before {workorder_id}"),
+        "reference-content" => {
+            format!("docs(reference): checkpoint local reference content before {workorder_id}")
+        }
+        "tests" => format!("test: checkpoint local test changes before {workorder_id}"),
+        "frontend" => {
+            format!("chore(client): checkpoint local frontend changes before {workorder_id}")
+        }
+        "runtime" => {
+            format!("chore(runtime): checkpoint local runtime changes before {workorder_id}")
+        }
+        "docs" => format!("docs: checkpoint local documentation before {workorder_id}"),
+        "scripts" => format!("chore(scripts): checkpoint local scripts before {workorder_id}"),
+        "mobile" => format!("chore(mobile): checkpoint local mobile changes before {workorder_id}"),
+        "high-risk-local" => {
+            format!("chore(checkpoint): preserve high-risk local changes before {workorder_id}")
+        }
+        _ => format!("chore(checkpoint): preserve local changes before {workorder_id}"),
+    }
+}
+
+fn stage_paths_for_checkpoint(repo_path: &Path, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["add".to_owned(), "--all".to_owned(), "--".to_owned()];
+    args.extend(paths.iter().cloned());
+    git_required_owned(
+        repo_path,
+        &args,
+        "failed to stage canonical checkpoint paths",
+    )?;
+    Ok(())
+}
+
+fn staged_paths_for(repo_path: &Path, paths: &[String]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "diff".to_owned(),
+        "--cached".to_owned(),
+        "--name-only".to_owned(),
+        "--".to_owned(),
+    ];
+    args.extend(paths.iter().cloned());
+    let output = git_required_owned(
+        repo_path,
+        &args,
+        "failed to inspect staged canonical checkpoint paths",
+    )?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn commit_checkpoint_paths(
+    repo_path: &Path,
+    bucket: &str,
+    paths: &[String],
+    workorder_id: &str,
+) -> Result<Value> {
+    stage_paths_for_checkpoint(repo_path, paths)?;
+    let staged_paths = staged_paths_for(repo_path, paths)?;
+    if staged_paths.is_empty() {
+        return Ok(json!({
+            "status": "skipped",
+            "bucket": bucket,
+            "reason": "no_staged_changes",
+            "paths": paths,
+        }));
+    }
+    let message = checkpoint_message(bucket, workorder_id);
+    let before = git_required(
+        repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read canonical HEAD before checkpoint bucket",
+    )?;
+    let mut args = vec![
+        "commit".to_owned(),
+        "-m".to_owned(),
+        message.clone(),
+        "--only".to_owned(),
+        "--".to_owned(),
+    ];
+    args.extend(paths.iter().cloned());
+    git_required_owned(
+        repo_path,
+        &args,
+        "failed to commit canonical checkpoint bucket",
+    )?;
+    let after = git_required(
+        repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read canonical HEAD after checkpoint bucket",
+    )?;
+    Ok(json!({
+        "status": "committed",
+        "bucket": bucket,
+        "message": message,
+        "paths": staged_paths,
+        "from": before,
+        "to": after,
+    }))
+}
+
+fn checkpoint_canonical_repo(
+    repo_path: &Path,
+    workorder_id: &str,
+    policy: &Value,
+    dry_run: bool,
+) -> Result<Value> {
+    let repo_git = inspect_git_state(repo_path);
+    let repo_dirty = repo_git
+        .get("dirty")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !repo_dirty {
+        return Ok(json!({"status": "clean", "git": repo_git}));
+    }
+
+    let dirty_policy = policy_str(policy, "canonical_dirty_policy", "checkpoint");
+    match dirty_policy {
+        "block" => return Ok(block_integration("canonical_repo_dirty", repo_git)),
+        "allow" => {
+            return Ok(json!({
+                "status": "allowed_dirty",
+                "policy": dirty_policy,
+                "git": repo_git,
+            }))
+        }
+        "checkpoint" => {}
+        value => {
+            return Ok(block_integration(
+                "unsupported_canonical_dirty_policy",
+                json!({"policy": value, "supported": ["block", "checkpoint", "allow"]}),
+            ))
+        }
+    }
+
+    if !policy_bool(policy, "canonical_auto_commit", true) {
+        return Ok(block_integration(
+            "canonical_repo_dirty_auto_commit_disabled",
+            repo_git,
+        ));
+    }
+
+    let include_untracked = policy_bool(policy, "canonical_checkpoint_include_untracked", true);
+    let status_entries: Vec<GitStatusEntry> = git_status_entries(repo_path)?
+        .into_iter()
+        .filter(|entry| include_untracked || !entry.untracked)
+        .collect();
+    let changed_paths: Vec<String> = status_entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    let checkpoint_mode = policy_str(policy, "canonical_checkpoint_mode", "classify_and_commit");
+    let unknown_policy = policy_str(policy, "canonical_checkpoint_unknown_policy", "commit_misc");
+    let high_risk_policy = policy_str(
+        policy,
+        "canonical_checkpoint_high_risk_policy",
+        "commit_separately",
+    );
+    let secret_policy = policy_str(policy, "canonical_checkpoint_secret_policy", "needs_user");
+    let large_file_policy = policy_str(
+        policy,
+        "canonical_checkpoint_large_file_policy",
+        "needs_user",
+    );
+    let max_file_bytes = policy
+        .get("canonical_checkpoint_max_file_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(10_485_760)
+        .max(1) as u64;
+    let max_files_per_commit = policy
+        .get("canonical_checkpoint_max_files_per_commit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50)
+        .max(1) as usize;
+    let secret_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|path| secret_checkpoint_path(path))
+        .cloned()
+        .collect();
+    if !secret_paths.is_empty() && secret_policy == "needs_user" {
+        return Ok(block_integration(
+            "canonical_checkpoint_secret_paths",
+            json!({
+                "paths": secret_paths,
+                "policy": secret_policy,
+                "git": repo_git,
+            }),
+        ));
+    }
+    let large_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|path| large_checkpoint_path(repo_path, path, max_file_bytes))
+        .cloned()
+        .collect();
+    if !large_paths.is_empty() && large_file_policy == "needs_user" {
+        return Ok(block_integration(
+            "canonical_checkpoint_large_files",
+            json!({
+                "paths": large_paths,
+                "policy": large_file_policy,
+                "max_file_bytes": max_file_bytes,
+                "git": repo_git,
+            }),
+        ));
+    }
+    if checkpoint_mode != "classify_and_commit" {
+        return Ok(block_integration(
+            "unsupported_canonical_checkpoint_mode",
+            json!({
+                "mode": checkpoint_mode,
+                "supported": ["classify_and_commit"],
+            }),
+        ));
+    }
+    if unknown_policy != "commit_misc" {
+        return Ok(block_integration(
+            "unsupported_canonical_checkpoint_unknown_policy",
+            json!({
+                "policy": unknown_policy,
+                "supported": ["commit_misc"],
+            }),
+        ));
+    }
+
+    let high_risk_paths = high_risk_changed_paths(&changed_paths, policy);
+    let high_risk_set: BTreeSet<String> = high_risk_paths.iter().cloned().collect();
+    let mut buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in &status_entries {
+        let high_risk = high_risk_set.contains(&entry.path);
+        let bucket = checkpoint_bucket_for_path(&entry.path, high_risk, high_risk_policy);
+        buckets.entry(bucket).or_default().push(entry.path.clone());
+    }
+    let bucket_preview: Vec<Value> = buckets
+        .iter()
+        .map(|(bucket, paths)| {
+            json!({
+                "bucket": bucket,
+                "paths": paths,
+            })
+        })
+        .collect();
+    if dry_run {
+        return Ok(json!({
+            "status": "planned",
+            "action": "canonical_checkpoint_classify_and_commit",
+            "mode": checkpoint_mode,
+            "include_untracked": include_untracked,
+            "changed_paths": changed_paths,
+            "high_risk_paths": high_risk_paths,
+            "buckets": bucket_preview,
+            "git": repo_git,
+        }));
+    }
+
+    let before_head = git_required(
+        repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read canonical HEAD before checkpoint",
+    )?;
+    if changed_paths.is_empty() {
+        return Ok(block_integration(
+            "canonical_checkpoint_no_changed_paths",
+            json!({
+                "include_untracked": include_untracked,
+                "git": repo_git,
+            }),
+        ));
+    }
+    let mut commits = Vec::new();
+    for (bucket, paths) in buckets {
+        for chunk in paths.chunks(max_files_per_commit) {
+            let chunk_paths: Vec<String> = chunk.to_vec();
+            let commit = commit_checkpoint_paths(repo_path, &bucket, &chunk_paths, workorder_id)?;
+            commits.push(commit);
+        }
+    }
+    let committed_count = commits
+        .iter()
+        .filter(|commit| commit.get("status").and_then(Value::as_str) == Some("committed"))
+        .count();
+    if committed_count == 0 {
+        return Ok(block_integration(
+            "canonical_checkpoint_no_commits",
+            json!({
+                "include_untracked": include_untracked,
+                "changed_paths": changed_paths,
+                "commits": commits,
+                "git": repo_git,
+            }),
+        ));
+    }
+    let after_head = git_required(
+        repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read canonical HEAD after checkpoint",
+    )?;
+    Ok(json!({
+        "status": "checkpointed",
+        "action": "canonical_checkpoint_classify_and_commit",
+        "mode": checkpoint_mode,
+        "include_untracked": include_untracked,
+        "changed_paths": changed_paths,
+        "high_risk_paths": high_risk_paths,
+        "buckets": bucket_preview,
+        "commits": commits,
+        "from": before_head,
+        "to": after_head,
+    }))
+}
+
+fn shared_canonical_checkpoint(
+    repo_path: &Path,
+    workorder_id: &str,
+    policy: &Value,
+    dry_run: bool,
+    shared_checkpoint: &mut Option<Value>,
+) -> Result<Value> {
+    if let Some(checkpoint) = shared_checkpoint.as_ref() {
+        let mut reused = checkpoint.clone();
+        if let Some(object) = reused.as_object_mut() {
+            object.insert("reused".to_owned(), json!(true));
+            object.insert("reused_for_workorder_id".to_owned(), json!(workorder_id));
+        }
+        return Ok(reused);
+    }
+    let mut checkpoint = checkpoint_canonical_repo(repo_path, workorder_id, policy, dry_run)?;
+    if let Some(object) = checkpoint.as_object_mut() {
+        object.insert("workorder_id".to_owned(), json!(workorder_id));
+        object.insert("reused".to_owned(), json!(false));
+    }
+    *shared_checkpoint = Some(checkpoint.clone());
+    Ok(checkpoint)
+}
+
+fn rebase_worktree_onto(
+    worktree_path: &Path,
+    repo_head: &str,
+    policy: &Value,
+    dry_run: bool,
+) -> Result<Value> {
+    let worktree_head = git_required(
+        worktree_path,
+        &["rev-parse", "HEAD"],
+        "failed to read worker worktree HEAD before sync",
+    )?;
+    if worktree_head == repo_head {
+        return Ok(json!({
+            "status": "current",
+            "worktree_head": worktree_head,
+            "repo_head": repo_head,
+        }));
+    }
+    if command_success(
+        worktree_path,
+        &["merge-base", "--is-ancestor", repo_head, &worktree_head],
+    ) {
+        return Ok(json!({
+            "status": "already_contains_canonical",
+            "worktree_head": worktree_head,
+            "repo_head": repo_head,
+        }));
+    }
+
+    let sync_mode = policy_str(policy, "worktree_sync", "rebase_onto_canonical");
+    if command_success(
+        worktree_path,
+        &["merge-base", "--is-ancestor", &worktree_head, repo_head],
+    ) {
+        if dry_run {
+            return Ok(json!({
+                "status": "planned",
+                "action": "checkout_canonical_head",
+                "from": worktree_head,
+                "to": repo_head,
+            }));
+        }
+        git_required(
+            worktree_path,
+            &["checkout", "--detach", repo_head],
+            "failed to sync worker worktree to canonical HEAD",
+        )?;
+        return Ok(json!({
+            "status": "synced_to_canonical",
+            "action": "checkout_canonical_head",
+            "from": worktree_head,
+            "to": repo_head,
+        }));
+    }
+
+    if sync_mode != "rebase_onto_canonical" {
+        return Ok(block_integration(
+            "not_fast_forward",
+            json!({
+                "repo_head": repo_head,
+                "worktree_head": worktree_head,
+                "worktree_sync": sync_mode,
+            }),
+        ));
+    }
+    if dry_run {
+        return Ok(json!({
+            "status": "planned",
+            "action": "rebase_onto_canonical",
+            "from": worktree_head,
+            "onto": repo_head,
+        }));
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree_path)
+        .args(["rebase", repo_head])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run git rebase in {}",
+                display_path(worktree_path)
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(worktree_path)
+            .args(["rebase", "--abort"])
+            .status();
+        return Ok(block_integration(
+            "worktree_rebase_failed",
+            json!({
+                "from": worktree_head,
+                "onto": repo_head,
+                "stdout": stdout,
+                "stderr": stderr,
+            }),
+        ));
+    }
+    let rebased_head = git_required(
+        worktree_path,
+        &["rev-parse", "HEAD"],
+        "failed to read worker worktree HEAD after rebase",
+    )?;
+    Ok(json!({
+        "status": "rebased",
+        "action": "rebase_onto_canonical",
+        "from": worktree_head,
+        "onto": repo_head,
+        "to": rebased_head,
+    }))
+}
+
+fn parallel_read_only_workorder_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "repo_discovery"
+            | "repo_diagnostics"
+            | "log_analysis"
+            | "incident_analysis"
+            | "code_review"
+            | "release_readiness"
+            | "deploy_plan"
+            | "update_check"
+    )
+}
+
+fn active_workorder_blocks_candidate(
+    active_kind: &str,
+    active_status: &str,
+    candidate_kind: &str,
+    policy: &Value,
+) -> bool {
+    if active_status == "needs_user" {
+        return false;
+    }
+    if workorder_requires_worktree_edit(active_kind)
+        && workorder_requires_worktree_edit(candidate_kind)
+    {
+        return false;
+    }
+    let allow_parallel_read_only = policy
+        .get("allow_parallel_read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if allow_parallel_read_only
+        && parallel_read_only_workorder_kind(active_kind)
+        && parallel_read_only_workorder_kind(candidate_kind)
+    {
+        return false;
+    }
+    true
+}
+
+fn active_blocking_workorder(
     conn: &Connection,
     target_id: &str,
     exclude_workorder_id: Option<&str>,
+    candidate_kind: &str,
 ) -> Result<Option<Value>> {
+    let policy = discovery_policy(conn, target_id)?;
     let mut statement = conn.prepare(
         "SELECT id, kind, title, status FROM workorders
          WHERE target_id = ?1
-           AND status IN ('ready_for_worker', 'handoff_ready', 'needs_user')
+           AND status IN ('ready_for_worker', 'handoff_ready', 'handoff_started', 'needs_user')
          ORDER BY created_at, id",
     )?;
     let rows = statement.query_map(params![target_id], |row| {
@@ -735,6 +2222,9 @@ fn active_workorder(
     for row in rows {
         let (workorder_id, kind, title, status) = row?;
         if exclude_workorder_id == Some(workorder_id.as_str()) {
+            continue;
+        }
+        if !active_workorder_blocks_candidate(&kind, &status, candidate_kind, &policy) {
             continue;
         }
         return Ok(Some(json!({
@@ -774,6 +2264,199 @@ fn first_ready_workorder(conn: &Connection, target_id: &str) -> Result<Option<Va
     .context("failed to query ready workorder")
 }
 
+fn open_repo_discovery_workorders(conn: &Connection, target_id: &str) -> Result<Vec<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT id, kind, status, title, payload_json, created_at
+         FROM workorders
+         WHERE target_id = ?1
+           AND kind = 'repo_discovery'
+           AND status IN ('queued', 'ready_for_worker', 'handoff_ready', 'handoff_started')
+         ORDER BY created_at, id",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        let payload_text: String = row.get(4)?;
+        let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "kind": row.get::<_, String>(1)?,
+            "workorder_status": row.get::<_, String>(2)?,
+            "title": row.get::<_, String>(3)?,
+            "payload": payload,
+            "created_at": row.get::<_, String>(5)?,
+        }))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn discovery_scope_states(
+    conn: &Connection,
+    target_id: &str,
+) -> Result<BTreeMap<String, DiscoveryScopeState>> {
+    let mut statement = conn.prepare(
+        "SELECT scope_id, status, last_scan_head, suggested_action
+         FROM scope_states
+         WHERE target_id = ?1",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            DiscoveryScopeState {
+                status: row.get::<_, String>(1)?,
+                last_scan_head: row.get::<_, Option<String>>(2)?,
+                suggested_action: row.get::<_, Option<String>>(3)?,
+            },
+        ))
+    })?;
+    let mut states = BTreeMap::new();
+    for row in rows {
+        let (scope_id, state) = row?;
+        states.insert(scope_id, state);
+    }
+    Ok(states)
+}
+
+fn discovery_shards(policy: &Value) -> Vec<String> {
+    policy
+        .get("shards")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| !values.is_empty())
+        .unwrap_or_else(default_discovery_shards)
+}
+
+fn discovery_scope_definition(policy: &Value, scope_id: &str) -> Value {
+    policy
+        .get("scopes")
+        .and_then(Value::as_array)
+        .and_then(|scopes| {
+            scopes
+                .iter()
+                .find(|scope| scope.get("id").and_then(Value::as_str) == Some(scope_id))
+                .cloned()
+        })
+        .unwrap_or_else(|| {
+            json!({
+                "id": scope_id,
+                "title": discovery_title(scope_id),
+                "kind": "repo_discovery",
+                "paths": [],
+                "tests": [],
+                "risk": "medium",
+                "thread_reuse": "per_scope",
+                "scan_policy": "fallback_shard",
+                "enabled": true,
+            })
+        })
+}
+
+fn discovery_scope_skip(
+    policy: &Value,
+    scope_id: &str,
+    scope_definition: &Value,
+    scope_states: &BTreeMap<String, DiscoveryScopeState>,
+    current_head: Option<&str>,
+) -> Option<Value> {
+    if policy
+        .get("rescan_quiet_same_head")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let scan_policy = scope_definition
+        .get("scan_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("diff_or_periodic");
+    if scan_policy.eq_ignore_ascii_case("always") {
+        return None;
+    }
+    let current_head = current_head?;
+    let scope_state = scope_states.get(scope_id)?;
+    let last_scan_head = scope_state
+        .last_scan_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if scope_state.status == "quiet" && last_scan_head == current_head {
+        return Some(json!({
+            "scope": scope_id,
+            "reason": "quiet_at_current_head",
+            "scope_status": scope_state.status.as_str(),
+            "suggested_action": scope_state.suggested_action.as_deref(),
+            "last_scan_head": last_scan_head,
+            "current_head": current_head,
+            "scan_policy": scan_policy,
+        }));
+    }
+    None
+}
+
+fn select_next_discovery_scopes(
+    policy: &Value,
+    open: &[Value],
+    scope_states: &BTreeMap<String, DiscoveryScopeState>,
+    current_head: Option<&str>,
+    limit: usize,
+) -> DiscoveryScopeSelection {
+    if limit == 0 {
+        return DiscoveryScopeSelection::default();
+    }
+    let mut unavailable_scopes: BTreeSet<String> = open
+        .iter()
+        .filter_map(|workorder| workorder.pointer("/payload/scope").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let mut selected = Vec::new();
+    let mut skipped_scopes = Vec::new();
+    for scope in discovery_shards(policy) {
+        if unavailable_scopes.contains(&scope) {
+            continue;
+        }
+        let scope_definition = discovery_scope_definition(policy, &scope);
+        if let Some(skip) = discovery_scope_skip(
+            policy,
+            &scope,
+            &scope_definition,
+            scope_states,
+            current_head,
+        ) {
+            unavailable_scopes.insert(scope);
+            skipped_scopes.push(skip);
+            continue;
+        }
+        unavailable_scopes.insert(scope.clone());
+        selected.push(scope);
+        if selected.len() >= limit {
+            break;
+        }
+    }
+    DiscoveryScopeSelection {
+        scopes: selected,
+        skipped_scopes,
+        current_head: current_head.map(str::to_owned),
+    }
+}
+
+fn discovery_title(scope: &str) -> String {
+    if scope == "repository-map" {
+        "Inspect target repository".to_owned()
+    } else {
+        format!("Inspect target repository: {scope}")
+    }
+}
+
 fn worker_allows_kind(worker: &Value, kind: &str) -> bool {
     worker
         .get("allowed_workorder_kinds")
@@ -787,23 +2470,766 @@ fn worker_allows_kind(worker: &Value, kind: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn select_worker_for_kind(conn: &Connection, target_id: &str, kind: &str) -> Result<Value> {
+fn worker_id(worker: &Value) -> &str {
+    worker
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn worker_kind(worker: &Value) -> &str {
+    worker
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("worker")
+}
+
+fn worker_sandbox(worker: &Value) -> &str {
+    worker
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn worker_is_control_plane(worker: &Value) -> bool {
+    worker_id(worker) == "control-plane"
+        || worker_kind(worker) == "control-plane"
+        || worker
+            .pointer("/config/dispatch_role")
+            .and_then(Value::as_str)
+            == Some("orchestrator")
+}
+
+fn worker_is_dispatchable_for_kind(worker: &Value, kind: &str) -> bool {
+    if worker_is_control_plane(worker) {
+        return false;
+    }
+    if workorder_requires_worktree_edit(kind) && worker_sandbox(worker) == "read-only" {
+        return false;
+    }
+    true
+}
+
+fn ensure_worker_dispatchable_for_kind(worker: &Value, kind: &str) -> Result<()> {
+    let id = worker_id(worker);
+    if worker_is_control_plane(worker) {
+        bail!(
+            "worker {id} is orchestration-only and cannot be dispatched for workorder kind {kind}"
+        );
+    }
+    if workorder_requires_worktree_edit(kind) && worker_sandbox(worker) == "read-only" {
+        bail!(
+            "workorder kind {kind} requires worktree edit authority but worker {id} has sandbox=read-only"
+        );
+    }
+    Ok(())
+}
+
+fn reuse_policy_for_workorder_kind(kind: &str) -> &'static str {
+    match kind {
+        "repo_discovery" => "per_scope",
+        "maintenance_fix" | "test_repair" | "code_review" => "per_worker",
+        "security_scan" | "threat_model" | "attack_path_analysis" | "security_review" => {
+            "per_worker"
+        }
+        "log_analysis" | "incident_analysis" | "repo_diagnostics" => "per_worker",
+        "release_readiness" | "deploy_plan" | "update_check" | "staging_deploy"
+        | "production_deploy" | "push" | "publish" => "never",
+        _ => "never",
+    }
+}
+
+fn workorder_thread_scope(workorder: &Value, policy: &str) -> String {
+    match policy {
+        "per_scope" => workorder
+            .pointer("/payload/scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                workorder
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("workorder")
+            })
+            .to_owned(),
+        "per_worker" => "worker".to_owned(),
+        "per_target" => "target".to_owned(),
+        _ => "none".to_owned(),
+    }
+}
+
+fn session_last_seen_head(command: &Value) -> Option<String> {
+    command
+        .pointer("/worktree/git/head")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn reserve_idle_worker_thread_session(
+    conn: &Connection,
+    target_id: &str,
+    worker_id: &str,
+    scope: &str,
+    reuse_policy: &str,
+    runner_id: i64,
+) -> Result<Option<Value>> {
+    let row: Option<Value> = conn
+        .query_row(
+            "SELECT id, thread_id, status, last_result_id, last_seen_head, updated_at
+             FROM worker_thread_sessions
+             WHERE target_id = ?1
+               AND worker_id = ?2
+               AND scope = ?3
+               AND reuse_policy = ?4
+               AND status = 'idle'
+               AND current_runner_id IS NULL
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1",
+            params![target_id, worker_id, scope, reuse_policy],
+            |row| {
+                Ok(json!({
+                    "session_id": row.get::<_, i64>(0)?,
+                    "thread_id": row.get::<_, String>(1)?,
+                    "status": row.get::<_, String>(2)?,
+                    "last_result_id": row.get::<_, Option<i64>>(3)?,
+                    "last_seen_head": row.get::<_, Option<String>>(4)?,
+                    "updated_at": row.get::<_, String>(5)?,
+                }))
+            },
+        )
+        .optional()?;
+    let Some(session) = row else {
+        return Ok(None);
+    };
+    let session_id = session
+        .get("session_id")
+        .and_then(Value::as_i64)
+        .context("worker thread session id is missing")?;
+    let now = now_iso();
+    conn.execute(
+        "UPDATE worker_thread_sessions
+         SET status = 'reserved', current_runner_id = ?1, updated_at = ?2
+         WHERE id = ?3",
+        params![runner_id, now, session_id],
+    )?;
+    write_event(
+        conn,
+        "worker_thread_session_reserved",
+        Some(target_id),
+        None,
+        &json!({
+            "session_id": session_id,
+            "runner_id": runner_id,
+            "worker_id": worker_id,
+            "scope": scope,
+            "reuse_policy": reuse_policy,
+            "thread_id": session.get("thread_id"),
+        }),
+    )?;
+    Ok(Some(json!({
+        "action": "reuse_existing_thread",
+        "status": "reserved",
+        "session_id": session_id,
+        "thread_id": session.get("thread_id"),
+        "worker_id": worker_id,
+        "scope": scope,
+        "reuse_policy": reuse_policy,
+        "last_result_id": session.get("last_result_id"),
+        "last_seen_head": session.get("last_seen_head"),
+    })))
+}
+
+fn plan_worker_thread_handoff(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    workorder: &Value,
+    worker: &Option<Value>,
+) -> Result<Value> {
+    let Some(worker) = worker else {
+        return Ok(json!({"action": "create_new_thread", "reuse_policy": "never"}));
+    };
+    let kind = workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .context("workorder kind is missing")?;
+    let policy = reuse_policy_for_workorder_kind(kind);
+    if policy == "never" {
+        return Ok(json!({
+            "action": "create_new_thread",
+            "reuse_policy": policy,
+            "reason": "reuse_disabled_for_workorder_kind",
+            "workorder_kind": kind,
+        }));
+    }
+    let worker_id = worker_id(worker).to_owned();
+    let scope = workorder_thread_scope(workorder, policy);
+    if let Some(session) =
+        reserve_idle_worker_thread_session(conn, target_id, &worker_id, &scope, policy, runner_id)?
+    {
+        return Ok(session);
+    }
+    Ok(json!({
+        "action": "create_new_thread",
+        "reuse_policy": policy,
+        "worker_id": worker_id,
+        "scope": scope,
+        "reason": "no_idle_session",
+    }))
+}
+
+fn iso_age_seconds(value: &str) -> Option<i64> {
+    let parsed = DateTime::parse_from_rfc3339(value).ok()?;
+    Some((Utc::now() - parsed.with_timezone(&Utc)).num_seconds())
+}
+
+fn command_base_head(command: &Value) -> Option<&str> {
+    command
+        .pointer("/worktree/base_head")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            command
+                .pointer("/worktree/git/head")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn recover_stale_handoff_ready_runners(
+    conn: &Connection,
+    target_id: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    let target = target_payload(conn, target_id)?;
+    let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
+    let current_git = inspect_git_state(&repo_path);
+    let current_head = current_git
+        .get("head")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut statement = conn.prepare(
+        "SELECT id, workorder_id, command_json, updated_at
+         FROM runner_runs
+         WHERE target_id = ?1 AND status = 'handoff_ready'
+         ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut recovered = Vec::new();
+    for row in rows {
+        let (runner_id, workorder_id, command_text, updated_at) = row?;
+        let mut command: Value = serde_json::from_str(&command_text)
+            .with_context(|| format!("runner {runner_id} command_json is invalid"))?;
+        let runner_age_seconds = iso_age_seconds(&updated_at).unwrap_or(0);
+        let base_head = command_base_head(&command).map(str::to_owned);
+        let target_head_changed = match (base_head.as_deref(), current_head.as_deref()) {
+            (Some(base), Some(current)) => base != current,
+            _ => false,
+        };
+        let stale_by_age = runner_age_seconds >= STALE_HANDOFF_READY_SECONDS;
+        if !target_head_changed && !stale_by_age {
+            continue;
+        }
+        let reason = if target_head_changed {
+            "target_head_changed"
+        } else {
+            "handoff_ready_stale"
+        };
+        let item = json!({
+            "runner_id": runner_id,
+            "workorder_id": workorder_id,
+            "reason": reason,
+            "age_seconds": runner_age_seconds,
+            "base_head": base_head,
+            "current_head": current_head.clone(),
+        });
+        if !dry_run {
+            let now = now_iso();
+            command["handoff"]["status"] = json!("stale_or_invalid");
+            command["handoff"]["stale_reason"] = json!(reason);
+            command["handoff"]["stale_at"] = json!(now);
+            command["handoff"]["current_head"] = json!(current_head.clone());
+            command["worker_thread_session"]["status"] = json!("idle");
+            command["worker_thread_session"]["current_runner_id"] = Value::Null;
+            conn.execute(
+                "UPDATE runner_runs
+                 SET status = 'stale_or_invalid', command_json = ?1, updated_at = ?2
+                 WHERE target_id = ?3 AND id = ?4",
+                params![serde_json::to_string(&command)?, now, target_id, runner_id],
+            )?;
+            conn.execute(
+                "UPDATE workorders
+                 SET status = 'ready_for_worker', updated_at = ?1
+                 WHERE target_id = ?2 AND id = ?3 AND status = 'handoff_ready'",
+                params![now, target_id, workorder_id],
+            )?;
+            conn.execute(
+                "UPDATE worker_thread_sessions
+                 SET status = 'idle', current_runner_id = NULL, updated_at = ?1
+                 WHERE target_id = ?2 AND current_runner_id = ?3 AND status = 'reserved'",
+                params![now, target_id, runner_id],
+            )?;
+            write_event(
+                conn,
+                "runner_handoff_recovered_as_stale",
+                Some(target_id),
+                Some(&workorder_id),
+                &item,
+            )?;
+        }
+        recovered.push(item);
+    }
+    Ok(json!({
+        "status": if recovered.is_empty() { "noop" } else if dry_run { "planned" } else { "ok" },
+        "target_id": target_id,
+        "dry_run": dry_run,
+        "stale_after_seconds": STALE_HANDOFF_READY_SECONDS,
+        "current_git": current_git,
+        "recovered_count": recovered.len(),
+        "recovered": recovered,
+    }))
+}
+
+fn mark_worker_thread_session_assigned(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    thread_id: &str,
+    command: &Value,
+) -> Result<Option<Value>> {
+    let Some(worker_id) = command.pointer("/worker/id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let reuse_policy = command
+        .pointer("/worker_thread_session/reuse_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("never");
+    if reuse_policy == "never" {
+        return Ok(None);
+    }
+    let scope = command
+        .pointer("/worker_thread_session/scope")
+        .and_then(Value::as_str)
+        .unwrap_or("worker");
+    let now = now_iso();
+    let last_seen_head = session_last_seen_head(command);
+    if let Some(session_id) = command
+        .pointer("/worker_thread_session/session_id")
+        .and_then(Value::as_i64)
+    {
+        conn.execute(
+            "UPDATE worker_thread_sessions
+             SET status = 'assigned',
+                 current_runner_id = ?1,
+                 thread_id = ?2,
+                 last_seen_head = COALESCE(?3, last_seen_head),
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![runner_id, thread_id, last_seen_head, now, session_id],
+        )?;
+        write_event(
+            conn,
+            "worker_thread_session_assigned",
+            Some(target_id),
+            None,
+            &json!({"session_id": session_id, "runner_id": runner_id, "thread_id": thread_id}),
+        )?;
+        return Ok(Some(json!({
+            "session_id": session_id,
+            "status": "assigned",
+            "action": "reuse_existing_thread",
+            "thread_id": thread_id,
+            "worker_id": worker_id,
+            "scope": scope,
+            "reuse_policy": reuse_policy,
+        })));
+    }
+    conn.execute(
+        "INSERT INTO worker_thread_sessions(
+             target_id, worker_id, thread_id, scope, reuse_policy, status,
+             current_runner_id, last_seen_head, created_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, 'assigned', ?6, ?7, ?8, ?9)
+         ON CONFLICT(target_id, worker_id, thread_id) DO UPDATE SET
+             scope = excluded.scope,
+             reuse_policy = excluded.reuse_policy,
+             status = 'assigned',
+             current_runner_id = excluded.current_runner_id,
+             last_seen_head = COALESCE(excluded.last_seen_head, worker_thread_sessions.last_seen_head),
+             updated_at = excluded.updated_at",
+        params![
+            target_id,
+            worker_id,
+            thread_id,
+            scope,
+            reuse_policy,
+            runner_id,
+            last_seen_head,
+            now,
+            now
+        ],
+    )?;
+    let session_id: i64 = conn.query_row(
+        "SELECT id FROM worker_thread_sessions
+         WHERE target_id = ?1 AND worker_id = ?2 AND thread_id = ?3",
+        params![target_id, worker_id, thread_id],
+        |row| row.get(0),
+    )?;
+    write_event(
+        conn,
+        "worker_thread_session_assigned",
+        Some(target_id),
+        None,
+        &json!({"session_id": session_id, "runner_id": runner_id, "thread_id": thread_id}),
+    )?;
+    Ok(Some(json!({
+        "session_id": session_id,
+        "status": "assigned",
+        "action": "create_new_thread",
+        "thread_id": thread_id,
+        "worker_id": worker_id,
+        "scope": scope,
+        "reuse_policy": reuse_policy,
+    })))
+}
+
+fn backfill_completed_runner_thread(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    workorder_id: &str,
+    thread_id: &str,
+    command: &mut Value,
+) -> Result<Value> {
+    let already_recorded = command
+        .pointer("/handoff/thread_id")
+        .and_then(Value::as_str)
+        == Some(thread_id);
+    let now = now_iso();
+    command["handoff"]["status"] = json!("completed_from_result");
+    command["handoff"]["thread_id"] = json!(thread_id);
+    command["codex_app_thread"]["thread_id"] = json!(thread_id);
+    if !already_recorded {
+        command["handoff"]["thread_id_backfilled_at"] = json!(now);
+    }
+
+    let assigned_session =
+        mark_worker_thread_session_assigned(conn, target_id, runner_id, thread_id, command)?;
+    if let Some(session) = assigned_session.as_ref() {
+        command["worker_thread_session"]["action"] = session["action"].clone();
+        command["worker_thread_session"]["session_id"] = session["session_id"].clone();
+        command["worker_thread_session"]["thread_id"] = session["thread_id"].clone();
+    }
+
+    let latest_result = latest_result_for_workorder(conn, target_id, workorder_id)?;
+    let result_id = latest_result.as_ref().and_then(|result| result.get("id"));
+    let session_after_result = if let Some(result) = latest_result.as_ref() {
+        let session =
+            update_session_after_runner_result(conn, target_id, runner_id, workorder_id, result)?;
+        sync_command_worker_session_after_result(command, &session, runner_id);
+        if command.pointer("/handoff/ingested_result").is_none() {
+            command["handoff"]["ingested_result"] = result.clone();
+        }
+        session
+    } else {
+        Value::Null
+    };
+
+    set_runner_state(conn, target_id, runner_id, "completed_from_result", command)?;
+    write_event(
+        conn,
+        "runner_handoff_thread_backfilled",
+        Some(target_id),
+        Some(workorder_id),
+        &json!({
+            "runner_id": runner_id,
+            "thread_id": thread_id,
+            "already_recorded": already_recorded,
+            "result_id": result_id,
+            "assigned_session": assigned_session,
+            "session_after_result": session_after_result,
+        }),
+    )?;
+
+    Ok(json!({
+        "status": "completed_from_result",
+        "target_id": target_id,
+        "workorder_id": workorder_id,
+        "runner_id": runner_id,
+        "thread_id": thread_id,
+        "late_mark_started": true,
+        "thread_id_backfilled": !already_recorded,
+        "runner_status_preserved": true,
+        "session": session_after_result,
+    }))
+}
+
+fn target_worktree_is_dirty(conn: &Connection, target_id: &str) -> bool {
+    target_payload(conn, target_id)
+        .ok()
+        .and_then(|target| value_string(&target, "/worktree_path", "target worktree path").ok())
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir() && is_git_checkout(path))
+        .map(|path| {
+            inspect_git_state(&path)
+                .get("dirty")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true)
+}
+
+fn update_session_after_runner_result(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    workorder_id: &str,
+    result: &Value,
+) -> Result<Value> {
+    let result_id = result.get("id").and_then(Value::as_i64);
+    let result_status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let next_action = result
+        .get("next_action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let workorder = get_workorder(conn, target_id, workorder_id)?;
+    let kind = workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let next_status = if matches!(
+        result_status,
+        "blocked" | "approval_required" | "safe_fix_candidate"
+    ) || next_action == "needs_user"
+    {
+        "needs_user"
+    } else if workorder_requires_worktree_edit(kind)
+        && (result_allows_integration(result_status) || target_worktree_is_dirty(conn, target_id))
+    {
+        "waiting_integration"
+    } else {
+        "idle"
+    };
+    let now = now_iso();
+    let updated = if next_status == "idle" {
+        conn.execute(
+            "UPDATE worker_thread_sessions
+             SET status = 'idle',
+                 current_runner_id = NULL,
+                 last_result_id = COALESCE(?1, last_result_id),
+                 updated_at = ?2
+             WHERE target_id = ?3 AND current_runner_id = ?4",
+            params![result_id, now, target_id, runner_id],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE worker_thread_sessions
+             SET status = ?1,
+                 last_result_id = COALESCE(?2, last_result_id),
+                 updated_at = ?3
+             WHERE target_id = ?4 AND current_runner_id = ?5",
+            params![next_status, result_id, now, target_id, runner_id],
+        )?
+    };
+    Ok(json!({
+        "status": next_status,
+        "updated": updated,
+        "result_id": result_id,
+    }))
+}
+
+fn sync_command_worker_session_after_result(
+    command: &mut Value,
+    session: &Value,
+    runner_id: i64,
+) -> bool {
+    let updated = session
+        .get("updated")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if updated == 0 {
+        return false;
+    }
+    let status = session
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+    command["worker_thread_session"]["status"] = json!(status);
+    command["worker_thread_session"]["current_runner_id"] = if status == "idle" {
+        Value::Null
+    } else {
+        json!(runner_id)
+    };
+    if let Some(result_id) = session.get("result_id").and_then(Value::as_i64) {
+        command["worker_thread_session"]["last_result_id"] = json!(result_id);
+    }
+    true
+}
+
+fn release_session_after_integration(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    integration: &Value,
+) -> Result<()> {
+    let status = integration
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reason = integration
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let terminal = matches!(status, "integrated" | "no_changes")
+        || (status == "skipped" && reason == "already_integrated");
+    if !terminal {
+        return Ok(());
+    }
+    let now = now_iso();
+    let head = integration
+        .get("to")
+        .or_else(|| integration.get("repo_head"))
+        .and_then(Value::as_str);
+    conn.execute(
+        "UPDATE worker_thread_sessions
+         SET status = 'idle',
+             current_runner_id = NULL,
+             last_seen_head = COALESCE(?1, last_seen_head),
+             updated_at = ?2
+         WHERE target_id = ?3 AND current_runner_id = ?4",
+        params![head, now, target_id, runner_id],
+    )?;
+    Ok(())
+}
+
+fn active_runner_count_for_worker(
+    conn: &Connection,
+    target_id: &str,
+    worker_id: &str,
+) -> Result<usize> {
+    let runners = list_runner_runs(conn, target_id)?;
+    Ok(runners
+        .get("runner_runs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|runner| {
+            matches!(
+                runner.get("runner_status").and_then(Value::as_str),
+                Some("handoff_pending" | "handoff_ready" | "handoff_started")
+            ) && runner.get("worker_id").and_then(Value::as_str) == Some(worker_id)
+        })
+        .count())
+}
+
+fn worker_has_capacity(conn: &Connection, target_id: &str, worker: &Value) -> Result<bool> {
+    let worker_id = worker
+        .get("id")
+        .and_then(Value::as_str)
+        .context("worker id is missing")?;
+    let max_concurrency = worker
+        .get("max_concurrency")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    Ok(active_runner_count_for_worker(conn, target_id, worker_id)? < max_concurrency)
+}
+
+fn ensure_worker_capacity(conn: &Connection, target_id: &str, worker: &Value) -> Result<()> {
+    if worker_has_capacity(conn, target_id, worker)? {
+        return Ok(());
+    }
+    let worker_id = worker
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let max_concurrency = worker
+        .get("max_concurrency")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    bail!("worker {worker_id} has reached max_concurrency {max_concurrency} for target {target_id}")
+}
+
+fn select_worker_for_kind_with_capacity(
+    conn: &Connection,
+    target_id: &str,
+    kind: &str,
+) -> Result<Option<Value>> {
     let workers = list_workers(conn, target_id)?;
     let rows = workers
         .get("workers")
         .and_then(Value::as_array)
         .context("workers payload is missing")?;
-    rows.iter()
-        .find(|worker| {
-            worker
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                == "active"
-                && worker_allows_kind(worker, kind)
-        })
-        .cloned()
-        .with_context(|| format!("no active worker allows workorder kind {kind}"))
+    for worker in rows {
+        let active = worker
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            == "active";
+        if active
+            && worker_allows_kind(worker, kind)
+            && worker_is_dispatchable_for_kind(worker, kind)
+            && worker_has_capacity(conn, target_id, worker)?
+        {
+            return Ok(Some(worker.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn language_label(code: &str) -> String {
+    match code {
+        "en" | "en-us" | "en-gb" => "English".to_owned(),
+        "ja" | "ja-jp" => "Japanese".to_owned(),
+        value => value.to_owned(),
+    }
+}
+
+fn value_string_or<'a>(value: &'a Value, key: &str, default: &'a str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn language_policy_block(language_policy: &Value) -> Result<String> {
+    let prompt_language = language_label(value_string_or(language_policy, "prompt_language", "en"));
+    let final_response_language = language_label(value_string_or(
+        language_policy,
+        "final_response_language",
+        "ja",
+    ));
+    let result_summary_language = language_label(value_string_or(
+        language_policy,
+        "result_summary_language",
+        "ja",
+    ));
+    let pretty = serde_json::to_string_pretty(language_policy)?;
+    Ok(format!(
+        r#"## Language Policy
+
+Use {prompt_language} for compact operational prompts, intermediate status, and analysis-facing notes.
+Write final user-facing reports in {final_response_language}.
+Write `codex-automation result submit --summary` values in {result_summary_language}.
+Do not translate commands, file paths, code, JSON keys, or literal identifiers.
+
+```json
+{pretty}
+```
+"#
+    ))
 }
 
 fn render_runner_prompt(
@@ -863,19 +3289,42 @@ fn render_runner_prompt(
     let result_command = result_submit_prefix(target_id, workorder_id);
     let repository_state = repository_state_block(target, workorder)?;
     let approval_gate = approval_gate_block(approval_gate);
-    let result_examples = if sandbox == "read-only" || workorder_kind.contains("discovery") {
+    let autonomy_policy_block =
+        serde_json::to_string_pretty(target.get("autonomy_policy").unwrap_or(&Value::Null))?;
+    let language_policy_section =
+        language_policy_block(target.get("language_policy").unwrap_or(&Value::Null))?;
+    let result_summary_language = language_label(value_string_or(
+        target.get("language_policy").unwrap_or(&Value::Null),
+        "result_summary_language",
+        "ja",
+    ));
+    let result_examples = if workorder_requires_worktree_edit(workorder_kind) {
         format!(
-            r#"{result_command} --status discovery_no_findings --summary "..." --next-action no_action --json
-{result_command} --status discovery_findings --summary "..." --next-action create_followup_workorder --json
-{result_command} --status needs_more_investigation --summary "..." --next-action create_followup_workorder --json
-{result_command} --status blocked --summary "..." --next-action needs_user --json"#
+            r#"{result_command} --status fixed --summary "<summary in {result_summary_language}>" --next-action no_action --json
+{result_command} --status safe_fix_candidate --summary "<summary in {result_summary_language}>" --next-action needs_user --json
+{result_command} --status tests_passed --summary "<summary in {result_summary_language}>" --next-action no_action --json
+{result_command} --status blocked --summary "<summary in {result_summary_language}>" --next-action needs_user --json"#
+        )
+    } else if workorder_is_security_review(workorder_kind) {
+        format!(
+            r#"{result_command} --status threat_model --summary "<summary in {result_summary_language}; include security_plugin_used=true/false>" --next-action no_action --json
+{result_command} --status security_finding --summary "<summary in {result_summary_language}; include evidence and recommended fix workorder>" --next-action create_followup_workorder --json
+{result_command} --status threat_model_findings --summary "<summary in {result_summary_language}; include report path and follow-up scope>" --next-action create_followup_workorder --json
+{result_command} --status blocked --summary "<summary in {result_summary_language}>" --next-action needs_user --json"#
+        )
+    } else if sandbox == "read-only" || workorder_kind.contains("discovery") {
+        format!(
+            r#"{result_command} --status discovery_no_findings --summary "<summary in {result_summary_language}>" --next-action no_action --json
+{result_command} --status discovery_findings --summary "<summary in {result_summary_language}>" --next-action create_followup_workorder --json
+{result_command} --status needs_more_investigation --summary "<summary in {result_summary_language}>" --next-action create_followup_workorder --json
+{result_command} --status blocked --summary "<summary in {result_summary_language}>" --next-action needs_user --json"#
         )
     } else {
         format!(
-            r#"{result_command} --status fixed --summary "..." --next-action no_action --json
-{result_command} --status safe_fix_candidate --summary "..." --next-action needs_user --json
-{result_command} --status tests_passed --summary "..." --next-action no_action --json
-{result_command} --status blocked --summary "..." --next-action needs_user --json"#
+            r#"{result_command} --status fixed --summary "<summary in {result_summary_language}>" --next-action no_action --json
+{result_command} --status safe_fix_candidate --summary "<summary in {result_summary_language}>" --next-action needs_user --json
+{result_command} --status tests_passed --summary "<summary in {result_summary_language}>" --next-action no_action --json
+{result_command} --status blocked --summary "<summary in {result_summary_language}>" --next-action needs_user --json"#
         )
     };
 
@@ -902,12 +3351,32 @@ You are acting as a Codex automation worker from a Codex App handoff.
 
 {approval_gate}
 
+## Autonomy Policy
+
+This explicit target policy is the source of truth. Treat profile names as
+presets only; do not infer additional permissions from them.
+
+```json
+{autonomy_policy_block}
+```
+
+High-risk path matches are context labels for review and commit separation. They
+are not a local-edit stop condition when
+`can_edit_local_high_risk_paths=true`. Continue with focused local worktree
+edits unless the work requires an explicit approval gate such as push, deploy,
+publish, provider-state mutation, destructive commands, dependency changes,
+secret handling, auth/security-sensitive production behavior, or DB schema
+changes. Use `safe_fix_candidate` only for work that crosses those approval
+boundaries or cannot be made safely inside the assigned working directory.
+
+{language_policy_section}
 ## Operating Boundaries
 
 - Obey the target repository instructions, including AGENTS.md files.
 - Open and work inside the Working directory. Do not edit the canonical repository path directly.
 - Do not specify model or model_reasoning_effort in Codex calls.
 - Do not push, deploy, delete data, or start long-running services unless the workorder payload and Approval Gate explicitly grant that authority.
+- Do not exceed the explicit Autonomy Policy booleans above.
 - Respect the worker sandbox, approval policy, autonomy profile, and instructions below.
 - Record completion through the codex-automation CLI when available. Do not edit SQLite or app-state files by hand.
 
@@ -931,7 +3400,7 @@ When finished, prefer running one of these forms:
 If the CLI submission is unavailable, make your final response exactly one JSON
 object with these fields: `workorder_id`, `status`, `summary`, and
 `next_action`. The controller can save that object to the package `result.json`
-and ingest it with the runner refresh command from `handoff.md`.
+and ingest it with the runner import-results command from `handoff.md`.
 
 ## Worker Definition
 
@@ -1120,9 +3589,14 @@ fn repo_scan(root: &Path) -> Result<Value> {
         dominant = "mixed".to_owned();
     }
     let suggested_workers = if has_tests {
-        json!(["repo-maintainer", "ops-analyst", "release-manager"])
+        json!([
+            "repo-maintainer",
+            "ops-analyst",
+            "release-manager",
+            "security-auditor"
+        ])
     } else {
-        json!(["repo-maintainer", "ops-analyst"])
+        json!(["repo-maintainer", "ops-analyst", "security-auditor"])
     };
     Ok(json!({
         "dominant_profile": dominant,
@@ -1238,13 +3712,124 @@ fn add_detached_worktree(repo_path: &Path, worktree_path: &Path) -> Result<()> {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let message = if stderr.is_empty() { stdout } else { stderr };
         bail!(
-            "failed to create shared worktree {} from {}: {}",
+            "failed to create worktree {} from {}: {}",
             display_path(worktree_path),
             display_path(repo_path),
             message
         );
     }
     Ok(())
+}
+
+fn workorder_uses_per_runner_worktree(workorder: &Value) -> bool {
+    workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(workorder_requires_worktree_edit)
+        .unwrap_or(false)
+}
+
+fn ensure_runner_worktree(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    target: &Value,
+    workorder: &Value,
+) -> Result<Value> {
+    if !workorder_uses_per_runner_worktree(workorder) {
+        return ensure_shared_worktree(conn, target_id, target);
+    }
+
+    let repo_path = PathBuf::from(value_string(target, "/repo_path", "target repo path")?);
+    let repo_head = git_required(
+        &repo_path,
+        &["rev-parse", "HEAD"],
+        "target repository must be a Git checkout with at least one commit",
+    )?;
+    let repo_branch = run_git(&repo_path, &["branch", "--show-current"]).unwrap_or_default();
+    let control_workspace = control_workspace_path(conn, target_id)?;
+    let target_segment = path_segment(target_id, "target id")?;
+    let worktree_path = control_workspace
+        .join("worktrees")
+        .join(format!("{target_segment}-runners"))
+        .join(runner_id.to_string());
+    let shared_worktree_path = value_string(target, "/worktree_path", "target worktree path")?;
+    let workorder_id = workorder
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    if worktree_path.exists() {
+        if worktree_path.is_dir() && directory_is_empty(&worktree_path)? {
+            fs::remove_dir(&worktree_path).with_context(|| {
+                format!("failed to remove empty {}", display_path(&worktree_path))
+            })?;
+        } else if !is_git_checkout(&worktree_path) {
+            bail!(
+                "refusing to use non-git runner worktree path: {}",
+                display_path(&worktree_path)
+            );
+        } else {
+            let mut git = inspect_git_state(&worktree_path);
+            let dirty = git.get("dirty").and_then(Value::as_bool).unwrap_or(true);
+            let current_head = git.get("head").and_then(Value::as_str);
+            let mut status = "existing";
+            if !dirty && current_head != Some(repo_head.as_str()) {
+                git_required(
+                    &worktree_path,
+                    &["checkout", "--detach", &repo_head],
+                    "failed to update clean runner worktree to target HEAD",
+                )?;
+                git = inspect_git_state(&worktree_path);
+                status = "updated";
+            }
+            let payload = json!({
+                "status": status,
+                "mode": "per_runner",
+                "runner_id": runner_id,
+                "path": display_path(&worktree_path),
+                "shared_worktree_path": shared_worktree_path,
+                "canonical_repo_path": display_path(&repo_path),
+                "base_head": repo_head,
+                "base_branch": repo_branch,
+                "git": git,
+            });
+            write_event(
+                conn,
+                "runner_worktree_ready",
+                Some(target_id),
+                Some(workorder_id),
+                &payload,
+            )?;
+            return Ok(payload);
+        }
+    }
+
+    if let Some(parent) = worktree_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", display_path(parent)))?;
+    }
+    let _ = run_git(&repo_path, &["worktree", "prune"]);
+    add_detached_worktree(&repo_path, &worktree_path)?;
+    let payload = json!({
+        "status": "created",
+        "mode": "per_runner",
+        "runner_id": runner_id,
+        "path": display_path(&worktree_path),
+        "shared_worktree_path": shared_worktree_path,
+        "canonical_repo_path": display_path(&repo_path),
+        "base_head": repo_head,
+        "base_branch": repo_branch,
+        "git": inspect_git_state(&worktree_path),
+    });
+    write_event(
+        conn,
+        "runner_worktree_ready",
+        Some(target_id),
+        Some(workorder_id),
+        &payload,
+    )?;
+    Ok(payload)
 }
 
 fn ensure_shared_worktree(conn: &Connection, target_id: &str, target: &Value) -> Result<Value> {
@@ -1335,7 +3920,22 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
     let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
     let scan = repo_scan(&repo_path)?;
     let git = inspect_git_state(&repo_path);
+    let language_policy = target_language_policy(conn, target_id)?;
+    let autonomy_policy = autonomy_policy(conn, target_id)?;
     let integration_policy = integration_policy(conn, target_id).unwrap_or_else(|error| {
+        json!({
+            "status": "unavailable",
+            "reason": error.to_string(),
+        })
+    });
+    let scope_registry_generation = workspace::ensure_target_scope_registry(conn, target_id)
+        .unwrap_or_else(|error| {
+            json!({
+                "status": "unavailable",
+                "reason": error.to_string(),
+            })
+        });
+    let discovery_policy = discovery_policy(conn, target_id).unwrap_or_else(|error| {
         json!({
             "status": "unavailable",
             "reason": error.to_string(),
@@ -1355,7 +3955,11 @@ pub fn generate_target_pack(conn: &Connection, target_id: &str) -> Result<Value>
         "generated_at": generated_at,
         "target": target,
         "git": git,
+        "language_policy": language_policy,
+        "autonomy_policy": autonomy_policy,
         "integration_policy": integration_policy,
+        "scope_registry_generation": scope_registry_generation,
+        "discovery_policy": discovery_policy,
         "scan": scan,
     });
     fs::write(&pack_path, serde_json::to_string_pretty(&pack)?)
@@ -1420,19 +4024,6 @@ fn set_runner_state(
             .with_context(|| format!("failed to write {}", display_path(&command_path)))?;
     }
     Ok(())
-}
-
-fn result_count_for_workorder(
-    conn: &Connection,
-    target_id: &str,
-    workorder_id: &str,
-) -> Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM results WHERE target_id = ?1 AND workorder_id = ?2",
-        params![target_id, workorder_id],
-        |row| row.get(0),
-    )
-    .context("failed to count workorder results")
 }
 
 fn workorder_status(conn: &Connection, target_id: &str, workorder_id: &str) -> Result<String> {
@@ -1721,9 +4312,12 @@ pub fn get_workorder(conn: &Connection, target_id: &str, workorder_id: &str) -> 
     Ok(payload)
 }
 
-pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Result<Value> {
-    ensure_target_exists(conn, target_id)?;
-    if let Some(active) = active_workorder(conn, target_id, None)? {
+fn plan_discovery_workorders(
+    conn: &Connection,
+    target_id: &str,
+    max_new_workorders: usize,
+) -> Result<Value> {
+    if let Some(active) = active_blocking_workorder(conn, target_id, None, "repo_discovery")? {
         return Ok(json!({
             "status": "active_workorder_exists",
             "target_id": target_id,
@@ -1731,8 +4325,76 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
             "workorder_status": active.get("workorder_status").and_then(Value::as_str),
             "kind": active.get("kind").and_then(Value::as_str),
             "title": active.get("title").and_then(Value::as_str),
+            "candidate_kind": "repo_discovery",
         }));
     }
+    let discovery = discovery_policy(conn, target_id)?;
+    let open_discoveries = open_repo_discovery_workorders(conn, target_id)?;
+    let max_parallel = discovery
+        .get("max_parallel_workorders")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    if open_discoveries.len() >= max_parallel {
+        return Ok(json!({
+            "status": "parallel_discovery_limit_reached",
+            "target_id": target_id,
+            "open_count": open_discoveries.len(),
+            "max_parallel_workorders": max_parallel,
+            "open_workorders": open_discoveries,
+        }));
+    }
+    let available = max_parallel
+        .saturating_sub(open_discoveries.len())
+        .min(max_new_workorders.max(1));
+    let current_head = current_target_head(conn, target_id)?;
+    let scope_states = discovery_scope_states(conn, target_id)?;
+    let selection = select_next_discovery_scopes(
+        &discovery,
+        &open_discoveries,
+        &scope_states,
+        Some(&current_head),
+        available,
+    );
+    let mut workorders = Vec::new();
+    let base_timestamp = Utc::now().timestamp_millis();
+    for (index, scope) in selection.scopes.iter().enumerate() {
+        let scope_definition = discovery_scope_definition(&discovery, scope);
+        let title = scope_definition
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| discovery_title(scope));
+        workorders.push(json!({
+            "status": "planned",
+            "target_id": target_id,
+            "action": "create_repo_discovery_workorder",
+            "workorder_id": format!("repo-maintainer-{base_timestamp}-{}", open_discoveries.len() + index + 1),
+            "scope": scope,
+            "title": title,
+            "scope_definition": scope_definition,
+        }));
+    }
+    Ok(json!({
+        "status": if workorders.is_empty() { "no_discovery_scope_available" } else { "planned" },
+        "target_id": target_id,
+        "action": "create_repo_discovery_workorders",
+        "planned_count": workorders.len(),
+        "open_count": open_discoveries.len(),
+        "max_parallel_workorders": max_parallel,
+        "max_new_workorders_per_heartbeat": max_new_workorders,
+        "workorders": workorders,
+        "selection": {
+            "current_head": selection.current_head,
+            "selected_scopes": selection.scopes,
+            "skipped_scopes": selection.skipped_scopes,
+        },
+        "discovery": discovery,
+    }))
+}
+
+pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Result<Value> {
+    ensure_target_exists(conn, target_id)?;
     let queued: Option<(String, String, String)> = conn
         .query_row(
             "SELECT id, kind, title FROM workorders
@@ -1743,6 +4405,17 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
         )
         .optional()?;
     if let Some((workorder_id, kind, title)) = queued {
+        if let Some(active) = active_blocking_workorder(conn, target_id, None, &kind)? {
+            return Ok(json!({
+                "status": "active_workorder_exists",
+                "target_id": target_id,
+                "workorder_id": active.get("workorder_id").and_then(Value::as_str),
+                "workorder_status": active.get("workorder_status").and_then(Value::as_str),
+                "kind": active.get("kind").and_then(Value::as_str),
+                "title": active.get("title").and_then(Value::as_str),
+                "candidate_kind": kind,
+            }));
+        }
         if dry_run {
             return Ok(json!({
                 "status": "planned",
@@ -1784,25 +4457,103 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
             "title": title,
         }));
     }
-    let workorder_id = format!("repo-maintainer-{}", Utc::now().timestamp_millis());
+    if let Some(active) = active_blocking_workorder(conn, target_id, None, "repo_discovery")? {
+        return Ok(json!({
+            "status": "active_workorder_exists",
+            "target_id": target_id,
+            "workorder_id": active.get("workorder_id").and_then(Value::as_str),
+            "workorder_status": active.get("workorder_status").and_then(Value::as_str),
+            "kind": active.get("kind").and_then(Value::as_str),
+            "title": active.get("title").and_then(Value::as_str),
+            "candidate_kind": "repo_discovery",
+        }));
+    }
+    let discovery = discovery_policy(conn, target_id)?;
+    let open_discoveries = open_repo_discovery_workorders(conn, target_id)?;
+    let max_parallel = discovery
+        .get("max_parallel_workorders")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    if open_discoveries.len() >= max_parallel {
+        return Ok(json!({
+            "status": "parallel_discovery_limit_reached",
+            "target_id": target_id,
+            "open_count": open_discoveries.len(),
+            "max_parallel_workorders": max_parallel,
+            "open_workorders": open_discoveries,
+        }));
+    }
+    let current_head = current_target_head(conn, target_id)?;
+    let scope_states = discovery_scope_states(conn, target_id)?;
+    let selection = select_next_discovery_scopes(
+        &discovery,
+        &open_discoveries,
+        &scope_states,
+        Some(&current_head),
+        1,
+    );
+    let Some(scope) = selection.scopes.first().cloned() else {
+        return Ok(json!({
+            "status": "no_discovery_scope_available",
+            "target_id": target_id,
+            "open_count": open_discoveries.len(),
+            "open_workorders": open_discoveries,
+            "selection": {
+                "current_head": selection.current_head,
+                "selected_scopes": selection.scopes,
+                "skipped_scopes": selection.skipped_scopes,
+            },
+            "discovery": discovery,
+        }));
+    };
+    let scope_definition = discovery_scope_definition(&discovery, &scope);
+    let title = scope_definition
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| discovery_title(&scope));
+    let workorder_id = format!(
+        "repo-maintainer-{}-{}",
+        Utc::now().timestamp_millis(),
+        open_discoveries.len() + 1
+    );
     if dry_run {
         return Ok(json!({
             "status": "planned",
             "target_id": target_id,
             "action": "create_repo_discovery_workorder",
             "workorder_id": workorder_id,
+            "scope": scope,
+            "scope_definition": scope_definition,
+            "selection": {
+                "current_head": selection.current_head,
+                "selected_scopes": selection.scopes,
+                "skipped_scopes": selection.skipped_scopes,
+            },
+            "discovery": discovery,
         }));
     }
     let pack = generate_target_pack(conn, target_id)?;
+    let target_head = pack.pointer("/pack/git/head").and_then(Value::as_str);
+    let scope_registry_path = discovery
+        .pointer("/scope_registry/path")
+        .and_then(Value::as_str);
     let created = create_workorder(
         conn,
         target_id,
         &workorder_id,
         "repo_discovery",
-        "Inspect target repository",
+        &title,
         json!({
             "created_by": "loop_run",
             "mode": "observe",
+            "scope": scope,
+            "scope_definition": scope_definition,
+            "scope_registry_path": scope_registry_path,
+            "parallel_group": "repo_discovery",
+            "read_only": true,
+            "target_head": target_head,
             "target_pack_path": pack.get("pack_path").and_then(Value::as_str),
         }),
     )?;
@@ -1819,6 +4570,7 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
     Ok(json!({
         "status": "created_workorder",
         "target_id": target_id,
+        "scope": scope,
         "workorder": created,
     }))
 }
@@ -1829,6 +4581,7 @@ fn integrate_runner(
     runner: &Value,
     policy: &Value,
     dry_run: bool,
+    shared_checkpoint: &mut Option<Value>,
 ) -> Result<Value> {
     let runner_id = runner
         .get("id")
@@ -1846,11 +4599,7 @@ fn integrate_runner(
             "runner_status": runner_status,
         }));
     }
-    if runner
-        .pointer("/command/integration/status")
-        .and_then(Value::as_str)
-        == Some("integrated")
-    {
+    if runner_has_terminal_integration_marker(runner) {
         return Ok(json!({
             "runner_id": runner_id,
             "status": "skipped",
@@ -1883,15 +4632,15 @@ fn integrate_runner(
 
     let target = target_payload(conn, target_id)?;
     let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
-    let worktree_path = PathBuf::from(value_string(
-        &target,
-        "/worktree_path",
-        "target worktree path",
-    )?);
+    let worktree_path = runner_integration_worktree_path(runner, &target)?;
+    let worktree_mode = runner
+        .pointer("/command/worktree/mode")
+        .and_then(Value::as_str)
+        .unwrap_or("shared_per_target");
     if !worktree_path.is_dir() || !is_git_checkout(&worktree_path) {
         return Ok(block_integration(
-            "shared_worktree_missing",
-            json!({"worktree_path": display_path(&worktree_path)}),
+            "worker_worktree_missing",
+            json!({"worktree_path": display_path(&worktree_path), "worktree_mode": worktree_mode}),
         ));
     }
 
@@ -1924,17 +4673,10 @@ fn integrate_runner(
         ));
     }
 
-    let repo_git = inspect_git_state(&repo_path);
-    let repo_dirty = repo_git
-        .get("dirty")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let dirty_policy = policy
-        .get("canonical_dirty_policy")
-        .and_then(Value::as_str)
-        .unwrap_or("block");
-    if dirty_policy == "block" && repo_dirty {
-        return Ok(block_integration("canonical_repo_dirty", repo_git));
+    let canonical_checkpoint =
+        shared_canonical_checkpoint(&repo_path, workorder_id, policy, dry_run, shared_checkpoint)?;
+    if canonical_checkpoint.get("status").and_then(Value::as_str) == Some("blocked") {
+        return Ok(canonical_checkpoint);
     }
 
     let auto_commit = policy
@@ -1943,10 +4685,35 @@ fn integrate_runner(
         .unwrap_or(true);
     let changed_paths = git_status_paths(&worktree_path)?;
     let high_risk = high_risk_changed_paths(&changed_paths, policy);
-    if !high_risk.is_empty() {
+    let secret_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|path| secret_checkpoint_path(path))
+        .cloned()
+        .collect();
+    if !secret_paths.is_empty() {
         return Ok(block_integration(
-            "high_risk_changed_paths",
-            json!({"paths": high_risk, "all_changed_paths": changed_paths}),
+            "worker_secret_changed_paths",
+            json!({"paths": secret_paths, "all_changed_paths": changed_paths}),
+        ));
+    }
+    let max_file_bytes = policy
+        .get("canonical_checkpoint_max_file_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(10_485_760)
+        .max(1) as u64;
+    let large_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|path| large_checkpoint_path(&worktree_path, path, max_file_bytes))
+        .cloned()
+        .collect();
+    if !large_paths.is_empty() {
+        return Ok(block_integration(
+            "worker_large_changed_paths",
+            json!({
+                "paths": large_paths,
+                "max_file_bytes": max_file_bytes,
+                "all_changed_paths": changed_paths,
+            }),
         ));
     }
     if !changed_paths.is_empty() {
@@ -1960,20 +4727,24 @@ fn integrate_runner(
             return Ok(json!({
                 "runner_id": runner_id,
                 "status": "planned",
-                "action": "auto_commit_then_fast_forward",
+                "action": "auto_commit_then_sync_and_fast_forward",
+                "canonical_checkpoint": canonical_checkpoint,
                 "changed_paths": changed_paths,
+                "high_risk_paths": high_risk,
+                "worktree_mode": worktree_mode,
+                "worktree_path": display_path(&worktree_path),
             }));
         }
         git_required(
             &worktree_path,
             &["add", "--all"],
-            "failed to stage shared worktree changes",
+            "failed to stage worker worktree changes",
         )?;
         let message = format!("codex-automation: integrate {workorder_id}");
         git_required(
             &worktree_path,
             &["commit", "-m", &message],
-            "failed to auto-commit shared worktree changes",
+            "failed to auto-commit worker worktree changes",
         )?;
     }
 
@@ -1982,17 +4753,39 @@ fn integrate_runner(
         &["rev-parse", "HEAD"],
         "failed to read repo HEAD",
     )?;
+    let worktree_sync = rebase_worktree_onto(&worktree_path, &repo_head, policy, dry_run)?;
+    if worktree_sync.get("status").and_then(Value::as_str) == Some("blocked") {
+        return Ok(worktree_sync);
+    }
     let worktree_head = git_required(
         &worktree_path,
         &["rev-parse", "HEAD"],
-        "failed to read shared worktree HEAD",
+        "failed to read worker worktree HEAD",
     )?;
     if repo_head == worktree_head {
+        if dry_run && canonical_checkpoint.get("status").and_then(Value::as_str) == Some("planned")
+        {
+            return Ok(json!({
+                "runner_id": runner_id,
+                "status": "planned",
+                "action": "canonical_checkpoint_only",
+                "canonical_checkpoint": canonical_checkpoint,
+                "worktree_sync": worktree_sync,
+                "repo_head": repo_head,
+                "worktree_head": worktree_head,
+                "worktree_mode": worktree_mode,
+                "worktree_path": display_path(&worktree_path),
+            }));
+        }
         return Ok(json!({
             "runner_id": runner_id,
             "status": "no_changes",
+            "canonical_checkpoint": canonical_checkpoint,
+            "worktree_sync": worktree_sync,
             "repo_head": repo_head,
             "worktree_head": worktree_head,
+            "worktree_mode": worktree_mode,
+            "worktree_path": display_path(&worktree_path),
         }));
     }
     if !command_success(
@@ -2006,10 +4799,15 @@ fn integrate_runner(
     }
     let diff_paths = git_diff_paths(&worktree_path, &repo_head, &worktree_head)?;
     let high_risk = high_risk_changed_paths(&diff_paths, policy);
-    if !high_risk.is_empty() {
+    let secret_paths: Vec<String> = diff_paths
+        .iter()
+        .filter(|path| secret_checkpoint_path(path))
+        .cloned()
+        .collect();
+    if !secret_paths.is_empty() {
         return Ok(block_integration(
-            "high_risk_committed_paths",
-            json!({"paths": high_risk, "all_changed_paths": diff_paths}),
+            "worker_secret_committed_paths",
+            json!({"paths": secret_paths, "all_changed_paths": diff_paths}),
         ));
     }
 
@@ -2022,9 +4820,14 @@ fn integrate_runner(
             "runner_id": runner_id,
             "status": "planned",
             "action": "fast_forward",
+            "canonical_checkpoint": canonical_checkpoint,
+            "worktree_sync": worktree_sync,
             "repo_head": repo_head,
             "worktree_head": worktree_head,
             "changed_paths": diff_paths,
+            "high_risk_paths": high_risk,
+            "worktree_mode": worktree_mode,
+            "worktree_path": display_path(&worktree_path),
             "tests": test_result,
         }));
     }
@@ -2034,16 +4837,28 @@ fn integrate_runner(
         &["merge", "--ff-only", &worktree_head],
         "failed to fast-forward canonical repository",
     )?;
+    let post_integrate_worktree_sync = if policy_bool(policy, "post_integrate_worktree_sync", true)
+    {
+        rebase_worktree_onto(&worktree_path, &worktree_head, policy, false)?
+    } else {
+        json!({"status": "skipped", "reason": "post_integrate_worktree_sync_disabled"})
+    };
     let integration = json!({
         "status": "integrated",
         "mode": "fast_forward_only",
         "runner_id": runner_id,
         "workorder_id": workorder_id,
         "result": result,
+        "canonical_checkpoint": canonical_checkpoint,
+        "worktree_sync": worktree_sync,
+        "post_integrate_worktree_sync": post_integrate_worktree_sync,
+        "worktree_mode": worktree_mode,
+        "worktree_path": display_path(&worktree_path),
         "from": repo_head,
         "to": worktree_head,
         "branch": actual_branch,
         "changed_paths": diff_paths,
+        "high_risk_paths": high_risk,
         "tests": test_result,
         "push_policy": policy.get("push_policy").cloned().unwrap_or_else(|| json!("never")),
         "integrated_at": now_iso(),
@@ -2056,6 +4871,52 @@ fn integrate_runner(
         &integration,
     )?;
     Ok(integration)
+}
+
+fn runner_integration_worktree_path(runner: &Value, target: &Value) -> Result<PathBuf> {
+    if let Some(path) = runner
+        .pointer("/command/worktree/path")
+        .or_else(|| runner.pointer("/command/working_directory"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(PathBuf::from(value_string(
+        target,
+        "/worktree_path",
+        "target worktree path",
+    )?))
+}
+
+fn runner_has_terminal_integration_marker(runner: &Value) -> bool {
+    let Some(integration) = runner.pointer("/command/integration") else {
+        return false;
+    };
+    match integration.get("status").and_then(Value::as_str) {
+        Some("integrated" | "no_changes") => return true,
+        Some("skipped")
+            if integration.get("reason").and_then(Value::as_str) == Some("already_integrated") =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    integration
+        .get("integrated_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn should_store_integration_result(runner: &Value, integration: &Value) -> bool {
+    if runner_has_terminal_integration_marker(runner)
+        && integration.get("reason").and_then(Value::as_str) == Some("already_integrated")
+    {
+        return false;
+    }
+    true
 }
 
 pub fn integrate_target(conn: &mut Connection, target_id: &str, dry_run: bool) -> Result<Value> {
@@ -2073,27 +4934,35 @@ pub fn integrate_target(conn: &mut Connection, target_id: &str, dry_run: bool) -
             "policy": policy,
         }));
     }
-    if policy
-        .get("requires_user_confirmation")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-    {
-        return Ok(json!({
-            "status": "blocked",
-            "target_id": target_id,
-            "reason": "policy_requires_user_confirmation",
-            "policy": policy,
-        }));
-    }
+    let local_confirmation_policy = json!({
+        "requires_user_confirmation": policy
+            .get("requires_user_confirmation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "dirty_requires_user_confirmation": policy
+            .get("dirty_requires_user_confirmation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "local_commit_policy": "autonomous",
+        "external_side_effect_policy": "push_deploy_publish_remain_gated",
+    });
     let runners = list_runner_runs(conn, target_id)?;
     let mut integrations = Vec::new();
+    let mut shared_checkpoint = None;
     for runner in runners
         .get("runner_runs")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
     {
-        let integration = integrate_runner(conn, target_id, &runner, &policy, dry_run)?;
+        let integration = integrate_runner(
+            conn,
+            target_id,
+            &runner,
+            &policy,
+            dry_run,
+            &mut shared_checkpoint,
+        )?;
         let runner_id = runner
             .get("id")
             .and_then(Value::as_i64)
@@ -2104,6 +4973,9 @@ pub fn integrate_target(conn: &mut Connection, target_id: &str, dry_run: bool) -
             .context("runner command is missing")?;
         command["integration"] = integration.clone();
         if !dry_run {
+            release_session_after_integration(conn, target_id, runner_id, &integration)?;
+        }
+        if !dry_run && should_store_integration_result(&runner, &integration) {
             let runner_status = runner
                 .get("runner_status")
                 .and_then(Value::as_str)
@@ -2125,6 +4997,7 @@ pub fn integrate_target(conn: &mut Connection, target_id: &str, dry_run: bool) -
         "target_id": target_id,
         "dry_run": dry_run,
         "policy": policy,
+        "local_confirmation_policy": local_confirmation_policy,
         "integrated_count": integrated_count,
         "blocked_count": blocked_count,
         "integrations": integrations,
@@ -2135,14 +5008,27 @@ pub fn run_heartbeat(
     conn: &mut Connection,
     target_id: &str,
     dry_run: bool,
-    max_dispatches: usize,
+    max_dispatches: Option<usize>,
 ) -> Result<Value> {
     ensure_target_exists(conn, target_id)?;
-    let refresh = if dry_run {
-        json!({"status": "planned", "target_id": target_id, "action": "refresh_runner_runs"})
-    } else {
-        refresh_runner_runs(conn, target_id)?
-    };
+    let autonomy = autonomy_policy(conn, target_id)?;
+    let discovery = discovery_policy(conn, target_id)?;
+    let target_dispatch_cap = autonomy
+        .get("max_dispatches_per_heartbeat")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let effective_max_dispatches = max_dispatches
+        .unwrap_or(target_dispatch_cap)
+        .min(target_dispatch_cap);
+    let max_loop_actions = discovery
+        .get("max_new_workorders_per_heartbeat")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let stale_handoffs = recover_stale_handoff_ready_runners(conn, target_id, dry_run)?;
+    let followups = create_pending_followup_workorders(conn, target_id, dry_run)?;
+    let followups_for_output = followups.clone();
     let integration = integrate_target(conn, target_id, dry_run)?;
     let pack = if dry_run {
         json!({"status": "planned", "target_id": target_id, "action": "generate_target_pack"})
@@ -2150,20 +5036,64 @@ pub fn run_heartbeat(
         generate_target_pack(conn, target_id)?
     };
     let mut actions = Vec::new();
-    let first_loop = run_loop_once(conn, target_id, dry_run)?;
-    actions.push(json!({"phase": "loop", "result": first_loop}));
-    if !dry_run
-        && actions
-            .last()
-            .and_then(|action| action.pointer("/result/status"))
-            .and_then(Value::as_str)
-            == Some("created_workorder")
-    {
-        let second_loop = run_loop_once(conn, target_id, false)?;
-        actions.push(json!({"phase": "loop", "result": second_loop}));
+    let has_planned_followups = dry_run
+        && followups
+            .get("planned_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0;
+    if has_planned_followups {
+        actions.push(json!({"phase": "followup", "result": followups}));
+    } else {
+        let mut created_workorders = 0usize;
+        let mut loop_iterations = 0usize;
+        let max_loop_iterations = max_loop_actions
+            .saturating_mul(2)
+            .saturating_add(effective_max_dispatches)
+            .saturating_add(4);
+        while created_workorders < max_loop_actions && loop_iterations < max_loop_iterations {
+            loop_iterations += 1;
+            let first_loop = run_loop_once(conn, target_id, dry_run)?;
+            let first_status = first_loop
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if dry_run {
+                let result = if first_status == "planned"
+                    && first_loop.get("action").and_then(Value::as_str)
+                        == Some("create_repo_discovery_workorder")
+                {
+                    plan_discovery_workorders(conn, target_id, max_loop_actions)?
+                } else {
+                    first_loop
+                };
+                actions.push(json!({"phase": "loop", "result": result}));
+                break;
+            }
+            actions.push(json!({"phase": "loop", "result": first_loop}));
+            if first_status == "created_workorder" {
+                created_workorders += 1;
+                let second_loop = run_loop_once(conn, target_id, false)?;
+                let second_status = second_loop
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                actions.push(json!({"phase": "loop", "result": second_loop}));
+                if second_status != "ready_for_worker" {
+                    break;
+                }
+                continue;
+            }
+            if first_status == "ready_for_worker" {
+                continue;
+            }
+            break;
+        }
     }
     let mut dispatched = Vec::new();
-    for _ in 0..max_dispatches.min(1) {
+    for _ in 0..effective_max_dispatches {
         let Some(workorder) = first_ready_workorder(conn, target_id)? else {
             break;
         };
@@ -2175,7 +5105,15 @@ pub fn run_heartbeat(
             .get("kind")
             .and_then(Value::as_str)
             .context("ready workorder kind is missing")?;
-        let worker = select_worker_for_kind(conn, target_id, kind)?;
+        let Some(worker) = select_worker_for_kind_with_capacity(conn, target_id, kind)? else {
+            dispatched.push(json!({
+                "status": "skipped",
+                "reason": "worker_concurrency_full",
+                "workorder_id": workorder_id,
+                "kind": kind,
+            }));
+            break;
+        };
         let worker_id = worker
             .get("id")
             .and_then(Value::as_str)
@@ -2192,22 +5130,36 @@ pub fn run_heartbeat(
         }
         let package = dispatch_runner_plan(conn, target_id, workorder_id, Some(worker_id))?;
         dispatched.push(package);
-        break;
     }
     let last_loop_result = actions
         .last()
         .and_then(|action| action.get("result"))
         .cloned()
         .unwrap_or(Value::Null);
-    let dispatch_summary = if dispatched.is_empty() {
+    let successful_dispatch_count = dispatched
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.get("status").and_then(Value::as_str),
+                Some("handoff_ready" | "planned")
+            )
+        })
+        .count();
+    let dispatch_summary = if successful_dispatch_count == 0 {
         let loop_status = last_loop_result
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        let reason = match loop_status {
-            "active_workorder_exists" => "active_workorder_exists",
-            "planned" => "dry_run_no_ready_workorders",
-            _ => "no_ready_workorders",
+        let reason = if dispatched.iter().any(|item| {
+            item.get("reason").and_then(Value::as_str) == Some("worker_concurrency_full")
+        }) {
+            "worker_concurrency_full"
+        } else {
+            match loop_status {
+                "active_workorder_exists" => "active_workorder_exists",
+                "planned" => "dry_run_no_ready_workorders",
+                _ => "no_ready_workorders",
+            }
         };
         json!({
             "status": "idle",
@@ -2219,7 +5171,7 @@ pub fn run_heartbeat(
     } else {
         json!({
             "status": "dispatched",
-            "dispatched_count": dispatched.len(),
+            "dispatched_count": successful_dispatch_count,
         })
     };
     Ok(json!({
@@ -2228,7 +5180,13 @@ pub fn run_heartbeat(
         "dry_run": dry_run,
         "execution": "codex_app_handoff",
         "runner_execution": "package_only",
-        "refresh": refresh,
+        "result_completion": {
+            "status": "inline",
+            "primary_command": "codex-automation result submit",
+            "fallback_command": "codex-automation runner import-results",
+        },
+        "stale_handoffs": stale_handoffs,
+        "followups": followups_for_output,
         "integration": integration,
         "target_pack": pack,
         "actions": actions,
@@ -2252,7 +5210,14 @@ pub fn dispatch_runner_plan(
     if status != "queued" && status != "ready_for_worker" && status != "needs_user" {
         bail!("workorder {workorder_id} is not dispatchable from status {status}");
     }
-    if let Some(active) = active_workorder(conn, target_id, Some(workorder_id))? {
+    let workorder = get_workorder(conn, target_id, workorder_id)?;
+    let workorder_kind = workorder
+        .get("kind")
+        .and_then(Value::as_str)
+        .context("workorder kind is missing")?;
+    if let Some(active) =
+        active_blocking_workorder(conn, target_id, Some(workorder_id), workorder_kind)?
+    {
         bail!(
             "target {target_id} already has active workorder {} ({})",
             active
@@ -2268,16 +5233,26 @@ pub fn dispatch_runner_plan(
     let worker = worker_id
         .map(|id| ensure_worker_matches_workorder(conn, target_id, workorder_id, id))
         .transpose()?;
-    let workorder = get_workorder(conn, target_id, workorder_id)?;
+    if let Some(worker) = worker.as_ref() {
+        ensure_worker_capacity(conn, target_id, worker)?;
+    }
     let approval_gate = approval_gate_for_dispatch(conn, target_id, &workorder, &worker)?;
-    let target = target_payload(conn, target_id)?;
-    let worktree = ensure_shared_worktree(conn, target_id, &target)?;
-    let control_workspace = control_workspace_path(conn, target_id)?;
-    let working_directory = worktree
-        .get("path")
+    let mut target = target_payload(conn, target_id)?;
+    let autonomy = autonomy_policy(conn, target_id)?;
+    ensure_autonomy_allows_dispatch(target_id, &workorder, &autonomy)?;
+    let language = target_language_policy(conn, target_id)?;
+    let shared_worktree_path = target
+        .get("worktree_path")
         .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
+        .map(str::to_owned);
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("autonomy_policy".to_owned(), autonomy);
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("language_policy".to_owned(), language);
     let now = now_iso();
     let placeholder = json!({
         "runner": "codex-app",
@@ -2298,6 +5273,26 @@ pub fn dispatch_runner_plan(
         ],
     )?;
     let runner_id = conn.last_insert_rowid();
+    let worktree = ensure_runner_worktree(conn, target_id, runner_id, &target, &workorder)?;
+    let working_directory = worktree
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    if let Some(shared_worktree_path) = shared_worktree_path {
+        target
+            .as_object_mut()
+            .context("target payload is not an object")?
+            .insert(
+                "shared_worktree_path".to_owned(),
+                json!(shared_worktree_path),
+            );
+    }
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("worktree_path".to_owned(), json!(working_directory.clone()));
+    let control_workspace = control_workspace_path(conn, target_id)?;
     let custom_instructions = prompt_custom_instructions(conn, target_id, &worker)?;
     let dirs = ensure_app_dirs()?;
     let target_segment = path_segment(target_id, "target id")?;
@@ -2314,7 +5309,7 @@ pub fn dispatch_runner_plan(
     let result_path = package_dir.join("result.json");
     let binary_path = automation_binary_path();
     let result_command = result_submit_prefix(target_id, workorder_id);
-    let refresh_command = format!("{binary_path} runner refresh {target_id} --json");
+    let import_command = format!("{binary_path} runner import-results {target_id} --json");
     let prompt = render_runner_prompt(
         target_id,
         workorder_id,
@@ -2326,11 +5321,46 @@ pub fn dispatch_runner_plan(
     )?;
     fs::write(&prompt_path, prompt)
         .with_context(|| format!("failed to write {}", display_path(&prompt_path)))?;
+    let worker_thread_session =
+        plan_worker_thread_handoff(conn, target_id, runner_id, &workorder, &worker)?;
+    let thread_action = worker_thread_session
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("create_new_thread");
+    let thread_instructions = if thread_action == "reuse_existing_thread" {
+        format!(
+            "Send handoff.launch_message to the existing Codex App worker thread {} in the control_workspace project. Do not paste prompt.md contents into the thread; the launch message points the worker at prompt_path and working_directory. codex-automation does not launch Codex processes.",
+            worker_thread_session
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing-thread-id>")
+        )
+    } else {
+        "Create a Codex App worker thread in the control_workspace project and send handoff.launch_message to that thread. Do not paste prompt.md contents into the thread; the launch message points the worker at prompt_path and working_directory. codex-automation does not launch Codex processes.".to_owned()
+    };
+    let thread_id = worker_thread_session
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let launch_message = format!(
+        "Please run this codex-automation worker handoff.\n\nPrompt file:\n{prompt_path}\n\nWorking directory:\n{working_directory}\n\nOpen the working directory, read the prompt file, follow it, and submit the result with the command described there. Do not ask the controller to paste the prompt contents.",
+        prompt_path = display_path(&prompt_path),
+    );
     let handoff = format!(
         r#"# Codex Automation Handoff
 
-This package is for the control-plane thread. Create a Codex App worker thread
-in the control workspace project, then give that worker the contents of:
+This package is for the control-plane thread. Worker thread action:
+
+`{}`
+
+Give the selected Codex App worker thread this short launch message, not the
+full prompt file contents:
+
+```text
+{}
+```
+
+The worker will read the full prompt from:
 
 `{}`
 
@@ -2352,12 +5382,14 @@ If the worker returns a final JSON object instead, save that object to:
 
 `{}`
 
-Then run:
+Then import that file explicitly:
 
 ```bash
-{refresh_command}
+{import_command}
 ```
 "#,
+        thread_action,
+        launch_message,
         display_path(&prompt_path),
         display_path(&control_workspace),
         working_directory,
@@ -2382,15 +5414,18 @@ Then run:
         "handoff": {
             "status": "ready",
             "medium": "codex_app",
-            "instructions": "Create a Codex App worker thread in the control_workspace project and send prompt_path to that thread. The worker prompt tells the worker to open working_directory before reading or editing target source. codex-automation does not launch Codex processes.",
+            "instructions": thread_instructions,
+            "launch_message": launch_message,
             "result_path": display_path(&result_path)
         },
+        "worker_thread_session": worker_thread_session,
         "codex_app_thread": {
             "type": "project",
             "projectId": display_path(&control_workspace),
             "environment": {
                 "type": "local"
             },
+            "thread_id": thread_id,
             "worker_working_directory": working_directory
         },
         "package": {
@@ -2402,7 +5437,7 @@ Then run:
         },
         "result_contract": {
             "command": result_command,
-            "refresh_command": refresh_command,
+            "fallback_import_command": import_command,
             "target_id": target_id,
             "workorder_id": workorder_id,
             "final_json_fields": ["workorder_id", "status", "summary", "next_action"]
@@ -2459,10 +5494,20 @@ pub fn render_prompt_for_workorder(
     let worker = worker_id
         .map(|id| ensure_worker_matches_workorder(conn, target_id, workorder_id, id))
         .transpose()?;
-    let target = target_payload(conn, target_id)?;
+    let mut target = target_payload(conn, target_id)?;
+    let autonomy = autonomy_policy(conn, target_id)?;
+    let language = target_language_policy(conn, target_id)?;
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("autonomy_policy".to_owned(), autonomy);
+    target
+        .as_object_mut()
+        .context("target payload is not an object")?
+        .insert("language_policy".to_owned(), language);
     let workorder = get_workorder(conn, target_id, workorder_id)?;
     let custom_instructions = prompt_custom_instructions(conn, target_id, &worker)?;
-    let approval_gate = approval_gate_preview(&workorder, &worker);
+    let approval_gate = approval_gate_preview(conn, target_id, &workorder, &worker);
     let prompt = render_runner_prompt(
         target_id,
         workorder_id,
@@ -2508,10 +5553,16 @@ fn refresh_one_runner(conn: &mut Connection, runner: &Value) -> Result<Value> {
         .get("command")
         .cloned()
         .context("runner command is missing")?;
-    if result_count_for_workorder(conn, target_id, workorder_id)? > 0 {
-        if runner_status != "completed_from_result" {
+    if let Some(result) = latest_result_for_workorder(conn, target_id, workorder_id)? {
+        sync_workorder_status_from_latest_result(conn, target_id, workorder_id)?;
+        let session =
+            update_session_after_runner_result(conn, target_id, runner_id, workorder_id, &result)?;
+        let session_synced =
+            sync_command_worker_session_after_result(&mut command, &session, runner_id);
+        if runner_status != "completed_from_result" || session_synced {
             command["handoff"]["status"] = json!("completed_from_result");
             command["handoff"]["completed_at"] = json!(now_iso());
+            command["handoff"]["ingested_result"] = result;
             set_runner_state(
                 conn,
                 target_id,
@@ -2533,17 +5584,7 @@ fn refresh_one_runner(conn: &mut Connection, runner: &Value) -> Result<Value> {
             if let Ok(result_payload) = serde_json::from_str::<Value>(&text) {
                 if result_payload.get("workorder_id").and_then(Value::as_str) == Some(workorder_id)
                 {
-                    let recorded = submit_result(conn, target_id, result_payload)?;
-                    command["handoff"]["status"] = json!("completed_from_result");
-                    command["handoff"]["completed_at"] = json!(now_iso());
-                    command["handoff"]["ingested_result"] = recorded;
-                    set_runner_state(
-                        conn,
-                        target_id,
-                        runner_id,
-                        "completed_from_result",
-                        &command,
-                    )?;
+                    submit_result(conn, target_id, result_payload)?;
                     return Ok(json!({"runner_id": runner_id, "status": "completed_from_result"}));
                 }
             }
@@ -2552,7 +5593,28 @@ fn refresh_one_runner(conn: &mut Connection, runner: &Value) -> Result<Value> {
     Ok(json!({"runner_id": runner_id, "status": runner_status}))
 }
 
-pub fn refresh_runner_runs(conn: &mut Connection, target_id: &str) -> Result<Value> {
+fn sync_workorder_status_from_latest_result(
+    conn: &Connection,
+    target_id: &str,
+    workorder_id: &str,
+) -> Result<()> {
+    let Some(result) = latest_result_for_workorder(conn, target_id, workorder_id)? else {
+        return Ok(());
+    };
+    let result_status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .context("result status is missing")?;
+    let workorder_status = workorder_status_for_result(result_status);
+    conn.execute(
+        "UPDATE workorders SET status = ?1, updated_at = ?2
+         WHERE target_id = ?3 AND id = ?4 AND status <> ?1",
+        params![workorder_status, now_iso(), target_id, workorder_id],
+    )?;
+    Ok(())
+}
+
+pub fn import_runner_results(conn: &mut Connection, target_id: &str) -> Result<Value> {
     let listed = list_runner_runs(conn, target_id)?;
     let runners = listed
         .get("runner_runs")
@@ -2566,7 +5628,7 @@ pub fn refresh_runner_runs(conn: &mut Connection, target_id: &str) -> Result<Val
     Ok(json!({
         "status": "ok",
         "target_id": target_id,
-        "runner_refresh": {
+        "runner_import": {
             "checked": refreshed.len(),
             "runners": refreshed
         }
@@ -2607,6 +5669,101 @@ pub fn list_runner_runs(conn: &Connection, target_id: &str) -> Result<Value> {
         runner_runs.push(row?);
     }
     Ok(json!({"status": "ok", "target_id": target_id, "runner_runs": runner_runs}))
+}
+
+pub fn mark_runner_handoff_started(
+    conn: &Connection,
+    target_id: &str,
+    runner_id: i64,
+    thread_id: &str,
+) -> Result<Value> {
+    ensure_target_exists(conn, target_id)?;
+    let thread_id = required(thread_id, "thread id")?;
+    let runner = get_runner_run(conn, target_id, runner_id)?;
+    let runner_status = runner
+        .get("runner_status")
+        .and_then(Value::as_str)
+        .context("runner_status is missing")?;
+    let workorder_id = runner
+        .get("workorder_id")
+        .and_then(Value::as_str)
+        .context("runner workorder_id is missing")?;
+    let mut command = runner
+        .get("command")
+        .cloned()
+        .context("runner command is missing")?;
+    if let Some(existing) = command
+        .pointer("/handoff/thread_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    {
+        if existing != thread_id {
+            bail!(
+                "runner {runner_id} is already marked started with a different thread id: {existing}"
+            );
+        }
+    }
+    if let Some(planned) = command
+        .pointer("/codex_app_thread/thread_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    {
+        if planned != thread_id {
+            bail!("runner {runner_id} is planned for worker thread {planned}, not {thread_id}");
+        }
+    }
+    if runner_status == "completed_from_result" {
+        return backfill_completed_runner_thread(
+            conn,
+            target_id,
+            runner_id,
+            workorder_id,
+            &thread_id,
+            &mut command,
+        );
+    }
+    if runner_status != "handoff_ready" && runner_status != "handoff_started" {
+        bail!("runner {runner_id} is not handoff-ready: {runner_status}");
+    }
+    let now = now_iso();
+    command["handoff"]["status"] = json!("started");
+    command["handoff"]["thread_id"] = json!(thread_id);
+    command["handoff"]["started_at"] = json!(now);
+    command["codex_app_thread"]["thread_id"] = json!(thread_id);
+    if let Some(session) =
+        mark_worker_thread_session_assigned(conn, target_id, runner_id, &thread_id, &command)?
+    {
+        command["worker_thread_session"]["status"] = json!("assigned");
+        command["worker_thread_session"]["action"] = session["action"].clone();
+        command["worker_thread_session"]["session_id"] = session["session_id"].clone();
+        command["worker_thread_session"]["thread_id"] = session["thread_id"].clone();
+    }
+    set_runner_state(conn, target_id, runner_id, "handoff_started", &command)?;
+    let current_workorder_status = workorder_status(conn, target_id, workorder_id)?;
+    if matches!(
+        current_workorder_status.as_str(),
+        "queued" | "ready_for_worker" | "handoff_ready" | "handoff_started"
+    ) {
+        conn.execute(
+            "UPDATE workorders SET status = 'handoff_started', updated_at = ?1
+             WHERE target_id = ?2 AND id = ?3",
+            params![now, target_id, workorder_id],
+        )?;
+    }
+    write_event(
+        conn,
+        "runner_handoff_started",
+        Some(target_id),
+        Some(workorder_id),
+        &json!({"runner_id": runner_id, "thread_id": thread_id}),
+    )?;
+    Ok(json!({
+        "status": "handoff_started",
+        "target_id": target_id,
+        "workorder_id": workorder_id,
+        "runner_id": runner_id,
+        "thread_id": thread_id,
+    }))
 }
 
 pub fn get_runner_run(conn: &Connection, target_id: &str, runner_id: i64) -> Result<Value> {

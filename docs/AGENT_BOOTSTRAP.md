@@ -32,6 +32,9 @@ to bring a target repository under automation.
    running a fresh init.
 8. Prefer the one-command bootstrap:
    `codex-automation init <target-path-or-git-url> --workspace <control-workspace> --profile balanced --json`.
+   Add `--prompt-language en --final-response-language ja --result-summary-language ja`
+   when operational prompts should stay compact in English while user-facing
+   reports and result summaries use Japanese.
 9. Preview before writing when needed:
    `codex-automation init <target-path-or-git-url> --workspace <control-workspace> --profile balanced --plan --json`.
    Use this before writing into a workspace path that already exists or may be a
@@ -50,8 +53,18 @@ to bring a target repository under automation.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/repo-maintainer.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/ops-analyst.toml --json`.
    `codex-automation worker add <id> --from-file <control-workspace>/workers/release-manager.toml --json`.
+   `codex-automation worker add <id> --from-file <control-workspace>/workers/security-auditor.toml --json`.
+   Use the security auditor only for explicit `security_scan`, `threat_model`,
+   `attack_path_analysis`, or `security_review` workorders. Prefer Codex
+   Security plugin skills when available; otherwise record baseline local
+   review coverage and store detailed reports under
+   `<control-workspace>/reports/security/<id>/...`.
    Do not load `workers/deploy-manager.example.toml` unless the user explicitly
    wants deployment, push, or publish workorders for this target.
+   This does not prohibit focused local edits under paths named `deploy`,
+   `payments`, `auth`, or `security` when the generated target autonomy allows
+   `can_edit_local_high_risk_paths`; those path labels are not external
+   side-effect authority.
 13. Generate repository context with:
     `codex-automation target pack <id> --json`.
     Target packs include Git branch/head/dirty counts when available.
@@ -62,41 +75,61 @@ to bring a target repository under automation.
     detached or headless Codex processes.
     Check `target_git.before`, `target_git.after`, and `target_git.unchanged`
     in setup output before claiming whether setup changed the target checkout.
-15. Start the control plane by creating a Codex App thread from the setup JSON:
-    use `handoff.control_plane_thread.codex_app_target` as the `create_thread`
-    target and `handoff.control_plane_thread.initial_prompt` as the prompt. The
-    setup thread should report the new thread id and stop doing ongoing
-    orchestration itself.
-    `handoff.control_plane_thread.saved_project.required` is true: if the exact
-    control workspace path is not available as a Codex App saved project, stop,
-    ask the user to add that path as a project, and resume with
-    `handoff.control_plane_thread.resume_command`. Never create the control-plane
-    thread in a parent workspace project.
-16. Inspect target registration:
+15. Build the small handoff payload:
+    `codex-automation supervisor handoff <id> --workspace <control-workspace> --json`.
+    Use this payload instead of searching through the full `init --json` output.
+    Before creating a Codex App thread, inspect
+    `control_plane_thread.saved_project` and `automations`. If the exact control
+    workspace path is not available as a Codex App saved project, stop, ask the
+    user to add that path as a project, and resume with
+    `control_plane_thread.resume_command`. Never create the control-plane thread
+    in a parent workspace project.
+16. Start the control plane by creating a Codex App thread from the small
+    handoff payload: use `control_plane_thread.codex_app_target` as the
+    `create_thread` target and `control_plane_thread.initial_prompt` as the
+    prompt. Then create or update the heartbeat from
+    `control_plane_thread.supervisor_install.heartbeat_automation`, preserving
+    the recommended `status`, and record it with `supervisor install`.
+17. Inspect target registration:
    `codex-automation target status <id> --json`.
-17. Inspect runner packages with:
+18. Inspect runner packages with:
     `codex-automation runner list <id> --json`.
-18. From the control-plane thread, create worker threads in the control
-    workspace project and send each worker the package `prompt.md`; the worker
-    prompt tells it to open the package `working_directory`.
-19. Record worker results through:
+19. From the control-plane thread, launch every worker package that is safe for
+    the heartbeat in the control workspace project. Read each package
+    `command.json`. Read-only packages and packages with
+    `command.worktree.mode = "per_runner"` may run in parallel up to the
+    heartbeat dispatch limit and worker capacity; packages that edit a shared
+    target worktree stay single-active. Send only
+    `command.handoff.launch_message`, not the contents of `prompt.md`. If
+    `worker_thread_session.action` is `reuse_existing_thread`, send that launch
+    message to `codex_app_thread.thread_id`; otherwise create a new worker
+    thread with that launch message. The worker opens the package
+    `working_directory` and reads `prompt.md` itself.
+    Immediately after send/create succeeds, record it with:
+    `codex-automation runner mark-started <id> <runner-id> --thread-id <worker-thread-id> --json`.
+    If the worker already submitted a result and this returns
+    `completed_from_result`, treat it as a successful late thread-id backfill.
+20. Record worker results through:
    `codex-automation result submit <id> ... --json`.
    If the command is not on `PATH`, use the `binary_path` printed by `init` or
    the absolute command recorded in runner `handoff.md`.
-20. Create a Codex App handoff package:
+21. Create a Codex App handoff package:
     `codex-automation heartbeat run <id> --json`.
-21. Refresh runner state after a result is submitted or saved to package
-    `result.json`:
-    `codex-automation runner refresh <id> --json`.
-22. Use `result submit --from-file result.json` only when a worker has already
+22. `codex-automation result submit` closes the result, workorder, runner, and
+    reusable worker-thread session inline. Use
+    `codex-automation runner import-results <id> --json` only when a worker
+    could not run the CLI and a controller saved the final JSON to package
+    `result.json`. Do not run `codex-automation runner refresh`; it is not part
+    of the completion contract.
+23. Use `result submit --from-file result.json` only when a worker has already
     produced a result artifact.
-23. Use `codex-automation prompt render <id> --workorder-id <workorder> --worker <worker-id> --json`
+24. Use `codex-automation prompt render <id> --workorder-id <workorder> --worker <worker-id> --json`
     to verify custom instructions before execution.
-24. To reset an installation, dry-run first:
+25. To reset an installation, dry-run first:
     `codex-automation uninstall --workspace <control-workspace> --json`.
-25. Remove generated runtime state only with explicit flags:
+26. Remove generated runtime state only with explicit flags:
     `codex-automation uninstall --remove-app-state --remove-skills --remove-control-workspace --workspace <control-workspace> --yes --json`.
-26. To update an existing install, refresh the setup skill and run the updater:
+27. To update an existing install, refresh the setup skill and run the updater:
     `curl -fsSL https://github.com/route2048/codex-automation/releases/latest/download/install-skill.sh | sh`.
     `python3 ~/.codex/skills/codex-automation-setup/scripts/update.py --workspace <control-workspace> --target-id <id> --json`.
 
@@ -106,15 +139,20 @@ For a one-command bootstrap from a local path or Git URL:
 codex-automation init <target-path-or-git-url> --workspace <control-workspace> --profile balanced --json
 ```
 
+Use `--prompt-language`, `--final-response-language`, and
+`--result-summary-language` to customize the split between compact operational
+prompts and user-facing output.
+
 ## Handoff Boundary
 
 The setup skill and CLI prepare a thin local control workspace plus app-managed
 SQLite state, then the setup skill creates a dedicated Codex App control-plane
-thread rooted at that workspace. Shared worker worktrees live under
-`<control-workspace>/worktrees/<target-id>/` so Codex App worker threads can be
-created from the control workspace project. SQLite state, logs, runner data,
-artifacts, and backups belong in the OS app data directory, not in the target
-repository.
+thread rooted at that workspace. Worker worktrees live under
+`<control-workspace>/worktrees/`: read-only packages use
+`<target-id>/`, and focused edit packages use
+`<target-id>-runners/<runner-id>/`. Codex App worker threads can be created
+from the control workspace project. SQLite state, logs, runner data, artifacts,
+and backups belong in the OS app data directory, not in the target repository.
 
 Do not write target-repository reports during setup unless target source files
 were edited. Setup audit notes belong under the control workspace `reports/`

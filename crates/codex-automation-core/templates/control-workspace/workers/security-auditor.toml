@@ -1,0 +1,46 @@
+version = 1
+
+[worker]
+id = "security-auditor"
+kind = "worker"
+name = "Security Auditor"
+description = "Optional security and threat-modeling worker for read-only security scans and private control-workspace reports."
+skills = [
+  "codex-security:security-scan",
+  "codex-security:deep-security-scan",
+  "codex-security:threat-model",
+  "codex-security:attack-path-analysis",
+]
+allowed_workorder_kinds = [
+  "security_scan",
+  "threat_model",
+  "attack_path_analysis",
+  "security_review",
+]
+sandbox = "workspace-write"
+approval_policy = "on-request"
+autonomy_profile = "observe"
+max_concurrency = 2
+custom_instructions = """
+Treat target source as read-only unless a future workorder explicitly grants fix authority.
+Use Codex Security skills when they are available in this Codex environment: `codex-security:security-scan`, `codex-security:deep-security-scan`, `codex-security:threat-model`, and `codex-security:attack-path-analysis`.
+If those skills or the Codex Security plugin are unavailable, perform a baseline security review from local code, configs, tests, docs, and dependency manifests; do not claim plugin-backed coverage.
+Store detailed threat models and security reports under the control workspace reports tree, normally `../../reports/security/<target-id>/threat-models/` from the shared target worktree. Do not write detailed exploit notes into the target repository by default.
+Include whether Codex Security skills were used, the reviewed scope, evidence paths, severity, and recommended follow-up workorders in the result summary.
+Use `security_finding` or `threat_model` language in summaries when appropriate, and create follow-up workorders only for validated, actionable issues.
+Do not push, deploy, publish, mutate providers, change secrets, run destructive commands, or edit target source.
+Record completion through `codex-automation result submit`.
+"""
+
+[config]
+result_contract = "codex-automation result submit"
+capability_mode = "preferred"
+preferred_skills = [
+  "codex-security:security-scan",
+  "codex-security:deep-security-scan",
+  "codex-security:threat-model",
+  "codex-security:attack-path-analysis",
+]
+report_root = "reports/security"
+threat_model_path_pattern = "reports/security/<target-id>/threat-models/<timestamp>-<scope>.md"
+public_target_export = "disabled_by_default"

@@ -4,6 +4,8 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +31,10 @@ const DEFAULT_WORKER_TEMPLATES: &[(&str, &str)] = &[
     (
         "release-manager.toml",
         include_str!("../templates/control-workspace/workers/release-manager.toml"),
+    ),
+    (
+        "security-auditor.toml",
+        include_str!("../templates/control-workspace/workers/security-auditor.toml"),
     ),
     (
         "deploy-manager.example.toml",
@@ -88,6 +94,589 @@ pub fn validate_target_id(target_id: &str) -> Result<()> {
         bail!("invalid target id: {target_id}");
     }
     Ok(())
+}
+
+pub fn normalize_target_profile(profile: &str) -> Result<&'static str> {
+    match profile.trim() {
+        "observe" => Ok("observe"),
+        "suggest" => Ok("suggest"),
+        "balanced" => Ok("balanced"),
+        "active" => Ok("active"),
+        "aggressive" => {
+            bail!("invalid target profile: aggressive; use active and explicit policy instead")
+        }
+        "release" => bail!(
+            "invalid target profile: release; release work belongs in release-manager and release_policy"
+        ),
+        value => bail!(
+            "invalid target profile: {value}; expected one of observe, suggest, balanced, active"
+        ),
+    }
+}
+
+fn autonomy_preset(profile: &str, key: &str) -> bool {
+    match (profile, key) {
+        (_, "can_create_workorders") => true,
+        (_, "can_dispatch_workers") => true,
+        ("observe", "can_propose_changes") => false,
+        ("suggest" | "balanced" | "active", "can_propose_changes") => true,
+        ("balanced" | "active", "can_edit_worktree") => true,
+        (_, "can_edit_worktree") => false,
+        ("balanced" | "active", "can_run_tests") => true,
+        (_, "can_run_tests") => false,
+        ("active", "can_refactor") => true,
+        (_, "can_refactor") => false,
+        (_, "can_change_dependencies") => false,
+        ("balanced" | "active", "can_integrate") => true,
+        (_, "can_integrate") => false,
+        (_, "can_push") => false,
+        (_, "can_deploy") => false,
+        (_, "can_publish") => false,
+        ("balanced" | "active", "can_edit_local_high_risk_paths") => true,
+        (_, "can_edit_local_high_risk_paths") => false,
+        _ => false,
+    }
+}
+
+pub fn autonomy_policy(profile: &str) -> Result<Value> {
+    let profile = normalize_target_profile(profile)?;
+    Ok(json!({
+        "profile": profile,
+        "preset_source": "target_profile",
+        "profile_is_preset_only": true,
+        "can_create_workorders": autonomy_preset(profile, "can_create_workorders"),
+        "can_dispatch_workers": autonomy_preset(profile, "can_dispatch_workers"),
+        "can_propose_changes": autonomy_preset(profile, "can_propose_changes"),
+        "can_edit_worktree": autonomy_preset(profile, "can_edit_worktree"),
+        "can_run_tests": autonomy_preset(profile, "can_run_tests"),
+        "can_refactor": autonomy_preset(profile, "can_refactor"),
+        "can_change_dependencies": autonomy_preset(profile, "can_change_dependencies"),
+        "can_integrate": autonomy_preset(profile, "can_integrate"),
+        "can_push": autonomy_preset(profile, "can_push"),
+        "can_deploy": autonomy_preset(profile, "can_deploy"),
+        "can_publish": autonomy_preset(profile, "can_publish"),
+        "can_edit_local_high_risk_paths": autonomy_preset(profile, "can_edit_local_high_risk_paths"),
+        "max_dispatches_per_heartbeat": 8,
+    }))
+}
+
+pub fn normalize_language_code(field: &str, value: &str) -> Result<String> {
+    let normalized = value.trim().replace('_', "-").to_ascii_lowercase();
+    if normalized.is_empty() {
+        bail!("{field} language code is empty");
+    }
+    let valid = normalized
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        && normalized
+            .split('-')
+            .all(|part| !part.is_empty() && part.len() <= 16);
+    if !valid {
+        bail!("{field} language code must be a compact BCP-47-like tag such as en, ja, or ja-jp");
+    }
+    Ok(normalized)
+}
+
+pub fn language_policy(
+    prompt_language: &str,
+    final_response_language: &str,
+    result_summary_language: &str,
+) -> Result<Value> {
+    Ok(json!({
+        "prompt_language": normalize_language_code("prompt_language", prompt_language)?,
+        "final_response_language": normalize_language_code("final_response_language", final_response_language)?,
+        "result_summary_language": normalize_language_code("result_summary_language", result_summary_language)?,
+        "purpose": "Keep operational prompts compact while controlling user-facing output language.",
+    }))
+}
+
+fn language_policy_text(
+    prompt_language: &str,
+    final_response_language: &str,
+    result_summary_language: &str,
+) -> Result<String> {
+    let policy = language_policy(
+        prompt_language,
+        final_response_language,
+        result_summary_language,
+    )?;
+    Ok([
+        "[language_policy]".to_owned(),
+        "# prompt_language controls generated operational prompts. Final reports and result summaries can stay user-facing.".to_owned(),
+        format!(
+            "prompt_language = {}",
+            toml_quote(
+                policy
+                    .get("prompt_language")
+                    .and_then(Value::as_str)
+                    .context("prompt language is missing")?
+            )
+        ),
+        format!(
+            "final_response_language = {}",
+            toml_quote(
+                policy
+                    .get("final_response_language")
+                    .and_then(Value::as_str)
+                    .context("final response language is missing")?
+            )
+        ),
+        format!(
+            "result_summary_language = {}",
+            toml_quote(
+                policy
+                    .get("result_summary_language")
+                    .and_then(Value::as_str)
+                    .context("result summary language is missing")?
+            )
+        ),
+    ]
+    .join("\n"))
+}
+
+fn autonomy_policy_text(profile: &str) -> Result<String> {
+    let policy = autonomy_policy(profile)?;
+    let bool_field = |key: &str| {
+        policy
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            .to_string()
+    };
+    let profile = policy
+        .get("profile")
+        .and_then(Value::as_str)
+        .context("autonomy profile is missing")?;
+    Ok([
+        "[autonomy]".to_owned(),
+        "# Generated from --profile. Edit explicit booleans here; do not rely on profile names as permissions.".to_owned(),
+        format!("profile = {}", toml_quote(profile)),
+        "preset_source = \"target_profile\"".to_owned(),
+        "profile_is_preset_only = true".to_owned(),
+        format!("can_create_workorders = {}", bool_field("can_create_workorders")),
+        format!("can_dispatch_workers = {}", bool_field("can_dispatch_workers")),
+        format!("can_propose_changes = {}", bool_field("can_propose_changes")),
+        format!("can_edit_worktree = {}", bool_field("can_edit_worktree")),
+        format!("can_run_tests = {}", bool_field("can_run_tests")),
+        format!("can_refactor = {}", bool_field("can_refactor")),
+        format!(
+            "can_change_dependencies = {}",
+            bool_field("can_change_dependencies")
+        ),
+        format!("can_integrate = {}", bool_field("can_integrate")),
+        format!("can_push = {}", bool_field("can_push")),
+        format!("can_deploy = {}", bool_field("can_deploy")),
+        format!("can_publish = {}", bool_field("can_publish")),
+        "# Local high-risk path edits are allowed for autonomous maintenance; external side effects stay approval-gated below.".to_owned(),
+        format!(
+            "can_edit_local_high_risk_paths = {}",
+            bool_field("can_edit_local_high_risk_paths")
+        ),
+        "max_dispatches_per_heartbeat = 8".to_owned(),
+    ]
+    .join("\n"))
+}
+
+fn discovery_policy_text() -> String {
+    [
+        "[discovery]".to_owned(),
+        "# Runtime discovery reads targets/<id>.scopes.toml first; shards are the fallback.".to_owned(),
+        "# Read-only discovery workorders may run in parallel against the shared target worktree.".to_owned(),
+        "allow_parallel_read_only = true".to_owned(),
+        "max_parallel_workorders = 8".to_owned(),
+        "max_new_workorders_per_heartbeat = 8".to_owned(),
+        "# Keep repeated heartbeats cheap: quiet scopes at the current HEAD are skipped until the target HEAD changes.".to_owned(),
+        "rescan_quiet_same_head = false".to_owned(),
+        "shards = [\"repository-map\", \"source-code\", \"tests-and-quality\", \"build-and-dependencies\", \"docs-and-onboarding\", \"ops-and-runtime\"]".to_owned(),
+    ]
+    .join("\n")
+}
+
+#[derive(Clone, Debug)]
+struct GeneratedScope {
+    id: String,
+    title: String,
+    kind: String,
+    paths: Vec<String>,
+    tests: Vec<String>,
+    risk: String,
+    thread_reuse: String,
+    scan_policy: String,
+    enabled: bool,
+}
+
+impl GeneratedScope {
+    fn discovery(id: &str, title: &str, paths: &[&str], tests: &[&str], risk: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            kind: "repo_discovery".to_owned(),
+            paths: paths.iter().map(|value| (*value).to_owned()).collect(),
+            tests: tests.iter().map(|value| (*value).to_owned()).collect(),
+            risk: risk.to_owned(),
+            thread_reuse: "per_scope".to_owned(),
+            scan_policy: "diff_or_periodic".to_owned(),
+            enabled: true,
+        }
+    }
+}
+
+fn target_scopes_path(workspace: &Path, target_id: &str) -> PathBuf {
+    workspace
+        .join("targets")
+        .join(format!("{target_id}.scopes.toml"))
+}
+
+fn path_exists(repo: &Path, rel: &str) -> bool {
+    repo.join(rel).exists()
+}
+
+fn push_scope(
+    scopes: &mut Vec<GeneratedScope>,
+    seen: &mut BTreeSet<String>,
+    scope: GeneratedScope,
+) {
+    if seen.insert(scope.id.clone()) {
+        scopes.push(scope);
+    }
+}
+
+fn generate_target_scopes(repo: &Path) -> Vec<GeneratedScope> {
+    let mut scopes = Vec::new();
+    let mut seen = BTreeSet::new();
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "repository-map",
+            "Map repository structure and automation opportunities",
+            &["**"],
+            &[],
+            "low",
+        ),
+    );
+
+    let route2048_like = path_exists(repo, "client")
+        || path_exists(repo, "container/main")
+        || path_exists(repo, "container/payments")
+        || path_exists(repo, "container/session-orchestrator")
+        || path_exists(repo, "deploy/envs");
+    if route2048_like {
+        if path_exists(repo, "client") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:client-app",
+                    "Inspect client app, shared UI, public pages, and native shell",
+                    &[
+                        "client/src/**",
+                        "client/src-tauri/**",
+                        "client/package.json",
+                        "client/next.config.*",
+                    ],
+                    &["client/src/**/*.test.*", "client/src/**/*.spec.*"],
+                    "medium",
+                ),
+            );
+        }
+        if path_exists(repo, "container/main") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:main-api",
+                    "Inspect main API service and shared API helpers",
+                    &["container/main/**", "container/shared/**"],
+                    &["container/main/**/tests/**", "container/main/**/*test*.py"],
+                    "medium",
+                ),
+            );
+        }
+        if path_exists(repo, "container/main/api/v1/app/src/artifacts")
+            || path_exists(repo, "container/main/api/v1/app/src/chat")
+        {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:main-runtime-flows",
+                    "Inspect main API artifact, chat, worker, and runtime-facing flows",
+                    &[
+                        "container/main/api/v1/app/src/artifacts/**",
+                        "container/main/api/v1/app/src/chat/**",
+                        "container/main/api/v1/app/src/workers/**",
+                        "container/main/api/v1/app/src/mcp/**",
+                    ],
+                    &["container/main/**/tests/**"],
+                    "medium",
+                ),
+            );
+        }
+        if path_exists(repo, "container/payments") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:payments",
+                    "Inspect payments service boundaries without changing billing behavior",
+                    &["container/payments/**"],
+                    &[
+                        "container/payments/**/tests/**",
+                        "container/payments/**/*test*.py",
+                    ],
+                    "high",
+                ),
+            );
+        }
+        if path_exists(repo, "container/session-orchestrator") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:session-orchestrator",
+                    "Inspect session orchestration service and runtime launch contract",
+                    &["container/session-orchestrator/**"],
+                    &["container/session-orchestrator/**/tests/**"],
+                    "medium",
+                ),
+            );
+        }
+        if path_exists(repo, "container/session-runtime") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "source:session-runtime",
+                    "Inspect session runtime image and in-session API behavior",
+                    &["container/session-runtime/**"],
+                    &["container/session-runtime/**/tests/**"],
+                    "medium",
+                ),
+            );
+        }
+        if path_exists(repo, "deploy") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "ops:deploy-manifests",
+                    "Inspect deploy manifests, operator docs, and environment contracts",
+                    &["deploy/**", ".github/workflows/**"],
+                    &["deploy/**/*.test.*"],
+                    "high",
+                ),
+            );
+        }
+        if path_exists(repo, "tests/coverage-map.yaml") || path_exists(repo, "tests") {
+            push_scope(
+                &mut scopes,
+                &mut seen,
+                GeneratedScope::discovery(
+                    "tests:coverage-gate",
+                    "Inspect coverage gate, test mapping, and changed-path validation",
+                    &["tests/**", "scripts/**"],
+                    &["tests/**"],
+                    "medium",
+                ),
+            );
+        }
+    }
+
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "source-code",
+            "Inspect general source code outside more specific scopes",
+            &[
+                "src/**",
+                "lib/**",
+                "crates/**",
+                "packages/**",
+                "apps/**",
+                "services/**",
+            ],
+            &["tests/**", "**/*test*", "**/*spec*"],
+            "medium",
+        ),
+    );
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "tests-and-quality",
+            "Inspect tests, quality gates, CI, and static analysis",
+            &[
+                "tests/**",
+                "test/**",
+                "spec/**",
+                ".github/workflows/**",
+                "coverage/**",
+            ],
+            &["tests/**", "test/**", "spec/**"],
+            "medium",
+        ),
+    );
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "build-and-dependencies",
+            "Inspect build manifests, dependency declarations, and release packaging",
+            &[
+                "Cargo.toml",
+                "Cargo.lock",
+                "package.json",
+                "pnpm-lock.yaml",
+                "pnpm-workspace.yaml",
+                "pyproject.toml",
+                "requirements*.txt",
+                "Makefile",
+            ],
+            &[],
+            "medium",
+        ),
+    );
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "docs-and-onboarding",
+            "Inspect documentation, setup paths, and agent instructions",
+            &["README*", "docs/**", "AGENTS.md", ".codex/**", "skills/**"],
+            &[],
+            "low",
+        ),
+    );
+    push_scope(
+        &mut scopes,
+        &mut seen,
+        GeneratedScope::discovery(
+            "ops-and-runtime",
+            "Inspect runtime operations, scripts, containers, and local tooling",
+            &[
+                "deploy/**",
+                "ops/**",
+                "scripts/**",
+                "Dockerfile",
+                "docker-compose*.yml",
+                ".github/**",
+            ],
+            &[],
+            "medium",
+        ),
+    );
+    scopes
+}
+
+fn toml_vec_string_array(values: &[String]) -> String {
+    let quoted: Vec<String> = values.iter().map(|value| toml_quote(value)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn target_scopes_text(target_id: &str, repo_path: &Path, generated_at: &str) -> String {
+    let mut lines = vec![
+        "version = 1".to_owned(),
+        format!("target_id = {}", toml_quote(target_id)),
+        format!("generated_at = {}", toml_quote(generated_at)),
+        "mode = \"auto_generated_editable\"".to_owned(),
+        format!("repo_path = {}", toml_quote(&display_path(repo_path))),
+        String::new(),
+        "# Edit this file to add, disable, rename, or narrow discovery scopes.".to_owned(),
+        "# Each enabled scope gets stable per-scope worker thread reuse.".to_owned(),
+    ];
+    for scope in generate_target_scopes(repo_path) {
+        lines.push(String::new());
+        lines.push("[[scopes]]".to_owned());
+        lines.push(format!("id = {}", toml_quote(&scope.id)));
+        lines.push(format!("title = {}", toml_quote(&scope.title)));
+        lines.push(format!("kind = {}", toml_quote(&scope.kind)));
+        lines.push(format!("paths = {}", toml_vec_string_array(&scope.paths)));
+        lines.push(format!("tests = {}", toml_vec_string_array(&scope.tests)));
+        lines.push(format!("risk = {}", toml_quote(&scope.risk)));
+        lines.push(format!(
+            "thread_reuse = {}",
+            toml_quote(&scope.thread_reuse)
+        ));
+        lines.push(format!("scan_policy = {}", toml_quote(&scope.scan_policy)));
+        lines.push(format!("enabled = {}", scope.enabled));
+    }
+    lines.join("\n")
+}
+
+pub fn ensure_target_scope_registry(conn: &Connection, target_id: &str) -> Result<Value> {
+    let (repo_path, workspace_path): (String, String) = conn
+        .query_row(
+            "SELECT targets.repo_path, workspaces.path
+             FROM targets
+             JOIN workspaces ON workspaces.id = targets.workspace_id
+             WHERE targets.id = ?1",
+            params![target_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("target is not registered: {target_id}"))?;
+    let repo = PathBuf::from(repo_path);
+    let scope_registry_path = target_scopes_path(Path::new(&workspace_path), target_id);
+    if scope_registry_path.exists() {
+        return Ok(json!({
+            "status": "present",
+            "target_id": target_id,
+            "path": display_path(&scope_registry_path),
+        }));
+    }
+    let now = now_iso();
+    fs::create_dir_all(
+        scope_registry_path
+            .parent()
+            .context("target scopes path has no parent")?,
+    )?;
+    fs::write(
+        &scope_registry_path,
+        target_scopes_text(target_id, &repo, &now),
+    )
+    .with_context(|| {
+        format!(
+            "failed to write target scope registry {}",
+            display_path(&scope_registry_path)
+        )
+    })?;
+    write_event(
+        conn,
+        "target_scope_registry_created",
+        Some(target_id),
+        None,
+        &json!({"path": display_path(&scope_registry_path)}),
+    )?;
+    Ok(json!({
+        "status": "created",
+        "target_id": target_id,
+        "path": display_path(&scope_registry_path),
+    }))
+}
+
+fn approval_policy_text() -> String {
+    [
+        "[approval_policy]".to_owned(),
+        "# High-risk path names are context labels, not a blanket local-edit ban.".to_owned(),
+        "requires_user_for_high_risk_external_side_effects = true".to_owned(),
+        "requires_user_for_dependency_changes = true".to_owned(),
+        "requires_user_for_auth_payments_security = true".to_owned(),
+        "requires_user_for_db_schema_changes = true".to_owned(),
+        "requires_user_for_destructive_commands = true".to_owned(),
+        "requires_user_for_network_provider_state = true".to_owned(),
+        "requires_user_for_deploy_push_publish = true".to_owned(),
+        String::new(),
+        "[release_policy]".to_owned(),
+        "# Release work is domain policy, not a target autonomy profile.".to_owned(),
+        "enabled = false".to_owned(),
+        "requires_user_confirmation = true".to_owned(),
+        "push_policy = \"never\"".to_owned(),
+        "deploy_policy = \"never\"".to_owned(),
+        "publish_policy = \"never\"".to_owned(),
+    ]
+    .join("\n")
 }
 
 fn workspace_config_path(workspace: &Path) -> PathBuf {
@@ -158,6 +747,288 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
     if !value.is_empty() && !values.iter().any(|existing| existing == value) {
         values.push(value.to_owned());
     }
+}
+
+fn resolve_codex_home() -> Result<PathBuf> {
+    if let Some(raw) = env::var_os("CODEX_HOME") {
+        if raw.is_empty() {
+            bail!("CODEX_HOME is set but empty");
+        }
+        return Ok(PathBuf::from(raw));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join(".codex"));
+    }
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        return Ok(PathBuf::from(profile).join(".codex"));
+    }
+    bail!("CODEX_HOME, HOME, or USERPROFILE is required to resolve Codex automations")
+}
+
+fn normalize_status(value: &str) -> String {
+    value.trim().to_ascii_uppercase()
+}
+
+fn automation_file_path(automation_id: &str) -> Result<PathBuf> {
+    Ok(resolve_codex_home()?
+        .join("automations")
+        .join(automation_id)
+        .join("automation.toml"))
+}
+
+fn automations_root() -> Result<PathBuf> {
+    Ok(resolve_codex_home()?.join("automations"))
+}
+
+fn automation_file_status(automation_id: &str) -> Value {
+    let path = match automation_file_path(automation_id) {
+        Ok(path) => path,
+        Err(error) => {
+            return json!({
+                "status": "unavailable",
+                "exists": false,
+                "reason": error.to_string(),
+            })
+        }
+    };
+    if !path.exists() {
+        return json!({
+            "status": "missing",
+            "exists": false,
+            "path": display_path(&path),
+        });
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            return json!({
+                "status": "unreadable",
+                "exists": true,
+                "path": display_path(&path),
+                "reason": error.to_string(),
+            })
+        }
+    };
+    let parsed = match text.parse::<toml::Value>() {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json!({
+                "status": "invalid",
+                "exists": true,
+                "path": display_path(&path),
+                "reason": error.to_string(),
+            })
+        }
+    };
+    json!({
+        "status": parsed.get("status").and_then(toml::Value::as_str),
+        "exists": true,
+        "path": display_path(&path),
+        "id": parsed.get("id").and_then(toml::Value::as_str),
+        "kind": parsed.get("kind").and_then(toml::Value::as_str),
+        "name": parsed.get("name").and_then(toml::Value::as_str),
+        "target_thread_id": parsed.get("target_thread_id").and_then(toml::Value::as_str),
+        "rrule": parsed.get("rrule").and_then(toml::Value::as_str),
+        "updated_at": parsed.get("updated_at").and_then(toml::Value::as_integer),
+    })
+}
+
+fn supervisor_target_json(entry: &SupervisorTargetState) -> Value {
+    let automation_file = automation_file_status(&entry.heartbeat_automation_id);
+    let automation_exists = automation_file
+        .get("exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let automation_status = automation_exists
+        .then(|| automation_file.get("status").and_then(Value::as_str))
+        .flatten();
+    let automation_thread_id = automation_exists
+        .then(|| {
+            automation_file
+                .get("target_thread_id")
+                .and_then(Value::as_str)
+        })
+        .flatten();
+    let recorded_status_stale = automation_status
+        .map(|status| normalize_status(status) != normalize_status(&entry.status))
+        .unwrap_or(false);
+    let target_thread_mismatch = automation_thread_id
+        .map(|thread_id| thread_id != entry.control_plane_thread_id)
+        .unwrap_or(false);
+    let status_source = if automation_status.is_some() {
+        "automation_file"
+    } else {
+        "recorded_state"
+    };
+    json!({
+        "target_id": entry.target_id,
+        "control_plane_thread_id": entry.control_plane_thread_id,
+        "heartbeat_automation_id": entry.heartbeat_automation_id,
+        "generation": entry.generation,
+        "status": automation_status.unwrap_or(&entry.status),
+        "status_source": status_source,
+        "recorded_status": entry.status,
+        "recorded_status_stale": recorded_status_stale,
+        "status_mismatch": false,
+        "target_thread_mismatch": target_thread_mismatch,
+        "automation_file": automation_file,
+        "source": entry.source,
+        "installed_at": entry.installed_at,
+        "updated_at": entry.updated_at,
+        "retired_thread_ids": entry.retired_thread_ids,
+        "retired_automation_ids": entry.retired_automation_ids,
+    })
+}
+
+pub fn supervisor_automations(workspace: &Path, target_id: Option<&str>) -> Result<Value> {
+    let workspace = workspace.expand_home()?;
+    let workspace_id = workspace_id_from_config(&workspace)?;
+    let workspace_text = display_path(&workspace);
+    let state = read_supervisor_state(&workspace)?;
+    let root = automations_root()?;
+    let installed = target_id.and_then(|requested| {
+        state
+            .targets
+            .iter()
+            .find(|entry| entry.target_id == requested)
+    });
+    let mut automations = Vec::new();
+    if root.is_dir() {
+        for entry in fs::read_dir(&root).with_context(|| {
+            format!(
+                "failed to read automations directory {}",
+                display_path(&root)
+            )
+        })? {
+            let entry = entry?;
+            let path = entry.path().join("automation.toml");
+            if !path.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", display_path(&path)))?;
+            let parsed: toml::Value = match text.parse() {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    automations.push(json!({
+                        "status": "invalid",
+                        "path": display_path(&path),
+                        "reason": error.to_string(),
+                    }));
+                    continue;
+                }
+            };
+            let id = parsed
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let name = parsed
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let prompt = parsed
+                .get("prompt")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let status = parsed
+                .get("status")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let target_thread_id = parsed
+                .get("target_thread_id")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let codex_automation_match = id.contains("codex-automation")
+                || name.contains("codex-automation")
+                || prompt.contains("codex-automation");
+            let target_match = target_id
+                .map(|requested| {
+                    id.contains(requested) || name.contains(requested) || prompt.contains(requested)
+                })
+                .unwrap_or(true);
+            let workspace_match = prompt.contains(&workspace_text);
+            let recorded_match = installed
+                .map(|entry| entry.heartbeat_automation_id == id)
+                .unwrap_or(false);
+            if !recorded_match && !(codex_automation_match && (target_match || workspace_match)) {
+                continue;
+            }
+            let relationship = if let Some(entry) = installed {
+                if entry.heartbeat_automation_id == id
+                    && entry.control_plane_thread_id == target_thread_id
+                {
+                    "current"
+                } else if entry.heartbeat_automation_id == id {
+                    "recorded_mismatch"
+                } else {
+                    "stale_matching"
+                }
+            } else {
+                "matching"
+            };
+            automations.push(json!({
+                "id": id,
+                "kind": parsed.get("kind").and_then(toml::Value::as_str),
+                "name": name,
+                "status": status,
+                "normalized_status": normalize_status(status),
+                "target_thread_id": target_thread_id,
+                "rrule": parsed.get("rrule").and_then(toml::Value::as_str),
+                "updated_at": parsed.get("updated_at").and_then(toml::Value::as_integer),
+                "path": display_path(&path),
+                "relationship": relationship,
+                "matches": {
+                    "codex_automation": codex_automation_match,
+                    "target_id": target_match,
+                    "control_workspace": workspace_match,
+                    "recorded_supervisor": recorded_match,
+                },
+            }));
+        }
+    }
+    automations.sort_by(|left, right| {
+        left.get("relationship")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(
+                right
+                    .get("relationship")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .then(
+                left.get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(right.get("id").and_then(Value::as_str).unwrap_or("")),
+            )
+    });
+    let matching_count = automations.len();
+    let stale_count = automations
+        .iter()
+        .filter(|item| item.get("relationship").and_then(Value::as_str) == Some("stale_matching"))
+        .count();
+    let paused_matching_count = automations
+        .iter()
+        .filter(|item| item.get("normalized_status").and_then(Value::as_str) == Some("PAUSED"))
+        .count();
+    Ok(json!({
+        "status": "ok",
+        "workspace_id": workspace_id,
+        "workspace": workspace_text,
+        "target_id": target_id,
+        "automations_root": display_path(&root),
+        "matching_count": matching_count,
+        "stale_count": stale_count,
+        "paused_matching_count": paused_matching_count,
+        "recommended_heartbeat_status": if paused_matching_count > 0 { "PAUSED" } else { "ACTIVE" },
+        "recommendation_reason": if paused_matching_count > 0 {
+            "matching_paused_automation_exists"
+        } else {
+            "fresh_or_active_setup"
+        },
+        "automations": automations,
+    }))
 }
 
 fn workspace_id_from_config(workspace: &Path) -> Result<String> {
@@ -299,13 +1170,17 @@ fn high_risk_path_patterns() -> Vec<&'static str> {
     ]
 }
 
-pub fn integration_policy_discovery(repo_path: &Path) -> Value {
+pub fn integration_policy_discovery(repo_path: &Path, profile: &str) -> Value {
+    let profile = normalize_target_profile(profile).unwrap_or("balanced");
+    let autonomous_integration = matches!(profile, "balanced" | "active");
     let current_branch = run_git(repo_path, &["branch", "--show-current"]).unwrap_or_default();
     let origin_head = remote_default_branch(repo_path);
     let upstream = remote_tracking_branch(repo_path);
     let head = run_git(repo_path, &["rev-parse", "HEAD"]).ok();
     let status_text =
         run_git(repo_path, &["status", "--porcelain=v1"]).unwrap_or_else(|_| String::new());
+    let dirty = !status_text.trim().is_empty();
+    let dirty_requires_user_confirmation = false;
     let canonical_branch = if !current_branch.trim().is_empty() {
         current_branch.clone()
     } else {
@@ -325,18 +1200,30 @@ pub fn integration_policy_discovery(repo_path: &Path) -> Value {
             "origin_head": origin_head,
             "upstream": upstream,
             "head": head,
-            "dirty": !status_text.trim().is_empty(),
+            "dirty": dirty,
         },
         "policy": {
-            "auto_merge": false,
+            "auto_merge": autonomous_integration,
             "auto_commit": true,
             "mode": "fast_forward_only",
             "canonical_branch": canonical_branch,
             "canonical_branch_source": canonical_branch_source,
-            "canonical_dirty_policy": "block",
+            "canonical_dirty_policy": if autonomous_integration { "checkpoint" } else { "block" },
+            "canonical_auto_commit": autonomous_integration,
+            "canonical_checkpoint_include_untracked": true,
             "worker_base": "canonical_head",
+            "worktree_sync": if autonomous_integration { "rebase_onto_canonical" } else { "none" },
+            "post_integrate_worktree_sync": autonomous_integration,
             "push_policy": "never",
-            "requires_user_confirmation": true,
+            "requires_user_confirmation": !autonomous_integration,
+            "dirty_requires_user_confirmation": dirty_requires_user_confirmation,
+            "canonical_checkpoint_mode": "classify_and_commit",
+            "canonical_checkpoint_unknown_policy": "commit_misc",
+            "canonical_checkpoint_high_risk_policy": "commit_separately",
+            "canonical_checkpoint_secret_policy": "needs_user",
+            "canonical_checkpoint_large_file_policy": "needs_user",
+            "canonical_checkpoint_max_file_bytes": 10_485_760,
+            "canonical_checkpoint_max_files_per_commit": 50,
             "required_tests": [],
             "high_risk_path_patterns": high_risk_path_patterns(),
         },
@@ -344,10 +1231,38 @@ pub fn integration_policy_discovery(repo_path: &Path) -> Value {
     })
 }
 
-fn integration_policy_text(repo_path: &Path) -> String {
-    let discovery = integration_policy_discovery(repo_path);
+fn integration_policy_text(repo_path: &Path, profile: &str) -> String {
+    let discovery = integration_policy_discovery(repo_path, profile);
     let policy = discovery.get("policy").unwrap_or(&Value::Null);
     let git = discovery.get("git").unwrap_or(&Value::Null);
+    let auto_merge = policy
+        .get("auto_merge")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let canonical_dirty_policy = policy
+        .get("canonical_dirty_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("block");
+    let canonical_auto_commit = policy
+        .get("canonical_auto_commit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let canonical_checkpoint_include_untracked = policy
+        .get("canonical_checkpoint_include_untracked")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let worktree_sync = policy
+        .get("worktree_sync")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let post_integrate_worktree_sync = policy
+        .get("post_integrate_worktree_sync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requires_user_confirmation = policy
+        .get("requires_user_confirmation")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let canonical_branch = policy
         .get("canonical_branch")
         .and_then(Value::as_str)
@@ -364,22 +1279,86 @@ fn integration_policy_text(repo_path: &Path) -> String {
     let upstream = git.get("upstream").and_then(Value::as_str).unwrap_or("");
     let head = git.get("head").and_then(Value::as_str).unwrap_or("");
     let dirty = git.get("dirty").and_then(Value::as_bool).unwrap_or(false);
+    let dirty_requires_user_confirmation = policy
+        .get("dirty_requires_user_confirmation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let canonical_checkpoint_mode = policy
+        .get("canonical_checkpoint_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("classify_and_commit");
+    let canonical_checkpoint_unknown_policy = policy
+        .get("canonical_checkpoint_unknown_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("commit_misc");
+    let canonical_checkpoint_high_risk_policy = policy
+        .get("canonical_checkpoint_high_risk_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("commit_separately");
+    let canonical_checkpoint_secret_policy = policy
+        .get("canonical_checkpoint_secret_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("needs_user");
+    let canonical_checkpoint_large_file_policy = policy
+        .get("canonical_checkpoint_large_file_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("needs_user");
+    let canonical_checkpoint_max_file_bytes = policy
+        .get("canonical_checkpoint_max_file_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(10_485_760);
+    let canonical_checkpoint_max_files_per_commit = policy
+        .get("canonical_checkpoint_max_files_per_commit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50);
     [
         "[integration_policy]".to_owned(),
-        "# Generated during target setup. Confirm these values before enabling auto_merge."
+        "# Generated during target setup. Balanced/active profiles enable local autonomous integration. Local commits are reversible; push, deploy, publish, and provider changes remain separately gated."
             .to_owned(),
-        "auto_merge = false".to_owned(),
+        format!("auto_merge = {auto_merge}"),
         "auto_commit = true".to_owned(),
         "mode = \"fast_forward_only\"".to_owned(),
         format!("canonical_branch = {}", toml_quote(canonical_branch)),
         format!(
             "canonical_branch_source = {}",
-            toml_quote(canonical_branch_source)
+                toml_quote(canonical_branch_source)
         ),
-        "canonical_dirty_policy = \"block\"".to_owned(),
+        format!(
+            "canonical_dirty_policy = {}",
+            toml_quote(canonical_dirty_policy)
+        ),
+        format!("canonical_auto_commit = {canonical_auto_commit}"),
+        format!(
+            "canonical_checkpoint_include_untracked = {canonical_checkpoint_include_untracked}"
+        ),
         "worker_base = \"canonical_head\"".to_owned(),
+        format!("worktree_sync = {}", toml_quote(worktree_sync)),
+        format!("post_integrate_worktree_sync = {post_integrate_worktree_sync}"),
         "push_policy = \"never\"".to_owned(),
-        "requires_user_confirmation = true".to_owned(),
+        format!("requires_user_confirmation = {requires_user_confirmation}"),
+        format!("dirty_requires_user_confirmation = {dirty_requires_user_confirmation}"),
+        format!(
+            "canonical_checkpoint_mode = {}",
+            toml_quote(canonical_checkpoint_mode)
+        ),
+        format!(
+            "canonical_checkpoint_unknown_policy = {}",
+            toml_quote(canonical_checkpoint_unknown_policy)
+        ),
+        format!(
+            "canonical_checkpoint_high_risk_policy = {}",
+            toml_quote(canonical_checkpoint_high_risk_policy)
+        ),
+        format!(
+            "canonical_checkpoint_secret_policy = {}",
+            toml_quote(canonical_checkpoint_secret_policy)
+        ),
+        format!(
+            "canonical_checkpoint_large_file_policy = {}",
+            toml_quote(canonical_checkpoint_large_file_policy)
+        ),
+        format!("canonical_checkpoint_max_file_bytes = {canonical_checkpoint_max_file_bytes}"),
+        format!("canonical_checkpoint_max_files_per_commit = {canonical_checkpoint_max_files_per_commit}"),
         "required_tests = []".to_owned(),
         format!(
             "high_risk_path_patterns = {}",
@@ -688,20 +1667,7 @@ pub fn supervisor_status(workspace: &Path, target_id: Option<&str>) -> Result<Va
                 .map(|requested| requested == entry.target_id)
                 .unwrap_or(true)
         })
-        .map(|entry| {
-            json!({
-                "target_id": entry.target_id,
-                "control_plane_thread_id": entry.control_plane_thread_id,
-                "heartbeat_automation_id": entry.heartbeat_automation_id,
-                "generation": entry.generation,
-                "status": entry.status,
-                "source": entry.source,
-                "installed_at": entry.installed_at,
-                "updated_at": entry.updated_at,
-                "retired_thread_ids": entry.retired_thread_ids,
-                "retired_automation_ids": entry.retired_automation_ids,
-            })
-        })
+        .map(supervisor_target_json)
         .collect();
     Ok(json!({
         "status": "ok",
@@ -712,6 +1678,91 @@ pub fn supervisor_status(workspace: &Path, target_id: Option<&str>) -> Result<Va
         "version": state.version,
         "updated_at": state.updated_at,
         "targets": targets,
+    }))
+}
+
+pub fn sync_supervisor_status(workspace: &Path, target_id: &str) -> Result<Value> {
+    validate_target_id(target_id)?;
+    let workspace = workspace.expand_home()?;
+    let workspace_id = workspace_id_from_config(&workspace)?;
+    let mut state = read_supervisor_state(&workspace)?;
+    let now = now_iso();
+    let Some(entry) = state
+        .targets
+        .iter_mut()
+        .find(|entry| entry.target_id == target_id)
+    else {
+        bail!("supervisor target is not installed: {target_id}");
+    };
+    let automation_file = automation_file_status(&entry.heartbeat_automation_id);
+    if !automation_file
+        .get("exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(json!({
+            "status": "blocked",
+            "reason": "heartbeat_automation_file_missing",
+            "workspace_id": workspace_id,
+            "target_id": target_id,
+            "automation_file": automation_file,
+            "supervisor": supervisor_status(&workspace, Some(target_id))?,
+        }));
+    }
+    let Some(actual_status) = automation_file
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(json!({
+            "status": "blocked",
+            "reason": "heartbeat_automation_status_missing",
+            "workspace_id": workspace_id,
+            "target_id": target_id,
+            "automation_file": automation_file,
+            "supervisor": supervisor_status(&workspace, Some(target_id))?,
+        }));
+    };
+    let Some(target_thread_id) = automation_file
+        .get("target_thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(json!({
+            "status": "blocked",
+            "reason": "heartbeat_automation_target_thread_missing",
+            "workspace_id": workspace_id,
+            "target_id": target_id,
+            "automation_file": automation_file,
+            "supervisor": supervisor_status(&workspace, Some(target_id))?,
+        }));
+    };
+    if target_thread_id != entry.control_plane_thread_id {
+        return Ok(json!({
+            "status": "blocked",
+            "reason": "heartbeat_automation_targets_different_thread",
+            "workspace_id": workspace_id,
+            "target_id": target_id,
+            "recorded_control_plane_thread_id": entry.control_plane_thread_id,
+            "automation_target_thread_id": target_thread_id,
+            "automation_file": automation_file,
+            "supervisor": supervisor_status(&workspace, Some(target_id))?,
+        }));
+    }
+    let previous_status = entry.status.clone();
+    let changed = normalize_status(&previous_status) != normalize_status(&actual_status);
+    entry.status = actual_status.clone();
+    entry.updated_at = now.clone();
+    state.updated_at = now;
+    write_supervisor_state(&workspace, &state)?;
+    Ok(json!({
+        "status": if changed { "synced" } else { "unchanged" },
+        "workspace_id": workspace_id,
+        "target_id": target_id,
+        "previous_status": previous_status,
+        "actual_status": actual_status,
+        "automation_file": automation_file,
+        "supervisor": supervisor_status(&workspace, Some(target_id))?,
     }))
 }
 
@@ -791,8 +1842,12 @@ fn target_config_text(
     workspace_id: &str,
     profile: &str,
     worktree_path: &Path,
+    prompt_language: &str,
+    final_response_language: &str,
+    result_summary_language: &str,
 ) -> Result<String> {
     let dirs = ensure_app_dirs()?;
+    let profile = normalize_target_profile(profile)?;
     Ok([
         "version = 1".to_owned(),
         String::new(),
@@ -806,8 +1861,10 @@ fn target_config_text(
         ),
         format!("profile = {}", toml_quote(profile)),
         "custom_instructions = \"\"\"".to_owned(),
-        "Follow the target repository AGENTS.md files from the shared worktree.".to_owned(),
-        "Use the shared worktree path for reading and edits; do not edit repo_path directly.".to_owned(),
+        "Follow the target repository AGENTS.md files from the assigned worker working directory."
+            .to_owned(),
+        "Use the runner package working_directory for reading and edits; do not edit repo_path directly."
+            .to_owned(),
         "Keep work scoped to the active workorder.".to_owned(),
         "Record completion through `codex-automation result submit`; do not edit app-state by hand.".to_owned(),
         "\"\"\"".to_owned(),
@@ -818,7 +1875,19 @@ fn target_config_text(
         format!("logs = {}", toml_quote(&display_path(&dirs.logs))),
         format!("artifacts = {}", toml_quote(&display_path(&dirs.artifacts))),
         String::new(),
-        integration_policy_text(repo_path),
+        language_policy_text(
+            prompt_language,
+            final_response_language,
+            result_summary_language,
+        )?,
+        String::new(),
+        autonomy_policy_text(profile)?,
+        String::new(),
+        discovery_policy_text(),
+        String::new(),
+        approval_policy_text(),
+        String::new(),
+        integration_policy_text(repo_path, profile),
     ]
     .join("\n"))
 }
@@ -828,8 +1897,17 @@ pub fn add_target(
     target_id: &str,
     repo_path: &Path,
     profile: &str,
+    prompt_language: &str,
+    final_response_language: &str,
+    result_summary_language: &str,
 ) -> Result<Value> {
     validate_target_id(target_id)?;
+    let profile = normalize_target_profile(profile)?;
+    let language = language_policy(
+        prompt_language,
+        final_response_language,
+        result_summary_language,
+    )?;
     let repo = repo_path.expand_home()?;
     if !repo.is_dir() {
         bail!("target repo does not exist: {}", display_path(repo_path));
@@ -838,6 +1916,7 @@ pub fn add_target(
     ensure_app_dirs()?;
     let worktree_path = workspace.join("worktrees").join(target_id);
     let target_config_path = workspace.join("targets").join(format!("{target_id}.toml"));
+    let scope_registry_path = target_scopes_path(&workspace, target_id);
     let now = now_iso();
     let conn = connect()?;
     let workspace_id = ensure_workspace_registered(&conn, &workspace)?;
@@ -875,18 +1954,62 @@ pub fn add_target(
     )?;
     fs::write(
         &target_config_path,
-        target_config_text(target_id, &repo, &workspace_id, profile, &worktree_path)?,
+        target_config_text(
+            target_id,
+            &repo,
+            &workspace_id,
+            profile,
+            &worktree_path,
+            language
+                .get("prompt_language")
+                .and_then(Value::as_str)
+                .context("prompt language is missing")?,
+            language
+                .get("final_response_language")
+                .and_then(Value::as_str)
+                .context("final response language is missing")?,
+            language
+                .get("result_summary_language")
+                .and_then(Value::as_str)
+                .context("result summary language is missing")?,
+        )?,
     )?;
-    let integration = integration_policy_discovery(&repo);
+    let scope_registry_action = if scope_registry_path.exists() {
+        "preserved"
+    } else {
+        fs::create_dir_all(
+            scope_registry_path
+                .parent()
+                .context("target scopes path has no parent")?,
+        )?;
+        fs::write(
+            &scope_registry_path,
+            target_scopes_text(target_id, &repo, &now),
+        )
+        .with_context(|| {
+            format!(
+                "failed to write target scope registry {}",
+                display_path(&scope_registry_path)
+            )
+        })?;
+        "created"
+    };
+    let integration = integration_policy_discovery(&repo, profile);
     Ok(json!({
         "status": "registered",
         "target_id": target_id,
         "workspace": display_path(&workspace),
         "repo_path": display_path(&repo),
         "target_config_path": display_path(&target_config_path),
+        "scope_registry": {
+            "status": scope_registry_action,
+            "path": display_path(&scope_registry_path),
+        },
         "worktree_path": display_path(&worktree_path),
         "runtime_state_location": "app_state",
         "worktree_location": "control_workspace",
+        "language_policy": language,
+        "autonomy": autonomy_policy(profile)?,
         "integration": integration,
     }))
 }
@@ -974,6 +2097,44 @@ pub fn target_status(target_id: &str) -> Result<Value> {
         params![target_id],
         |row| row.get(0),
     )?;
+    let workspace_path: String = conn.query_row(
+        "SELECT workspaces.path
+         FROM targets
+         JOIN workspaces ON workspaces.id = targets.workspace_id
+         WHERE targets.id = ?1",
+        params![target_id],
+        |row| row.get(0),
+    )?;
+    let scope_registry_path = target_scopes_path(Path::new(&workspace_path), target_id);
+    let mut scope_statement = conn.prepare(
+        "SELECT scope_id, status, last_scan_head, last_scan_at, last_result_id,
+                last_workorder_id, no_findings_streak, finding_count, total_runs,
+                last_summary, suggested_action, updated_at
+         FROM scope_states
+         WHERE target_id = ?1
+         ORDER BY scope_id",
+    )?;
+    let scope_rows = scope_statement.query_map(params![target_id], |row| {
+        Ok(json!({
+            "scope_id": row.get::<_, String>(0)?,
+            "status": row.get::<_, String>(1)?,
+            "last_scan_head": row.get::<_, Option<String>>(2)?,
+            "last_scan_at": row.get::<_, Option<String>>(3)?,
+            "last_result_id": row.get::<_, Option<i64>>(4)?,
+            "last_workorder_id": row.get::<_, Option<String>>(5)?,
+            "no_findings_streak": row.get::<_, i64>(6)?,
+            "finding_count": row.get::<_, i64>(7)?,
+            "total_runs": row.get::<_, i64>(8)?,
+            "last_summary": row.get::<_, Option<String>>(9)?,
+            "suggested_action": row.get::<_, Option<String>>(10)?,
+            "updated_at": row.get::<_, String>(11)?,
+        }))
+    })?;
+    let mut scope_states = Vec::new();
+    for row in scope_rows {
+        scope_states.push(row?);
+    }
+    let scope_state_count = scope_states.len();
     let object = payload
         .as_object_mut()
         .context("target payload is not an object")?;
@@ -981,6 +2142,15 @@ pub fn target_status(target_id: &str) -> Result<Value> {
     object.insert("target_id".to_owned(), json!(target_id));
     object.insert("result_count".to_owned(), json!(result_count));
     object.insert("workorder_count".to_owned(), json!(workorder_count));
+    object.insert(
+        "scope_registry".to_owned(),
+        json!({
+            "path": display_path(&scope_registry_path),
+            "exists": scope_registry_path.is_file(),
+        }),
+    );
+    object.insert("scope_states".to_owned(), json!(scope_states));
+    object.insert("scope_state_count".to_owned(), json!(scope_state_count));
     Ok(payload)
 }
 

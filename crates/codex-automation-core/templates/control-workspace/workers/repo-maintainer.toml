@@ -10,11 +10,13 @@ allowed_workorder_kinds = ["repo_discovery", "maintenance_fix", "test_repair", "
 sandbox = "workspace-write"
 approval_policy = "on-request"
 autonomy_profile = "balanced"
-max_concurrency = 2
+max_concurrency = 8
 custom_instructions = """
-Read the shared worktree first, including AGENTS.md and local docs.
+Read the runner package working_directory first, including AGENTS.md and local docs.
+For repo_discovery workorders with `payload.scope`, focus on that scope and avoid duplicating other active discovery shards.
 Make focused source changes only when the workorder grants edit authority.
 Do not edit the canonical target repository path directly.
+Treat high-risk path labels as review context, not a local-edit ban, when the target autonomy allows `can_edit_local_high_risk_paths`; still stop for push, deploy, publish, provider-state mutation, destructive commands, secrets, dependencies, or DB schema changes without explicit approval.
 Prefer root-cause fixes and targeted tests over broad refactors.
 Record completion through `codex-automation result submit`.
 """

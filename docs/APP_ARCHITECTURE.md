@@ -6,7 +6,8 @@
 
 ```text
 codex-automation-control/      # thin Codex App control workspace
-  worktrees/<target-id>/       # shared worker Git worktrees
+  worktrees/<target-id>/       # shared read-only worker Git worktree
+  worktrees/<target-id>-runners/<runner-id>/ # per-runner edit worktrees
 target-repo/                   # product or OSS repository being automated
 OS app data/codex-automation/  # SQLite, logs, artifacts, backups
 ```
@@ -18,7 +19,7 @@ The control workspace exists so a human and Codex App have a clean project to
 open. It can supervise multiple targets and should keep a target-neutral name.
 It is initialized as its own Git root so Codex App does not attach control-plane
 threads to a parent workspace project. It contains human-facing config,
-reports, and app-managed shared worktrees:
+reports, and app-managed worker worktrees:
 
 ```text
 codex-automation-control/
@@ -30,9 +31,12 @@ codex-automation-control/
 │   ├── control-plane.toml
 │   ├── repo-maintainer.toml
 │   ├── ops-analyst.toml
-│   └── release-manager.toml
+│   ├── release-manager.toml
+│   ├── security-auditor.toml
+│   └── deploy-manager.example.toml
 ├── targets/
-│   └── <target-id>.toml
+│   ├── <target-id>.toml
+│   └── <target-id>.scopes.toml
 ├── worktrees/
 │   └── <target-id>/
 └── reports/
@@ -107,6 +111,10 @@ curl -fsSL https://github.com/route2048/codex-automation/releases/latest/downloa
 codex-automation init ~/workspace/target-repo --workspace ~/workspace/codex-automation-control --profile balanced --json
 ```
 
+Use the optional language flags when the operator wants compact English
+operational prompts but Japanese final reports and result summaries:
+`--prompt-language en --final-response-language ja --result-summary-language ja`.
+
 Manual bootstrap uses the same lower-level commands:
 
 ```bash
@@ -117,18 +125,35 @@ codex-automation target pack my-app --json
 codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/repo-maintainer.toml
 codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/ops-analyst.toml
 codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/release-manager.toml
+codex-automation worker add my-app --from-file ~/workspace/codex-automation-control/workers/security-auditor.toml
 codex-automation db doctor --json
 codex-automation heartbeat run my-app --json
 codex-automation prompt render my-app --workorder-id demo --worker repo-maintainer --json
-codex-automation runner refresh my-app --json
 codex-automation result submit my-app --workorder-id demo --status fixed --summary "..." --next-action no_action
+codex-automation runner import-results my-app --json
 ```
 
+`runner import-results` is only for fallback package `result.json` ingestion.
+Do not run `runner refresh`; `result submit` closes normal runner completion
+inline.
+
 The target repository is not modified during this bootstrap path. Runner
-dispatch creates a shared detached Git worktree under the control workspace
-`worktrees/<target-id>/` and points Codex workers there. Runner packages are
+dispatch creates detached Git worktrees under the control workspace and points
+Codex workers there. Read-only work uses the shared
+`worktrees/<target-id>/` checkout. Focused edit work uses isolated
+`worktrees/<target-id>-runners/<runner-id>/` checkouts. Runner packages are
 created under the OS app-state `artifacts/runners/` directory. Runner logs live
 under OS app-state `logs/runners/`.
+
+Read-only discovery workorders are scoped through the editable
+`targets/<id>.scopes.toml` registry and dispatched in parallel on the shared
+worktree through target `[discovery]` limits. Stable scope ids drive per-scope
+worker thread reuse; SQLite `scope_states` records dynamic run history and
+finding signals. Focused edit workorders can be launched in parallel through
+per-runner worktrees. High-risk path labels such as deploy, payments, auth, or
+security are context signals for local worktree edits. Release, deploy, push,
+publish, destructive, provider-state, and shared-worktree mutations stay
+single-active per target and require their own approval gates.
 
 ## Update
 

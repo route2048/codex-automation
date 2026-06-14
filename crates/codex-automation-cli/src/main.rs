@@ -13,6 +13,7 @@ const DEFAULT_RUNNER_WORKERS: &[&str] = &[
     "repo-maintainer.toml",
     "ops-analyst.toml",
     "release-manager.toml",
+    "security-auditor.toml",
 ];
 const SETUP_SKILL_NAME: &str = "codex-automation-setup";
 
@@ -95,6 +96,12 @@ struct InitArgs {
     target_id: Option<String>,
     #[arg(long, default_value = "balanced")]
     profile: String,
+    #[arg(long, default_value = "en")]
+    prompt_language: String,
+    #[arg(long, default_value = "ja")]
+    final_response_language: String,
+    #[arg(long, default_value = "ja")]
+    result_summary_language: String,
     #[arg(long)]
     overwrite_workspace: bool,
     #[arg(long)]
@@ -181,6 +188,12 @@ struct TargetAddArgs {
     workspace: Option<PathBuf>,
     #[arg(long, default_value = "balanced")]
     profile: String,
+    #[arg(long, default_value = "en")]
+    prompt_language: String,
+    #[arg(long, default_value = "ja")]
+    final_response_language: String,
+    #[arg(long, default_value = "ja")]
+    result_summary_language: String,
 }
 
 #[derive(Debug, Args)]
@@ -216,8 +229,8 @@ struct HeartbeatRunArgs {
     target_id: String,
     #[arg(long)]
     dry_run: bool,
-    #[arg(long, default_value_t = 1)]
-    max_dispatches: usize,
+    #[arg(long)]
+    max_dispatches: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -333,7 +346,8 @@ enum RunnerCommand {
     Dispatch(RunnerDispatchArgs),
     List(RunnerListArgs),
     Status(RunnerStatusArgs),
-    Refresh(RunnerRefreshArgs),
+    MarkStarted(RunnerMarkStartedArgs),
+    ImportResults(RunnerImportResultsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -357,14 +371,32 @@ struct RunnerStatusArgs {
 }
 
 #[derive(Debug, Args)]
-struct RunnerRefreshArgs {
+struct RunnerMarkStartedArgs {
+    target_id: String,
+    runner_id: i64,
+    #[arg(long)]
+    thread_id: String,
+}
+
+#[derive(Debug, Args)]
+struct RunnerImportResultsArgs {
     target_id: String,
 }
 
 #[derive(Debug, Subcommand)]
 enum SupervisorCommand {
+    Handoff(SupervisorHandoffArgs),
     Install(SupervisorInstallArgs),
+    Sync(SupervisorSyncArgs),
     Status(SupervisorStatusArgs),
+    Automations(SupervisorAutomationsArgs),
+}
+
+#[derive(Debug, Args)]
+struct SupervisorHandoffArgs {
+    target_id: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -383,7 +415,21 @@ struct SupervisorInstallArgs {
 }
 
 #[derive(Debug, Args)]
+struct SupervisorSyncArgs {
+    target_id: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+}
+
+#[derive(Debug, Args)]
 struct SupervisorStatusArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    target_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SupervisorAutomationsArgs {
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
     target_id: Option<String>,
@@ -459,7 +505,15 @@ fn run(command: Command) -> Result<Value> {
         Command::Target { command } => match command {
             TargetCommand::Add(args) => {
                 let workspace_path = args.workspace.unwrap_or(std::env::current_dir()?);
-                workspace::add_target(&workspace_path, &args.id, &args.repo, &args.profile)
+                workspace::add_target(
+                    &workspace_path,
+                    &args.id,
+                    &args.repo,
+                    &args.profile,
+                    &args.prompt_language,
+                    &args.final_response_language,
+                    &args.result_summary_language,
+                )
             }
             TargetCommand::List(args) => {
                 let workspace_path = args.workspace.as_deref();
@@ -580,12 +634,22 @@ fn run(command: Command) -> Result<Value> {
                 let conn = storage::connect()?;
                 control::get_runner_run(&conn, &args.target_id, args.runner_id)
             }
-            RunnerCommand::Refresh(args) => {
+            RunnerCommand::MarkStarted(args) => {
+                let conn = storage::connect()?;
+                control::mark_runner_handoff_started(
+                    &conn,
+                    &args.target_id,
+                    args.runner_id,
+                    &args.thread_id,
+                )
+            }
+            RunnerCommand::ImportResults(args) => {
                 let mut conn = storage::connect()?;
-                control::refresh_runner_runs(&mut conn, &args.target_id)
+                control::import_runner_results(&mut conn, &args.target_id)
             }
         },
         Command::Supervisor { command } => match command {
+            SupervisorCommand::Handoff(args) => run_supervisor_handoff(args),
             SupervisorCommand::Install(args) => workspace::install_supervisor(
                 &args.workspace,
                 &args.target_id,
@@ -594,8 +658,14 @@ fn run(command: Command) -> Result<Value> {
                 &args.status,
                 &args.source,
             ),
+            SupervisorCommand::Sync(args) => {
+                workspace::sync_supervisor_status(&args.workspace, &args.target_id)
+            }
             SupervisorCommand::Status(args) => {
                 workspace::supervisor_status(&args.workspace, args.target_id.as_deref())
+            }
+            SupervisorCommand::Automations(args) => {
+                workspace::supervisor_automations(&args.workspace, args.target_id.as_deref())
             }
         },
         Command::Approval { command } => match command {
@@ -660,7 +730,7 @@ fn run_update(args: UpdateArgs) -> Result<Value> {
     };
     let heartbeat = if let Some(target_id) = args.target_id.as_deref() {
         let mut conn = storage::connect()?;
-        Some(control::run_heartbeat(&mut conn, target_id, true, 1)?)
+        Some(control::run_heartbeat(&mut conn, target_id, true, Some(1))?)
     } else {
         None
     };
@@ -670,8 +740,18 @@ fn run_update(args: UpdateArgs) -> Result<Value> {
         .unwrap_or_else(|| "unknown".to_owned());
     let control_plane_thread =
         if let (Some(workspace), Some(target_id)) = (workspace_path, args.target_id.as_deref()) {
+            let conn = storage::connect()?;
+            let language_policy = control::target_language_policy(&conn, target_id)?;
+            let automations = workspace::supervisor_automations(workspace, Some(target_id))?;
+            let heartbeat_status = recommended_heartbeat_status(&automations);
             Some(control_plane_thread_handoff(
-                target_id, workspace, &binary, "update",
+                target_id,
+                workspace,
+                &binary,
+                "update",
+                &language_policy,
+                &heartbeat_status,
+                Some(automations),
             ))
         } else {
             None
@@ -697,11 +777,57 @@ fn run_update(args: UpdateArgs) -> Result<Value> {
     }))
 }
 
+fn run_supervisor_handoff(args: SupervisorHandoffArgs) -> Result<Value> {
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|path| display_path(&path))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let conn = storage::connect()?;
+    let language_policy = control::target_language_policy(&conn, &args.target_id)?;
+    let automations = workspace::supervisor_automations(&args.workspace, Some(&args.target_id))?;
+    let heartbeat_status = recommended_heartbeat_status(&automations);
+    let control_plane_thread = control_plane_thread_handoff(
+        &args.target_id,
+        &args.workspace,
+        &binary,
+        "handoff",
+        &language_policy,
+        &heartbeat_status,
+        Some(automations.clone()),
+    );
+    let next_prompt = if heartbeat_status == "PAUSED" {
+        "Before creating the Codex App control-plane thread, inspect control_plane_thread.saved_project and automations. Create a fresh PAUSED heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread."
+    } else {
+        "Before creating the Codex App control-plane thread, inspect control_plane_thread.saved_project and automations. Create a fresh ACTIVE heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread."
+    };
+    Ok(json!({
+        "status": "ready",
+        "target_id": args.target_id,
+        "workspace": display_path(&args.workspace),
+        "binary": binary,
+        "automations": automations,
+        "control_plane_thread": control_plane_thread,
+        "next_prompt": next_prompt,
+    }))
+}
+
+fn recommended_heartbeat_status(automations: &Value) -> String {
+    automations
+        .get("recommended_heartbeat_status")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("ACTIVE")
+        .to_owned()
+}
+
 fn control_plane_thread_handoff(
     target_id: &str,
     control_workspace: &Path,
     binary_path: &str,
     source: &str,
+    language_policy: &Value,
+    heartbeat_status: &str,
+    automation_scan: Option<Value>,
 ) -> Value {
     let control_workspace_path = display_path(control_workspace);
     let supervisor_state_path = display_path(&control_workspace.join("control-plane-state.toml"));
@@ -712,6 +838,30 @@ fn control_plane_thread_handoff(
     let record_command_template = format!(
         "{binary_path} supervisor install {target_id} --workspace {control_workspace_path} --thread-id <created_control_plane_thread_id> --automation-id <created_heartbeat_automation_id> --status <created_heartbeat_status> --source {source} --json"
     );
+    let sync_command = format!(
+        "{binary_path} supervisor sync {target_id} --workspace {control_workspace_path} --json"
+    );
+    let heartbeat_status = heartbeat_status.trim().to_ascii_uppercase();
+    let heartbeat_status = if heartbeat_status == "PAUSED" {
+        "PAUSED"
+    } else {
+        "ACTIVE"
+    };
+    let activation_default = if heartbeat_status == "PAUSED" {
+        "preserve_existing_paused_automation"
+    } else {
+        "active_after_fresh_setup_execution"
+    };
+    let completion_gate = if heartbeat_status == "PAUSED" {
+        "Before create_thread, inspect saved_project and matching automations. After create_thread succeeds, delete or retire stale matching heartbeat automations, create a fresh PAUSED heartbeat targeting the created control-plane thread because a matching paused automation already exists or the user requested a paused setup, record both ids and the heartbeat status with supervisor install, then verify supervisor status. Treat Codex App PAUSED/ACTIVE as the effective heartbeat status; status-only recorded_status_stale is informational and does not block setup completion."
+    } else {
+        "Before create_thread, inspect saved_project and matching automations. After create_thread succeeds, delete or retire stale matching heartbeat automations, create a fresh ACTIVE heartbeat targeting the created control-plane thread, record both ids and the heartbeat status with supervisor install, then verify supervisor status. Treat fresh setup execution as authorization to start the recurring heartbeat; use PAUSED only when an existing matching heartbeat is paused or the user explicitly asks for a paused setup. Treat Codex App PAUSED/ACTIVE as the effective heartbeat status; status-only recorded_status_stale is informational and does not block setup completion."
+    };
+    let after_create = if heartbeat_status == "PAUSED" {
+        "Create a fresh PAUSED heartbeat automation for the new control-plane thread, record it with supervisor install, then report the ids, heartbeat status, and stop doing orchestration work in the setup thread."
+    } else {
+        "Create a fresh ACTIVE heartbeat automation for the new control-plane thread, record it with supervisor install, then report the ids, heartbeat status, and stop doing orchestration work in the setup thread. Use PAUSED only when an existing matching heartbeat is paused or the user explicitly asks for a paused setup."
+    };
     json!({
         "status": "ready",
         "source": source,
@@ -745,40 +895,93 @@ fn control_plane_thread_handoff(
                 "discard_existing_heartbeats": true,
                 "reuse_existing_heartbeat": false,
                 "setup_complete_requires_recorded_heartbeat": true,
-                "activation_requires_user_confirmation": true,
+                "activation_default": activation_default,
+                "pause_requires_user_request": heartbeat_status != "PAUSED",
+                "pause_allowed_by_existing_paused_automation": heartbeat_status == "PAUSED",
                 "reason": "stale heartbeat automations can keep pointing at retired control-plane threads",
             },
             "heartbeat_automation": {
                 "codex_app_tool": "automation_update",
+                "mode": "create",
                 "kind": "heartbeat",
                 "name": heartbeat_name,
-                "rrule": "RRULE:FREQ=MINUTELY;INTERVAL=30",
-                "status": "PAUSED",
-                "target_thread_id_source": "created_control_plane_thread_id",
-                "prompt": render_control_plane_heartbeat_prompt(target_id, &control_workspace_path, binary_path),
+                "rrule": "FREQ=MINUTELY;INTERVAL=30",
+                "status": heartbeat_status,
+                "targetThreadId": "<created_control_plane_thread_id>",
+                "prompt": render_control_plane_heartbeat_prompt(
+                    target_id,
+                    &control_workspace_path,
+                    binary_path,
+                    language_policy,
+                ),
             },
             "state_file": supervisor_state_path,
             "record_command_template": record_command_template,
-            "completion_gate": "After create_thread succeeds, delete or retire stale matching heartbeat automations, create a new heartbeat targeting the created control-plane thread, record both ids and the heartbeat status with supervisor install, then report setup complete. Keep the heartbeat PAUSED unless the user explicitly asks to start it.",
+            "sync_command": sync_command,
+            "completion_gate": completion_gate,
         },
+        "existing_automations": automation_scan,
+        "language_policy": language_policy,
         "suggested_title": "codex-automation control plane",
         "initial_prompt": render_control_plane_thread_prompt(
             target_id,
             &control_workspace_path,
             binary_path,
+            language_policy,
         ),
         "resume_command": resume_command,
-        "after_create": "Create a fresh heartbeat automation for the new control-plane thread, record it with supervisor install, then report the ids, heartbeat status, and stop doing orchestration work in the setup thread. Keep the heartbeat PAUSED unless the user explicitly asks to start it."
+        "after_create": after_create
     })
+}
+
+fn language_value<'a>(policy: &'a Value, key: &str, default: &'a str) -> &'a str {
+    policy.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn language_label(code: &str) -> String {
+    match code {
+        "en" | "en-us" | "en-gb" => "English".to_owned(),
+        "ja" | "ja-jp" => "Japanese".to_owned(),
+        value => value.to_owned(),
+    }
+}
+
+fn control_plane_language_sentence(policy: &Value) -> String {
+    let prompt_language = language_label(language_value(policy, "prompt_language", "en"));
+    let final_response_language =
+        language_label(language_value(policy, "final_response_language", "ja"));
+    let result_summary_language =
+        language_label(language_value(policy, "result_summary_language", "ja"));
+    format!(
+        "Use {prompt_language} for compact operational status and analysis-facing notes. Write final user-facing reports in {final_response_language}. Worker result summaries should be written in {result_summary_language}. Do not translate commands, file paths, code, JSON keys, or literal identifiers."
+    )
+}
+
+fn control_plane_language_block(policy: &Value) -> String {
+    let prompt_language = language_label(language_value(policy, "prompt_language", "en"));
+    let final_response_language =
+        language_label(language_value(policy, "final_response_language", "ja"));
+    let result_summary_language =
+        language_label(language_value(policy, "result_summary_language", "ja"));
+    format!(
+        r#"Language policy:
+
+- Use {prompt_language} for compact operational prompts, intermediate status, and analysis-facing notes.
+- Write final user-facing reports in {final_response_language}.
+- Ask worker threads to write `codex-automation result submit --summary` values in {result_summary_language}.
+- Do not translate commands, file paths, code, JSON keys, or literal identifiers."#
+    )
 }
 
 fn render_control_plane_heartbeat_prompt(
     target_id: &str,
     control_workspace: &str,
     binary_path: &str,
+    language_policy: &Value,
 ) -> String {
+    let language = control_plane_language_sentence(language_policy);
     format!(
-        "Run one bounded codex-automation control-plane heartbeat for target `{target_id}`. Confirm the control-plane thread is running from `{control_workspace}`; if the current directory or Git top-level is different, stop and report the incorrect root. Use `{binary_path}` for commands. Reconcile DB, paths, supervisor status, target status, runner list, and result list; refresh runner state; then run one bounded heartbeat. If a runner package is `handoff_ready`, create the Codex App worker thread from that package prompt in the same control workspace project. If a worker result was submitted, run `runner refresh`, inspect `result list`, then run one more bounded heartbeat. Do not edit the canonical target repository directly. Do not push, deploy, delete, migrate, publish, or change provider state unless an explicit workorder payload and approval gate grant that authority. Report the current target status, supervisor generation, active workorder, runner package, worker thread ids created, and any user decision needed in concise Japanese."
+        "Run one bounded codex-automation control-plane heartbeat for target `{target_id}`. Confirm the control-plane thread is running from `{control_workspace}`; if the current directory or Git top-level is different, stop and report the incorrect root. Use `{binary_path}` for commands. Reconcile DB, paths, supervisor status, target status, runner list, and result list. Treat the Codex App automation file status as the effective heartbeat status; `recorded_status_stale: true` only means the user manually paused or resumed the heartbeat and does not require `supervisor sync`. If supervisor status reports `target_thread_mismatch: true` or the heartbeat automation file is missing, stop and report the supervisor install problem. Then run one bounded heartbeat. Worker `result submit` now completes the result, workorder, runner, and reusable worker-thread session inline; use `runner import-results` only when a worker could not run the CLI and left a package `result.json`. Do not run `runner refresh`; it is not part of the CLI completion contract. Heartbeat can mark old `handoff_ready` packages stale and regenerate them when the target head changed or the handoff lease timed out. If runner packages are `handoff_ready`, read each oldest unstarted package `command.json` and launch every package that is safe for this heartbeat: read-only packages and packages with `command.worktree.mode = per_runner` may run in parallel up to the dispatch limit and worker capacity; packages that edit a shared target worktree must remain single-active. For each package, send only `command.handoff.launch_message`, not the contents of `prompt.md`. When `worker_thread_session.action` is `reuse_existing_thread`, send that launch message to `codex_app_thread.thread_id` with `send_message_to_thread`; otherwise create a new Codex App worker thread with that launch message. Immediately after each send/create succeeds, run `{binary_path} runner mark-started {target_id} <runner-id> --thread-id <worker-thread-id> --json` before launching the next package. If the worker already completed via `result submit`, `mark-started` may return `completed_from_result` after backfilling the worker thread id; treat that as success and do not relaunch the package. Do not edit the canonical target repository directly. Do not push, deploy, delete, migrate, publish, or change provider state unless an explicit workorder payload and approval gate grant that authority. {language}"
     )
 }
 
@@ -786,7 +989,9 @@ fn render_control_plane_thread_prompt(
     target_id: &str,
     control_workspace: &str,
     binary_path: &str,
+    language_policy: &Value,
 ) -> String {
+    let language = control_plane_language_block(language_policy);
     format!(
         r#"You are the codex-automation control plane for this control workspace.
 
@@ -797,6 +1002,8 @@ Working directory: `{control_workspace}`
 Use this binary for all commands unless `codex-automation` resolves to the same install:
 
 `{binary_path}`
+
+{language}
 
 Start with one bounded reconciliation pass:
 
@@ -816,15 +1023,16 @@ Control-plane duties:
 
 - First verify that `pwd` and `git rev-parse --show-toplevel` resolve to `{control_workspace}`. If this thread is running from a parent workspace project, stop and report the incorrect project root.
 - Treat this thread as the long-running supervisor for this control workspace. It may supervise multiple targets; `{target_id}` is only the initial target.
-- Treat `control-plane-state.toml` as the local supervisor generation record. If this thread has not been installed with a fresh heartbeat automation, report `pending_supervisor_install`. If the recorded heartbeat is PAUSED, report that recurring heartbeat is installed but not running.
+- Treat `control-plane-state.toml` as the local supervisor generation record. If this thread has not been installed with a fresh heartbeat automation, report `pending_supervisor_install`. Treat the Codex App automation file status as the effective heartbeat status. `recorded_status_stale: true` only means the user manually paused or resumed the heartbeat and does not require `supervisor sync`. If supervisor status reports `target_thread_mismatch: true` or the heartbeat automation file is missing, stop and report the supervisor install problem.
 - Read `AGENTS.md`, `README.md`, `workers/control-plane.toml`, and `targets/{target_id}.toml` before changing orchestration.
 - Do not edit the canonical target repository directly.
-- When a runner package is `handoff_ready`, create a Codex App worker thread in this control workspace project and send it the package `prompt.md` contents. The worker prompt tells the worker to open the package `working_directory` under `worktrees/<target-id>/`.
-- After a worker reports a result, run `runner refresh`, inspect `result list`, then run one bounded `heartbeat`.
+- When runner packages are `handoff_ready`, read each oldest unstarted package `command.json` and launch every package that is safe for this heartbeat. Read-only packages and packages with `command.worktree.mode = per_runner` may run in parallel up to the dispatch limit and worker capacity. Packages that edit a shared target worktree must remain single-active. Send only `command.handoff.launch_message`, not the contents of `prompt.md`. If `worker_thread_session.action` is `reuse_existing_thread`, send that launch message to `codex_app_thread.thread_id` with `send_message_to_thread`. Otherwise create a new Codex App worker thread in this control workspace project with that launch message. The worker opens `working_directory` and reads `prompt.md` itself.
+- Immediately after each `send_message_to_thread` or `create_thread` succeeds, run `{binary_path} runner mark-started {target_id} <runner-id> --thread-id <worker-thread-id> --json`. Confirm that runner status becomes `handoff_started`; if the worker already submitted a result and the command returns `completed_from_result`, treat it as a successful late thread-id backfill and do not relaunch the package. Continue launching other safe packages from the same heartbeat until the safe launch set is exhausted.
+- Worker `result submit` closes the result, workorder, runner, and reusable worker-thread session inline. Use `runner import-results` only for fallback package `result.json` ingestion. Do not run `runner refresh`; it is not part of this CLI contract. After result submission or fallback import, inspect `result list` and run one bounded `heartbeat`.
 - Do not push, deploy, delete, migrate, or publish unless a workorder payload and approval gate explicitly grant that authority.
-- If the Codex App thread-creation tool is unavailable, stop and report that the control plane cannot launch worker threads automatically.
+- If the Codex App thread tool is unavailable, stop and report that the control plane cannot launch worker packages automatically.
 
-Report the current target status, active workorder, runner package, and any worker thread ids you create.
+Report the current target status, active workorder, runner package, any `mark-started` result, and any worker thread ids you create.
 "#
     )
 }
@@ -1034,6 +1242,12 @@ fn reject_dangerous_delete_path(path: &Path) -> Result<()> {
 fn run_init(args: InitArgs) -> Result<Value> {
     let control_workspace = expand_path(&args.workspace)?;
     let clone_dir = expand_path(&args.clone_dir)?;
+    let profile = workspace::normalize_target_profile(&args.profile)?;
+    let language_policy = workspace::language_policy(
+        &args.prompt_language,
+        &args.final_response_language,
+        &args.result_summary_language,
+    )?;
     if args.plan || args.dry_run {
         return run_init_plan(args, &control_workspace, &clone_dir);
     }
@@ -1080,7 +1294,19 @@ fn run_init(args: InitArgs) -> Result<Value> {
         &control_workspace,
         &resolved_target_id,
         &target_path,
-        &args.profile,
+        profile,
+        language_policy
+            .get("prompt_language")
+            .and_then(Value::as_str)
+            .context("prompt language is missing")?,
+        language_policy
+            .get("final_response_language")
+            .and_then(Value::as_str)
+            .context("final response language is missing")?,
+        language_policy
+            .get("result_summary_language")
+            .and_then(Value::as_str)
+            .context("result summary language is missing")?,
     )?;
     let mut conn = storage::connect()?;
     let mut worker_registrations = Vec::new();
@@ -1102,7 +1328,7 @@ fn run_init(args: InitArgs) -> Result<Value> {
         )?);
     }
     let target_pack = control::generate_target_pack(&conn, &resolved_target_id)?;
-    let heartbeat = control::run_heartbeat(&mut conn, &resolved_target_id, false, 1)?;
+    let heartbeat = control::run_heartbeat(&mut conn, &resolved_target_id, false, Some(1))?;
     let target_status = workspace::target_status(&resolved_target_id)?;
     let target_git_after = control::inspect_git_state(&target_path);
     let target_git_unchanged = target_git_before == target_git_after;
@@ -1117,12 +1343,23 @@ fn run_init(args: InitArgs) -> Result<Value> {
         .ok()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".to_owned());
+    let automations =
+        workspace::supervisor_automations(&control_workspace, Some(&resolved_target_id))?;
+    let heartbeat_status = recommended_heartbeat_status(&automations);
     let control_plane_thread = control_plane_thread_handoff(
         &resolved_target_id,
         &control_workspace,
         &binary_path,
         "init",
+        &language_policy,
+        &heartbeat_status,
+        Some(automations.clone()),
     );
+    let next_prompt = if heartbeat_status == "PAUSED" {
+        "Before creating the Codex App control-plane thread, inspect handoff.control_plane_thread.saved_project and handoff.existing_automations. Create a fresh PAUSED heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread."
+    } else {
+        "Before creating the Codex App control-plane thread, inspect handoff.control_plane_thread.saved_project and handoff.existing_automations. Create a fresh ACTIVE heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread."
+    };
 
     Ok(json!({
         "status": "ready_for_handoff",
@@ -1158,12 +1395,19 @@ fn run_init(args: InitArgs) -> Result<Value> {
             "target_config_path": target_config_path,
             "worker_config_paths": worker_config_paths,
             "control_plane_thread": control_plane_thread,
-            "next_prompt": "Create a Codex App control-plane thread from handoff.control_plane_thread, discard stale heartbeat automations, create a fresh PAUSED heartbeat for the new thread, record it with supervisor install, then stop doing orchestration in the setup thread unless the user explicitly asks to start it.",
+            "existing_automations": automations,
+            "next_prompt": next_prompt,
         },
     }))
 }
 
 fn run_init_plan(args: InitArgs, control_workspace: &Path, clone_dir: &Path) -> Result<Value> {
+    let profile = workspace::normalize_target_profile(&args.profile)?;
+    let language_policy = workspace::language_policy(
+        &args.prompt_language,
+        &args.final_response_language,
+        &args.result_summary_language,
+    )?;
     let target_record = plan_target_arg(&args.target, clone_dir)?;
     let target_path = PathBuf::from(
         target_record
@@ -1185,13 +1429,14 @@ fn run_init_plan(args: InitArgs, control_workspace: &Path, clone_dir: &Path) -> 
     let dirs = app_dirs()?;
     let workspace_destination = workspace::workspace_destination_status(control_workspace)?;
     let integration = if target_path.is_dir() {
-        workspace::integration_policy_discovery(&target_path)
+        workspace::integration_policy_discovery(&target_path, profile)
     } else {
         json!({
             "status": "unavailable",
             "reason": "target path does not exist yet",
         })
     };
+    let autonomy = workspace::autonomy_policy(profile)?;
     let workspace_config = control_workspace.join("codex-automation.toml");
     let target_config = control_workspace
         .join("targets")
@@ -1211,7 +1456,9 @@ fn run_init_plan(args: InitArgs, control_workspace: &Path, clone_dir: &Path) -> 
         "dry_run": true,
         "target": target_record,
         "target_id": resolved_target_id,
-        "profile": args.profile,
+        "profile": profile,
+        "language_policy": language_policy,
+        "autonomy": autonomy,
         "writes": {
             "control_workspace": {
                 "path": control_workspace.to_string_lossy(),

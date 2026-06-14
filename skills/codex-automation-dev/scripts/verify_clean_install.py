@@ -161,6 +161,12 @@ def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: b
             target_id,
             "--profile",
             profile,
+            "--prompt-language",
+            "en",
+            "--final-response-language",
+            "ja",
+            "--result-summary-language",
+            "ja",
             "--json",
         ],
         cwd=repo,
@@ -172,6 +178,13 @@ def verify(repo: Path, fixture: Path, target_id: str, profile: str, keep_temp: b
     assert_status(target_list, "ok", "target list")
     target_pack = run_json([str(bin_path), "target", "pack", target_id, "--json"], cwd=repo, env=env)
     assert_status(target_pack, "generated", "target pack")
+    language_policy = target_pack.get("pack", {}).get("language_policy", {})
+    if language_policy.get("prompt_language") != "en":
+        raise AssertionError("target pack prompt_language was not en")
+    if language_policy.get("final_response_language") != "ja":
+        raise AssertionError("target pack final_response_language was not ja")
+    if language_policy.get("result_summary_language") != "ja":
+        raise AssertionError("target pack result_summary_language was not ja")
     heartbeat = run_json(
         [str(bin_path), "heartbeat", "run", target_id, "--dry-run", "--json"],
         cwd=repo,
@@ -232,7 +245,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo", help="codex-automation source or public export checkout")
     parser.add_argument("--fixture", default="tests/fixtures/node-package", help="Fixture target path relative to repo")
     parser.add_argument("--target-id", default="clean-node", help="Temporary target id")
-    parser.add_argument("--profile", default="observe", choices=["observe", "suggest", "balanced", "aggressive", "release"])
+    parser.add_argument("--profile", default="observe", choices=["observe", "suggest", "balanced", "active"])
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary install/app state for inspection")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     return parser.parse_args()
