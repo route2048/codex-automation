@@ -2719,7 +2719,7 @@ fn cli_heartbeat_creates_followup_workorder_from_result_next_action() {
     assert_eq!(heartbeat["status"], "ok");
     assert_eq!(
         heartbeat["followups"]["candidate_source"],
-        "latest_scope_states"
+        "latest_scope_states_and_validated_results"
     );
     assert_eq!(heartbeat["followups"]["created_count"], 1);
     assert_eq!(
@@ -2930,6 +2930,223 @@ fn cli_heartbeat_escalates_security_sensitive_discovery_to_security_auditor() {
     assert!(prompt.contains("codex-security:security-scan"));
     assert!(prompt.contains("--status security_finding"));
     assert!(prompt.contains("security_plugin_used=true/false"));
+}
+
+#[test]
+fn cli_heartbeat_promotes_validated_security_finding_to_prioritized_fix() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir_all(target.join("container").join("runtime")).expect("runtime dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+    std::fs::write(
+        target
+            .join("container")
+            .join("runtime")
+            .join("workspace_scope.py"),
+        "def allowed_root(path):\n    return path\n",
+    )
+    .expect("runtime source");
+    init_git_repo(&target);
+    let scanned_head = git_output(&target, &["rev-parse", "HEAD"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("repo-maintainer worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("security-auditor.toml")
+                .to_str()
+                .expect("security-auditor worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "scan-runtime",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Inspect runtime",
+            "--payload-json",
+            &format!(r#"{{"scope":"source:runtime","target_head":"{scanned_head}"}}"#),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "scan-runtime",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "result",
+            "submit",
+            "demo",
+            "--workorder-id",
+            "scan-runtime",
+            "--status",
+            "discovery_findings",
+            "--summary",
+            "container/runtime/workspace_scope.py accepts a shared runtime root; security review recommended",
+            "--next-action",
+            "create_followup_workorder",
+        ],
+        &app_home,
+    );
+
+    let security_review = run_json(&["heartbeat", "run", "demo"], &app_home);
+    assert_eq!(security_review["status"], "ok");
+    assert_eq!(
+        security_review["followups"]["followups"][0]["workorder"]["kind"],
+        "security_review"
+    );
+    let security_workorder_id = security_review["dispatched"][0]["workorder_id"]
+        .as_str()
+        .expect("security workorder id")
+        .to_owned();
+
+    let security_result = run_json(
+        &[
+            "result",
+            "submit",
+            "demo",
+            "--workorder-id",
+            &security_workorder_id,
+            "--status",
+            "security_finding",
+            "--summary",
+            "security_plugin_used=true; Severity=Medium/P2; reviewed_head matches current HEAD; fix workspace root validation",
+            "--next-action",
+            "create_followup_workorder",
+        ],
+        &app_home,
+    );
+    assert_eq!(security_result["result_status"], "security_finding");
+
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "background-discovery",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Background discovery",
+            "--payload-json",
+            &format!(r#"{{"scope":"repository-map","target_head":"{scanned_head}"}}"#),
+        ],
+        &app_home,
+    );
+
+    let promoted = run_json(
+        &["heartbeat", "run", "demo", "--max-dispatches", "1"],
+        &app_home,
+    );
+    assert_eq!(promoted["status"], "ok");
+    assert_eq!(
+        promoted["followups"]["candidate_source"],
+        "latest_scope_states_and_validated_results"
+    );
+    assert_eq!(promoted["followups"]["created_count"], 1);
+    let followup = promoted["followups"]["followups"]
+        .as_array()
+        .expect("followups")
+        .iter()
+        .find(|item| item["status"] == "created")
+        .expect("created followup");
+    assert_eq!(followup["workorder"]["kind"], "maintenance_fix");
+    assert_eq!(
+        followup["workorder"]["title"],
+        "Follow up on security finding"
+    );
+    let dispatched_workorder = &promoted["dispatched"][0]["command"]["workorder"];
+    assert_eq!(
+        dispatched_workorder["payload"]["source_status"],
+        "security_finding"
+    );
+    assert_eq!(
+        dispatched_workorder["payload"]["validated_finding"]["promotion"],
+        "validated_finding_to_fix"
+    );
+    assert_eq!(
+        dispatched_workorder["payload"]["validated_finding"]["source"],
+        "validated_result"
+    );
+    assert_eq!(
+        promoted["dispatched"][0]["workorder_id"],
+        followup["workorder"]["workorder_id"]
+    );
+    assert_eq!(
+        promoted["dispatched"][0]["command"]["worker"]["id"],
+        "repo-maintainer"
+    );
+    assert_eq!(
+        promoted["dispatched"][0]["command"]["workorder"]["kind"],
+        "maintenance_fix"
+    );
+
+    let workorders = run_json(&["workorder", "list", "demo"], &app_home);
+    let background = workorders["workorders"]
+        .as_array()
+        .expect("workorders")
+        .iter()
+        .find(|workorder| workorder["id"] == "background-discovery")
+        .expect("background discovery");
+    assert_eq!(background["status"], "queued");
 }
 
 #[test]

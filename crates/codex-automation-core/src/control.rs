@@ -1763,23 +1763,67 @@ fn workorder_exists(conn: &Connection, target_id: &str, workorder_id: &str) -> R
     Ok(exists.is_some())
 }
 
+fn parse_json_object_text(text: Option<String>) -> Value {
+    text.and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn normalized_string(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn command_reviewed_head(command: &Value) -> Option<String> {
+    [
+        "/worktree/git/head",
+        "/worktree/head",
+        "/worktree/base_head",
+        "/target/git/head",
+        "/target/head",
+    ]
+    .iter()
+    .find_map(|pointer| normalized_string(command.pointer(pointer).and_then(Value::as_str)))
+}
+
+fn source_head_from_workorder_payload(payload: &Value) -> Option<String> {
+    [
+        "/reviewed_head",
+        "/current_head",
+        "/source_head",
+        "/target_head",
+        "/source_result/source_scan/last_scan_head",
+        "/source_result/payload/target_head",
+    ]
+    .iter()
+    .find_map(|pointer| normalized_string(payload.pointer(pointer).and_then(Value::as_str)))
+}
+
 fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Value>> {
-    let mut statement = conn.prepare(
+    let mut results_by_id = BTreeMap::new();
+    let mut scope_statement = conn.prepare(
         "SELECT r.id, r.workorder_id, r.status, r.summary, r.next_action, r.payload_json, r.created_at,
-                ss.scope_id, ss.last_scan_head, ss.last_scan_at, ss.last_workorder_id
+                ss.scope_id, ss.last_scan_head, ss.last_scan_at, ss.last_workorder_id,
+                w.kind, w.payload_json
          FROM scope_states ss
          JOIN results r
            ON r.target_id = ss.target_id AND r.id = ss.last_result_id
+         LEFT JOIN workorders w
+           ON w.target_id = r.target_id AND w.id = r.workorder_id
          WHERE r.target_id = ?1 AND r.next_action = 'create_followup_workorder'
          ORDER BY r.id",
     )?;
-    let rows = statement.query_map(params![target_id], |row| {
+    let scope_rows = scope_statement.query_map(params![target_id], |row| {
         let payload_text: String = row.get(5)?;
         let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
         let scope_id: Option<String> = row.get(7)?;
         let last_scan_head: Option<String> = row.get(8)?;
         let last_scan_at: Option<String> = row.get(9)?;
         let last_workorder_id: Option<String> = row.get(10)?;
+        let workorder_kind: Option<String> = row.get(11)?;
+        let workorder_payload = parse_json_object_text(row.get(12)?);
         Ok(json!({
             "id": row.get::<_, i64>(0)?,
             "workorder_id": row.get::<_, String>(1)?,
@@ -1789,6 +1833,8 @@ fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Va
             "payload": payload,
             "created_at": row.get::<_, String>(6)?,
             "candidate_source": "latest_scope_state",
+            "workorder_kind": workorder_kind,
+            "workorder_payload": workorder_payload,
             "source_scan": {
                 "scope_id": scope_id,
                 "last_scan_head": last_scan_head,
@@ -1797,25 +1843,81 @@ fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Va
             },
         }))
     })?;
-    let mut results = Vec::new();
-    for row in rows {
-        results.push(row?);
+    for row in scope_rows {
+        let result = row?;
+        let result_id = result
+            .get("id")
+            .and_then(Value::as_i64)
+            .context("scope followup result id is missing")?;
+        results_by_id.insert(result_id, result);
     }
+
+    let mut validated_statement = conn.prepare(
+        "SELECT r.id, r.workorder_id, r.status, r.summary, r.next_action, r.payload_json, r.created_at,
+                w.kind, w.payload_json,
+                (
+                    SELECT rr.command_json
+                    FROM runner_runs rr
+                    WHERE rr.target_id = r.target_id AND rr.workorder_id = r.workorder_id
+                    ORDER BY rr.id DESC
+                    LIMIT 1
+                )
+         FROM results r
+         LEFT JOIN workorders w
+           ON w.target_id = r.target_id AND w.id = r.workorder_id
+         WHERE r.target_id = ?1
+           AND r.next_action = 'create_followup_workorder'
+           AND r.status IN ('security_finding', 'threat_model_findings', 'safe_fix_candidate')
+         ORDER BY r.id",
+    )?;
+    let validated_rows = validated_statement.query_map(params![target_id], |row| {
+        let payload_text: String = row.get(5)?;
+        let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+        let workorder_kind: Option<String> = row.get(7)?;
+        let workorder_payload = parse_json_object_text(row.get(8)?);
+        let runner_command = parse_json_object_text(row.get(9)?);
+        let reviewed_head = command_reviewed_head(&runner_command)
+            .or_else(|| source_head_from_workorder_payload(&workorder_payload));
+        Ok(json!({
+            "id": row.get::<_, i64>(0)?,
+            "workorder_id": row.get::<_, String>(1)?,
+            "status": row.get::<_, String>(2)?,
+            "summary": row.get::<_, String>(3)?,
+            "next_action": row.get::<_, String>(4)?,
+            "payload": payload,
+            "created_at": row.get::<_, String>(6)?,
+            "candidate_source": "validated_result",
+            "workorder_kind": workorder_kind,
+            "workorder_payload": workorder_payload,
+            "reviewed_head": reviewed_head,
+        }))
+    })?;
+    for row in validated_rows {
+        let result = row?;
+        let result_id = result
+            .get("id")
+            .and_then(Value::as_i64)
+            .context("validated followup result id is missing")?;
+        results_by_id.entry(result_id).or_insert(result);
+    }
+    let mut results: Vec<Value> = results_by_id.into_values().collect();
+    results.sort_by_key(|result| result.get("id").and_then(Value::as_i64).unwrap_or_default());
     Ok(results)
 }
 
 fn source_scan_head(result: &Value) -> Option<String> {
-    result
-        .pointer("/source_scan/last_scan_head")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            result
-                .pointer("/payload/target_head")
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    [
+        "/reviewed_head",
+        "/payload/reviewed_head",
+        "/source_scan/last_scan_head",
+        "/payload/target_head",
+        "/workorder_payload/current_head",
+        "/workorder_payload/source_head",
+        "/workorder_payload/source_result/source_scan/last_scan_head",
+        "/workorder_payload/source_result/payload/target_head",
+    ]
+    .iter()
+    .find_map(|pointer| normalized_string(result.pointer(pointer).and_then(Value::as_str)))
 }
 
 fn current_target_head(conn: &Connection, target_id: &str) -> Result<String> {
@@ -1943,6 +2045,21 @@ fn create_pending_followup_workorders(
                 "worktree_fix"
             },
         });
+        if matches!(result_status, "security_finding" | "threat_model_findings") {
+            if let Some(payload) = payload.as_object_mut() {
+                payload.insert(
+                    "validated_finding".to_owned(),
+                    json!({
+                        "source": result.get("candidate_source").and_then(Value::as_str).unwrap_or("result"),
+                        "result_status": result_status,
+                        "source_result_id": result_id,
+                        "source_workorder_id": source_workorder_id,
+                        "reviewed_head": result_source_head,
+                        "promotion": "validated_finding_to_fix",
+                    }),
+                );
+            }
+        }
         if let Some(security_escalation) = security_escalation {
             if let Some(payload) = payload.as_object_mut() {
                 payload.insert("security_escalation".to_owned(), security_escalation);
@@ -1998,7 +2115,7 @@ fn create_pending_followup_workorders(
         "status": if dry_run { "planned" } else { "ok" },
         "target_id": target_id,
         "dry_run": dry_run,
-        "candidate_source": "latest_scope_states",
+        "candidate_source": "latest_scope_states_and_validated_results",
         "checked_count": followups.len(),
         "created_count": created_count,
         "planned_count": planned_count,
@@ -2830,6 +2947,11 @@ fn active_workorder_blocks_candidate(
     {
         return false;
     }
+    if parallel_read_only_workorder_kind(active_kind)
+        && workorder_requires_worktree_edit(candidate_kind)
+    {
+        return false;
+    }
     let allow_parallel_read_only = policy
         .get("allow_parallel_read_only")
         .and_then(Value::as_bool)
@@ -2888,7 +3010,20 @@ fn first_ready_workorder(conn: &Connection, target_id: &str) -> Result<Option<Va
         "SELECT id, target_id, kind, status, title, payload_json, created_at, updated_at
          FROM workorders
          WHERE target_id = ?1 AND status = 'ready_for_worker'
-         ORDER BY created_at, id LIMIT 1",
+         ORDER BY
+           CASE kind
+             WHEN 'maintenance_fix' THEN 0
+             WHEN 'test_repair' THEN 1
+             WHEN 'code_review' THEN 2
+             WHEN 'security_review' THEN 3
+             WHEN 'security_scan' THEN 4
+             WHEN 'threat_model' THEN 5
+             WHEN 'repo_discovery' THEN 6
+             ELSE 7
+           END,
+           created_at,
+           id
+         LIMIT 1",
         params![target_id],
         |row| {
             let payload_text: String = row.get(5)?;
@@ -4133,6 +4268,13 @@ When finished, prefer running one of these forms:
 {result_examples}
 ```
 
+For `security_finding` and `threat_model_findings`, prefer `--from-file` with
+a JSON object when you have structured evidence. Include fields such as
+`security_plugin_used`, `severity`, `priority`, `confidence`, `affected_paths`,
+`recommended_fix`, and `reviewed_head` in addition to the required
+`workorder_id`, `status`, `summary`, and `next_action`. The heartbeat promotes
+validated findings to fix workorders from that structured result.
+
 If the CLI submission is unavailable, make your final response exactly one JSON
 object with these fields: `workorder_id`, `status`, `summary`, and
 `next_action`. The controller can save that object to the package `result.json`
@@ -5154,7 +5296,20 @@ pub fn run_loop_once(conn: &Connection, target_id: &str, dry_run: bool) -> Resul
         .query_row(
             "SELECT id, kind, title FROM workorders
              WHERE target_id = ?1 AND status = 'queued'
-             ORDER BY created_at, id LIMIT 1",
+             ORDER BY
+               CASE kind
+                 WHEN 'maintenance_fix' THEN 0
+                 WHEN 'test_repair' THEN 1
+                 WHEN 'code_review' THEN 2
+                 WHEN 'security_review' THEN 3
+                 WHEN 'security_scan' THEN 4
+                 WHEN 'threat_model' THEN 5
+                 WHEN 'repo_discovery' THEN 6
+                 ELSE 7
+               END,
+               created_at,
+               id
+             LIMIT 1",
             params![target_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
