@@ -2877,6 +2877,83 @@ fn first_ready_workorder(conn: &Connection, target_id: &str) -> Result<Option<Va
     .context("failed to query ready workorder")
 }
 
+fn handoff_pending_for_workorder(
+    conn: &Connection,
+    target_id: &str,
+    workorder: &Value,
+) -> Result<Option<Value>> {
+    if workorder.get("workorder_status").and_then(Value::as_str) != Some("handoff_ready") {
+        return Ok(None);
+    }
+    let workorder_id = workorder
+        .get("workorder_id")
+        .and_then(Value::as_str)
+        .context("handoff workorder id is missing")?;
+    let mut statement = conn.prepare(
+        "SELECT id, status, command_json, created_at, updated_at
+         FROM runner_runs
+         WHERE target_id = ?1 AND workorder_id = ?2 AND status = 'handoff_ready'
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    statement
+        .query_row(params![target_id, workorder_id], |row| {
+            let command_text: String = row.get(2)?;
+            let command: Value =
+                serde_json::from_str(&command_text).unwrap_or_else(|_| json!({}));
+            Ok(json!({
+                "status": "handoff_pending",
+                "target_id": target_id,
+                "workorder_id": workorder_id,
+                "runner_id": row.get::<_, i64>(0)?,
+                "runner_status": row.get::<_, String>(1)?,
+                "kind": command.pointer("/workorder/kind").and_then(Value::as_str),
+                "worker_id": command.pointer("/worker/id").and_then(Value::as_str),
+                "thread_action": command.pointer("/worker_thread_session/action").and_then(Value::as_str),
+                "existing_thread_id": command.pointer("/worker_thread_session/thread_id").and_then(Value::as_str),
+                "working_directory": command.get("working_directory").and_then(Value::as_str),
+                "package": command.get("package").cloned().unwrap_or_else(|| json!({})),
+                "handoff": command.get("handoff").cloned().unwrap_or_else(|| json!({})),
+                "created_at": row.get::<_, String>(3)?,
+                "updated_at": row.get::<_, String>(4)?,
+            }))
+        })
+        .optional()
+        .context("failed to query pending handoff runner")
+}
+
+fn first_handoff_pending_runner(conn: &Connection, target_id: &str) -> Result<Option<Value>> {
+    let mut statement = conn.prepare(
+        "SELECT id, workorder_id, status, command_json, created_at, updated_at
+         FROM runner_runs
+         WHERE target_id = ?1 AND status = 'handoff_ready'
+         ORDER BY id LIMIT 1",
+    )?;
+    statement
+        .query_row(params![target_id], |row| {
+            let command_text: String = row.get(3)?;
+            let command: Value =
+                serde_json::from_str(&command_text).unwrap_or_else(|_| json!({}));
+            Ok(json!({
+                "status": "handoff_pending",
+                "target_id": target_id,
+                "workorder_id": row.get::<_, String>(1)?,
+                "runner_id": row.get::<_, i64>(0)?,
+                "runner_status": row.get::<_, String>(2)?,
+                "kind": command.pointer("/workorder/kind").and_then(Value::as_str),
+                "worker_id": command.pointer("/worker/id").and_then(Value::as_str),
+                "thread_action": command.pointer("/worker_thread_session/action").and_then(Value::as_str),
+                "existing_thread_id": command.pointer("/worker_thread_session/thread_id").and_then(Value::as_str),
+                "working_directory": command.get("working_directory").and_then(Value::as_str),
+                "package": command.get("package").cloned().unwrap_or_else(|| json!({})),
+                "handoff": command.get("handoff").cloned().unwrap_or_else(|| json!({})),
+                "created_at": row.get::<_, String>(4)?,
+                "updated_at": row.get::<_, String>(5)?,
+            }))
+        })
+        .optional()
+        .context("failed to query first pending handoff runner")
+}
+
 fn open_repo_discovery_workorders(conn: &Connection, target_id: &str) -> Result<Vec<Value>> {
     let mut statement = conn.prepare(
         "SELECT id, kind, status, title, payload_json, created_at
@@ -5804,10 +5881,17 @@ pub fn run_heartbeat(
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        let pending_handoff =
+            match handoff_pending_for_workorder(conn, target_id, &last_loop_result)? {
+                Some(pending) => Some(pending),
+                None => first_handoff_pending_runner(conn, target_id)?,
+            };
         let reason = if dispatched.iter().any(|item| {
             item.get("reason").and_then(Value::as_str) == Some("worker_concurrency_full")
         }) {
             "worker_concurrency_full"
+        } else if pending_handoff.is_some() {
+            "worker_thread_launch_pending"
         } else {
             match loop_status {
                 "active_workorder_exists" => "active_workorder_exists",
@@ -5815,13 +5899,17 @@ pub fn run_heartbeat(
                 _ => "no_ready_workorders",
             }
         };
-        json!({
-            "status": "idle",
+        let mut summary = json!({
+            "status": if pending_handoff.is_some() { "handoff_pending" } else { "idle" },
             "reason": reason,
             "dispatched_count": 0,
             "loop_status": loop_status,
             "active_workorder": last_loop_result,
-        })
+        });
+        if let Some(pending_handoff) = pending_handoff {
+            summary["handoff"] = pending_handoff;
+        }
+        summary
     } else {
         json!({
             "status": "dispatched",

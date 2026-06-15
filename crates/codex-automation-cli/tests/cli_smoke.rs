@@ -2474,14 +2474,21 @@ fn cli_heartbeat_generates_pack_and_dispatches_ready_work() {
 
     let idle_heartbeat = run_json(&["heartbeat", "run", "demo"], &app_home);
     assert_eq!(idle_heartbeat["status"], "ok");
-    assert_eq!(idle_heartbeat["dispatch_summary"]["status"], "idle");
     assert_eq!(
-        idle_heartbeat["dispatch_summary"]["reason"],
-        "no_ready_workorders"
+        idle_heartbeat["dispatch_summary"]["status"],
+        "handoff_pending"
     );
     assert_eq!(
-        idle_heartbeat["dispatch_summary"]["active_workorder"]["status"],
-        "no_discovery_scope_available"
+        idle_heartbeat["dispatch_summary"]["reason"],
+        "worker_thread_launch_pending"
+    );
+    assert_eq!(
+        idle_heartbeat["dispatch_summary"]["handoff"]["runner_id"],
+        heartbeat["dispatched"][0]["runner_id"]
+    );
+    assert_eq!(
+        idle_heartbeat["dispatch_summary"]["handoff"]["package"]["prompt_path"],
+        heartbeat["dispatched"][0]["command"]["package"]["prompt_path"]
     );
     assert_eq!(idle_heartbeat["dispatch_summary"]["dispatched_count"], 0);
 }
@@ -4236,6 +4243,26 @@ fn cli_can_ingest_handoff_result_file() {
         .as_i64()
         .expect("runner id")
         .to_string();
+
+    let pending = run_json(&["heartbeat", "run", "demo", "--dry-run"], &app_home);
+    assert_eq!(pending["dispatch_summary"]["status"], "handoff_pending");
+    assert_eq!(
+        pending["dispatch_summary"]["reason"],
+        "worker_thread_launch_pending"
+    );
+    assert_eq!(
+        pending["dispatch_summary"]["handoff"]["runner_id"],
+        started["runner_id"]
+    );
+    assert_eq!(
+        pending["dispatch_summary"]["handoff"]["package"]["prompt_path"],
+        started["command"]["package"]["prompt_path"]
+    );
+    assert_eq!(
+        pending["dispatch_summary"]["handoff"]["handoff"]["launch_message"],
+        started["command"]["handoff"]["launch_message"]
+    );
+
     run_json(
         &[
             "runner",
