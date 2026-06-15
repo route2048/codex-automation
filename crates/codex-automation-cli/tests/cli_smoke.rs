@@ -2034,6 +2034,9 @@ fn cli_dirty_balanced_target_auto_checkpoints_local_changes() {
     assert!(target_config.contains("canonical_checkpoint_mode = \"classify_and_commit\""));
     assert!(target_config.contains("canonical_checkpoint_unknown_policy = \"commit_misc\""));
     assert!(target_config.contains("canonical_checkpoint_high_risk_policy = \"commit_separately\""));
+    assert!(target_config.contains("\"alembic\""));
+    assert!(target_config.contains("\"alembic/versions\""));
+    assert!(target_config.contains("\"schema.sql\""));
 }
 
 #[test]
@@ -3860,6 +3863,18 @@ fn cli_heartbeat_integrates_completed_worktree_on_configured_branch() {
     )
     .expect("worker edit");
     std::fs::write(target.join("NOTES.md"), "canonical dirty note\n").expect("canonical edit");
+    let migration_path = target
+        .join("container")
+        .join("main")
+        .join("api")
+        .join("v1")
+        .join("app")
+        .join("alembic")
+        .join("versions")
+        .join("20260616_demo_schema_change.py");
+    std::fs::create_dir_all(migration_path.parent().expect("migration parent"))
+        .expect("migration dir");
+    std::fs::write(&migration_path, "# schema migration\n").expect("canonical migration");
     let result_path = runner["command"]["package"]["result_path"]
         .as_str()
         .expect("result path");
@@ -3896,6 +3911,42 @@ fn cli_heartbeat_integrates_completed_worktree_on_configured_branch() {
             .any(|path| path.as_str() == Some("NOTES.md"))
     );
     assert!(
+        integration["integrations"][0]["canonical_checkpoint"]["changed_paths"]
+            .as_array()
+            .expect("changed paths")
+            .iter()
+            .any(|path| path.as_str()
+                == Some(
+                    "container/main/api/v1/app/alembic/versions/20260616_demo_schema_change.py"
+                ))
+    );
+    assert!(
+        integration["integrations"][0]["canonical_checkpoint"]["high_risk_paths"]
+            .as_array()
+            .expect("high risk paths")
+            .iter()
+            .any(|path| path.as_str()
+                == Some(
+                    "container/main/api/v1/app/alembic/versions/20260616_demo_schema_change.py"
+                ))
+    );
+    let checkpoint_buckets = integration["integrations"][0]["canonical_checkpoint"]["buckets"]
+        .as_array()
+        .expect("checkpoint buckets");
+    assert!(checkpoint_buckets.iter().any(|bucket| {
+        bucket["bucket"] == "high-risk-local"
+            && bucket["paths"]
+                .as_array()
+                .expect("bucket paths")
+                .iter()
+                .any(|path| {
+                    path.as_str()
+                        == Some(
+                            "container/main/api/v1/app/alembic/versions/20260616_demo_schema_change.py",
+                        )
+                })
+    }));
+    assert!(
         !integration["integrations"][0]["canonical_checkpoint"]["changed_paths"]
             .as_array()
             .expect("changed paths")
@@ -3913,6 +3964,10 @@ fn cli_heartbeat_integrates_completed_worktree_on_configured_branch() {
     assert_eq!(
         std::fs::read_to_string(target.join("NOTES.md")).expect("canonical note"),
         "canonical dirty note\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&migration_path).expect("canonical migration"),
+        "# schema migration\n"
     );
     assert_eq!(git_output(&target, &["branch", "--show-current"]), "trunk");
     assert!(git_output(&target, &["log", "-1", "--pretty=%s"]).contains("wo-fix"));

@@ -315,7 +315,9 @@ fn string_has_high_risk_term(value: &str) -> bool {
     [
         "auth",
         "authentication",
+        "alembic",
         "billing",
+        "database",
         "deploy",
         "dependency",
         "prod",
@@ -328,6 +330,7 @@ fn string_has_high_risk_term(value: &str) -> bool {
         "security",
         "secret",
         "secrets",
+        "schema",
         "delete",
         "destroy",
         "destructive",
@@ -382,7 +385,9 @@ fn collect_high_risk_context_matches(
             for term in [
                 "auth",
                 "authentication",
+                "alembic",
                 "billing",
+                "database",
                 "deploy",
                 "deployment",
                 "dependency",
@@ -398,6 +403,7 @@ fn collect_high_risk_context_matches(
                 "security",
                 "secret",
                 "secrets",
+                "schema",
             ] {
                 if lower.contains(term) {
                     terms.insert(term.to_owned());
@@ -493,6 +499,11 @@ fn workorder_high_risk_context(conn: &Connection, target_id: &str, workorder: &V
                 "secrets",
                 "deploy",
                 "deployment",
+                "alembic",
+                "alembic/versions",
+                "database",
+                "db",
+                "schema.sql",
                 "migrations",
                 "migration",
                 ".env",
@@ -1999,7 +2010,7 @@ fn create_pending_followup_workorders(
 fn git_status_paths(root: &Path) -> Result<Vec<String>> {
     let output = git_required(
         root,
-        &["status", "--porcelain=v1"],
+        &["status", "--porcelain=v1", "-uall"],
         "failed to inspect changed paths",
     )?;
     let mut paths = Vec::new();
@@ -2063,6 +2074,26 @@ fn path_matches_risk_pattern(path: &str, pattern: &str) -> bool {
         || path.contains(&pattern)
 }
 
+fn database_schema_checkpoint_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let has_db_segment = lower
+        .split('/')
+        .any(|segment| matches!(segment, "alembic" | "db" | "database" | "databases"));
+    lower.contains("/alembic/versions/")
+        || lower.starts_with("alembic/versions/")
+        || lower.split('/').any(|segment| segment == "alembic")
+        || lower
+            .split('/')
+            .any(|segment| matches!(segment, "migration" | "migrations"))
+        || file_name == "schema.sql"
+        || file_name == "schemas.sql"
+        || (has_db_segment
+            && (file_name.contains("schema")
+                || file_name.contains("migration")
+                || file_name.ends_with(".sql")))
+}
+
 fn high_risk_changed_paths(paths: &[String], policy: &Value) -> Vec<String> {
     let patterns: Vec<String> = policy
         .get("high_risk_path_patterns")
@@ -2078,9 +2109,10 @@ fn high_risk_changed_paths(paths: &[String], policy: &Value) -> Vec<String> {
     paths
         .iter()
         .filter(|path| {
-            patterns
-                .iter()
-                .any(|pattern| path_matches_risk_pattern(path, pattern))
+            database_schema_checkpoint_path(path)
+                || patterns
+                    .iter()
+                    .any(|pattern| path_matches_risk_pattern(path, pattern))
         })
         .cloned()
         .collect()
@@ -2209,7 +2241,7 @@ struct GitStatusEntry {
 fn git_status_entries(root: &Path) -> Result<Vec<GitStatusEntry>> {
     let output = git_required(
         root,
-        &["status", "--porcelain=v1"],
+        &["status", "--porcelain=v1", "-uall"],
         "failed to inspect changed paths",
     )?;
     let mut entries = Vec::new();
