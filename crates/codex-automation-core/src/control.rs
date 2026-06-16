@@ -2424,6 +2424,36 @@ fn large_checkpoint_path(repo_path: &Path, path: &str, max_file_bytes: u64) -> b
     metadata.is_file() && metadata.len() > max_file_bytes
 }
 
+fn paths_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left
+            .strip_prefix(right)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn overlapping_paths(left: &[String], right: &[String]) -> Vec<String> {
+    left.iter()
+        .filter(|left_path| {
+            right
+                .iter()
+                .any(|right_path| paths_overlap(left_path, right_path))
+        })
+        .cloned()
+        .collect()
+}
+
+fn canonical_changed_paths(repo_path: &Path, include_untracked: bool) -> Result<Vec<String>> {
+    let paths = git_status_entries(repo_path)?
+        .into_iter()
+        .filter(|entry| include_untracked || !entry.untracked)
+        .map(|entry| entry.path)
+        .collect();
+    Ok(paths)
+}
+
 fn checkpoint_bucket_for_path(path: &str, high_risk: bool, high_risk_policy: &str) -> String {
     let lower = path.to_ascii_lowercase();
     if high_risk && high_risk_policy == "commit_separately" {
@@ -2607,14 +2637,7 @@ fn checkpoint_canonical_repo(
     }
 
     let include_untracked = policy_bool(policy, "canonical_checkpoint_include_untracked", true);
-    let status_entries: Vec<GitStatusEntry> = git_status_entries(repo_path)?
-        .into_iter()
-        .filter(|entry| include_untracked || !entry.untracked)
-        .collect();
-    let changed_paths: Vec<String> = status_entries
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
+    let changed_paths = canonical_changed_paths(repo_path, include_untracked)?;
     let checkpoint_mode = policy_str(policy, "canonical_checkpoint_mode", "classify_and_commit");
     let unknown_policy = policy_str(policy, "canonical_checkpoint_unknown_policy", "commit_misc");
     let high_risk_policy = policy_str(
@@ -2691,10 +2714,10 @@ fn checkpoint_canonical_repo(
     let high_risk_paths = high_risk_changed_paths(&changed_paths, policy);
     let high_risk_set: BTreeSet<String> = high_risk_paths.iter().cloned().collect();
     let mut buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in &status_entries {
-        let high_risk = high_risk_set.contains(&entry.path);
-        let bucket = checkpoint_bucket_for_path(&entry.path, high_risk, high_risk_policy);
-        buckets.entry(bucket).or_default().push(entry.path.clone());
+    for path in &changed_paths {
+        let high_risk = high_risk_set.contains(path);
+        let bucket = checkpoint_bucket_for_path(path, high_risk, high_risk_policy);
+        buckets.entry(bucket).or_default().push(path.clone());
     }
     let bucket_preview: Vec<Value> = buckets
         .iter()
@@ -2780,6 +2803,7 @@ fn shared_canonical_checkpoint(
     policy: &Value,
     dry_run: bool,
     shared_checkpoint: &mut Option<Value>,
+    worker_changed_paths: &[String],
 ) -> Result<Value> {
     if let Some(checkpoint) = shared_checkpoint.as_ref() {
         let mut reused = checkpoint.clone();
@@ -2790,11 +2814,45 @@ fn shared_canonical_checkpoint(
         return Ok(reused);
     }
     let mut checkpoint = checkpoint_canonical_repo(repo_path, workorder_id, policy, dry_run)?;
+    if checkpoint.get("status").and_then(Value::as_str) == Some("blocked")
+        && matches!(
+            checkpoint.get("reason").and_then(Value::as_str),
+            Some("canonical_checkpoint_secret_paths" | "canonical_checkpoint_large_files")
+        )
+        && !worker_changed_paths.is_empty()
+    {
+        let include_untracked = policy_bool(policy, "canonical_checkpoint_include_untracked", true);
+        let canonical_paths = canonical_changed_paths(repo_path, include_untracked)?;
+        let overlaps = overlapping_paths(&canonical_paths, worker_changed_paths);
+        if overlaps.is_empty() {
+            return Ok(json!({
+                "status": "deferred_dirty_non_overlapping",
+                "action": "skip_canonical_checkpoint_for_independent_worker_diff",
+                "workorder_id": workorder_id,
+                "reused": false,
+                "blocked_reason": checkpoint.get("reason").cloned().unwrap_or(Value::Null),
+                "blocked_details": checkpoint.get("details").cloned().unwrap_or(Value::Null),
+                "changed_paths": canonical_paths,
+                "worker_changed_paths": worker_changed_paths,
+                "include_untracked": include_untracked,
+                "git": inspect_git_state(repo_path),
+            }));
+        }
+        if let Some(object) = checkpoint.as_object_mut() {
+            object.insert("overlapping_paths".to_owned(), json!(overlaps));
+            object.insert(
+                "worker_changed_paths".to_owned(),
+                json!(worker_changed_paths),
+            );
+        }
+    }
     if let Some(object) = checkpoint.as_object_mut() {
         object.insert("workorder_id".to_owned(), json!(workorder_id));
         object.insert("reused".to_owned(), json!(false));
     }
-    *shared_checkpoint = Some(checkpoint.clone());
+    if checkpoint.get("status").and_then(Value::as_str) != Some("blocked") {
+        *shared_checkpoint = Some(checkpoint.clone());
+    }
     Ok(checkpoint)
 }
 
@@ -5583,17 +5641,43 @@ fn integrate_runner(
         ));
     }
 
-    let canonical_checkpoint =
-        shared_canonical_checkpoint(&repo_path, workorder_id, policy, dry_run, shared_checkpoint)?;
-    if canonical_checkpoint.get("status").and_then(Value::as_str) == Some("blocked") {
-        return Ok(canonical_checkpoint);
-    }
-
     let auto_commit = policy
         .get("auto_commit")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let changed_paths = git_status_paths(&worktree_path)?;
+    let base_repo_head = git_required(
+        &repo_path,
+        &["rev-parse", "HEAD"],
+        "failed to read repo HEAD",
+    )?;
+    let worktree_head_for_checkpoint = git_required(
+        &worktree_path,
+        &["rev-parse", "HEAD"],
+        "failed to read worker worktree HEAD before checkpoint",
+    )?;
+    let worker_changed_paths =
+        if changed_paths.is_empty() && base_repo_head != worktree_head_for_checkpoint {
+            git_diff_paths(
+                &worktree_path,
+                &base_repo_head,
+                &worktree_head_for_checkpoint,
+            )?
+        } else {
+            changed_paths.clone()
+        };
+    let canonical_checkpoint = shared_canonical_checkpoint(
+        &repo_path,
+        workorder_id,
+        policy,
+        dry_run,
+        shared_checkpoint,
+        &worker_changed_paths,
+    )?;
+    if canonical_checkpoint.get("status").and_then(Value::as_str) == Some("blocked") {
+        return Ok(canonical_checkpoint);
+    }
+
     let high_risk = high_risk_changed_paths(&changed_paths, policy);
     let secret_paths: Vec<String> = changed_paths
         .iter()

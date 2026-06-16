@@ -4266,6 +4266,166 @@ fn cli_heartbeat_integrates_completed_worktree_on_configured_branch() {
 }
 
 #[test]
+fn cli_integration_allows_unrelated_secret_dirty_paths_for_per_runner_fix() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo\n").expect("readme");
+    init_git_repo(&target);
+    git(&target, &["branch", "-M", "trunk"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "wo-fix",
+            "--kind",
+            "maintenance_fix",
+            "--title",
+            "Update readme",
+            "--payload-json",
+            r#"{"scope":"README.md"}"#,
+        ],
+        &app_home,
+    );
+    let runner = run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "wo-fix",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    assert_eq!(runner["command"]["worktree"]["mode"], "per_runner");
+    let working_directory = runner["command"]["working_directory"]
+        .as_str()
+        .expect("working directory");
+    std::fs::write(
+        Path::new(working_directory).join("README.md"),
+        "demo\nworker change\n",
+    )
+    .expect("worker edit");
+
+    let secret_path = target
+        .join("container")
+        .join("traefik")
+        .join("certs")
+        .join("local-key.pem");
+    std::fs::create_dir_all(secret_path.parent().expect("secret parent")).expect("secret dir");
+    std::fs::write(&secret_path, "local test key\n").expect("canonical secret-like dirty path");
+    let result_path = runner["command"]["package"]["result_path"]
+        .as_str()
+        .expect("result path");
+    std::fs::write(
+        result_path,
+        r#"{"workorder_id":"wo-fix","status":"fixed","summary":"updated README","next_action":"no_action"}"#,
+    )
+    .expect("result file");
+
+    let import = run_json(&["runner", "import-results", "demo"], &app_home);
+    assert_eq!(import["status"], "ok");
+
+    let dry_run = run_json(&["target", "integrate", "demo", "--dry-run"], &app_home);
+    assert_eq!(dry_run["status"], "ok");
+    assert_eq!(dry_run["blocked_count"], 0);
+    let planned = dry_run["integrations"]
+        .as_array()
+        .expect("integrations")
+        .iter()
+        .find(|entry| entry["status"] == "planned")
+        .expect("planned integration");
+    assert_eq!(planned["action"], "auto_commit_then_sync_and_fast_forward");
+    assert_eq!(
+        planned["canonical_checkpoint"]["status"],
+        "deferred_dirty_non_overlapping"
+    );
+    assert_eq!(
+        planned["canonical_checkpoint"]["blocked_reason"],
+        "canonical_checkpoint_secret_paths"
+    );
+    assert!(planned["canonical_checkpoint"]["changed_paths"]
+        .as_array()
+        .expect("canonical changed paths")
+        .iter()
+        .any(|path| path.as_str() == Some("container/traefik/certs/local-key.pem")));
+    assert!(planned["canonical_checkpoint"]["worker_changed_paths"]
+        .as_array()
+        .expect("worker changed paths")
+        .iter()
+        .any(|path| path.as_str() == Some("README.md")));
+
+    let integration = run_json(&["target", "integrate", "demo"], &app_home);
+    assert_eq!(integration["status"], "ok");
+    assert_eq!(integration["integrated_count"], 1);
+    assert_eq!(integration["blocked_count"], 0);
+    let integrated = integration["integrations"]
+        .as_array()
+        .expect("integrations")
+        .iter()
+        .find(|entry| entry["status"] == "integrated")
+        .expect("integrated entry");
+    assert_eq!(
+        integrated["canonical_checkpoint"]["status"],
+        "deferred_dirty_non_overlapping"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("README.md")).expect("canonical readme"),
+        "demo\nworker change\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret_path).expect("secret-like local file"),
+        "local test key\n"
+    );
+    let status = git_output(&target, &["status", "--short", "-uall"]);
+    assert!(status.contains("?? container/traefik/certs/local-key.pem"));
+    assert!(git_output(&target, &["log", "-1", "--pretty=%s"]).contains("wo-fix"));
+}
+
+#[test]
 fn cli_integration_reuses_single_canonical_checkpoint_for_batch() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");
