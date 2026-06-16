@@ -1806,7 +1806,14 @@ fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Va
     let mut scope_statement = conn.prepare(
         "SELECT r.id, r.workorder_id, r.status, r.summary, r.next_action, r.payload_json, r.created_at,
                 ss.scope_id, ss.last_scan_head, ss.last_scan_at, ss.last_workorder_id,
-                w.kind, w.payload_json
+                w.kind, w.payload_json,
+                (
+                    SELECT rr.command_json
+                    FROM runner_runs rr
+                    WHERE rr.target_id = r.target_id AND rr.workorder_id = r.workorder_id
+                    ORDER BY rr.id DESC
+                    LIMIT 1
+                )
          FROM scope_states ss
          JOIN results r
            ON r.target_id = ss.target_id AND r.id = ss.last_result_id
@@ -1824,6 +1831,9 @@ fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Va
         let last_workorder_id: Option<String> = row.get(10)?;
         let workorder_kind: Option<String> = row.get(11)?;
         let workorder_payload = parse_json_object_text(row.get(12)?);
+        let runner_command = parse_json_object_text(row.get(13)?);
+        let reviewed_head = command_reviewed_head(&runner_command)
+            .or_else(|| source_head_from_workorder_payload(&workorder_payload));
         Ok(json!({
             "id": row.get::<_, i64>(0)?,
             "workorder_id": row.get::<_, String>(1)?,
@@ -1835,6 +1845,7 @@ fn pending_result_followups(conn: &Connection, target_id: &str) -> Result<Vec<Va
             "candidate_source": "latest_scope_state",
             "workorder_kind": workorder_kind,
             "workorder_payload": workorder_payload,
+            "reviewed_head": reviewed_head,
             "source_scan": {
                 "scope_id": scope_id,
                 "last_scan_head": last_scan_head,

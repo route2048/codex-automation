@@ -3624,6 +3624,142 @@ fn cli_heartbeat_skips_followup_when_discovery_head_is_stale() {
 }
 
 #[test]
+fn cli_heartbeat_uses_runner_head_for_discovery_followup_staleness() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+    init_git_repo(&target);
+    let queued_head = git_output(&target, &["rev-parse", "HEAD"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "scan-after-advance",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Inspect target",
+            "--payload-json",
+            &format!(r#"{{"scope":"repository-map","target_head":"{queued_head}"}}"#),
+        ],
+        &app_home,
+    );
+
+    std::fs::write(target.join("README.md"), "demo\nnew current line\n").expect("update readme");
+    git(&target, &["add", "README.md"]);
+    git(&target, &["commit", "-m", "advance target before dispatch"]);
+    let dispatched_head = git_output(&target, &["rev-parse", "HEAD"]);
+    assert_ne!(queued_head, dispatched_head);
+
+    let runner = run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "scan-after-advance",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    assert_eq!(runner["status"], "handoff_ready");
+    assert_eq!(
+        runner["command"]["workorder"]["payload"]["target_head"],
+        queued_head
+    );
+    assert_eq!(
+        runner["command"]["worktree"]["git"]["head"],
+        dispatched_head
+    );
+
+    run_json(
+        &[
+            "result",
+            "submit",
+            "demo",
+            "--workorder-id",
+            "scan-after-advance",
+            "--status",
+            "discovery_findings",
+            "--summary",
+            "README needs a follow-up based on the dispatched worktree head",
+            "--next-action",
+            "create_followup_workorder",
+        ],
+        &app_home,
+    );
+
+    let heartbeat = run_json(&["heartbeat", "run", "demo", "--dry-run"], &app_home);
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["followups"]["planned_count"], 1);
+    assert_eq!(heartbeat["followups"]["skipped_count"], 0);
+    assert_eq!(
+        heartbeat["followups"]["followups"][0]["workorder_id"],
+        "followup-scan-after-advance-1"
+    );
+    assert_eq!(
+        heartbeat["followups"]["followups"][0]["payload"]["source_head"],
+        dispatched_head
+    );
+    assert_eq!(
+        heartbeat["followups"]["followups"][0]["payload"]["current_head"],
+        dispatched_head
+    );
+    assert_eq!(
+        heartbeat["followups"]["followups"][0]["payload"]["source_result"]["reviewed_head"],
+        dispatched_head
+    );
+    assert_eq!(
+        heartbeat["followups"]["followups"][0]["payload"]["source_result"]["source_scan"]
+            ["last_scan_head"],
+        queued_head
+    );
+}
+
+#[test]
 fn cli_heartbeat_dispatches_maintenance_to_repo_maintainer_not_control_plane() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");
