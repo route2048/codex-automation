@@ -58,7 +58,10 @@ target-specific deploy worker only when deployment, push, or publish workorders
 are explicitly desired and approval-gated.
 
 Runner handoffs include a `working_directory` field. The control-plane thread
-should read each package `command.json` and send only
+should inspect `heartbeat run` output `handoff_queue.runners` first; this queue
+keeps existing unstarted `handoff_ready` packages visible even when the same
+heartbeat also dispatches new packages. Then read each package `command.json`
+and send only
 `command.handoff.launch_message`, not the contents of `prompt.md`. If
 `worker_thread_session.action` is `reuse_existing_thread`, send that launch
 message to `codex_app_thread.thread_id`; otherwise create a new worker thread

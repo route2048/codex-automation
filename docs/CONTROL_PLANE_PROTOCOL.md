@@ -336,7 +336,10 @@ discovery workorders, it
 converts worker results with `next_action=create_followup_workorder` into
 concrete queued follow-up workorders. `discovery_findings` becomes a
 `maintenance_fix` follow-up, while `needs_more_investigation` becomes another
-`repo_discovery` follow-up. It does not launch Codex processes.
+`repo_discovery` follow-up. Per-runner edit workorders do not block read-only
+discovery dispatch; the edit runs in an isolated runner worktree while discovery
+continues against the shared target worktree. It does not launch Codex
+processes.
 
 Target `[language_policy]` is included in target packs and worker handoff
 prompts. The default is compact English operational prompts with Japanese final
@@ -379,7 +382,11 @@ package is stored under OS app data `artifacts/runners/` and contains:
 
 Runner packages are Codex App handoffs. `codex-automation` does not launch
 headless Codex processes, manage PIDs, or capture worker stdout/stderr.
-The control-plane thread reads package `command.json` and sends only
+Every heartbeat output includes `handoff_queue.runners`, a bounded list of
+existing unstarted `handoff_ready` packages. The control-plane thread inspects
+that queue first so an interrupted send/mark-started boundary cannot hide an
+older launchable package behind newly dispatched work. The control-plane thread
+reads package `command.json` and sends only
 `command.handoff.launch_message`, not the contents of `prompt.md`. If
 `worker_thread_session.action` is `reuse_existing_thread`, it sends that launch
 message to `codex_app_thread.thread_id`; otherwise it creates a new worker

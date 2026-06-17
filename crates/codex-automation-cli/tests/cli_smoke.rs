@@ -2764,13 +2764,17 @@ fn cli_heartbeat_creates_followup_workorder_from_result_next_action() {
         "followup_exists"
     );
     let workorders = run_json(&["workorder", "list", "demo"], &app_home);
-    assert_eq!(
-        workorders["workorders"]
-            .as_array()
-            .expect("workorders")
-            .len(),
-        2
-    );
+    let items = workorders["workorders"].as_array().expect("workorders");
+    let followup_count = items
+        .iter()
+        .filter(|workorder| {
+            workorder["id"]
+                .as_str()
+                .expect("workorder id")
+                .starts_with("followup-scan-1-1")
+        })
+        .count();
+    assert_eq!(followup_count, 1);
 }
 
 #[test]
@@ -3146,7 +3150,7 @@ fn cli_heartbeat_promotes_validated_security_finding_to_prioritized_fix() {
         .iter()
         .find(|workorder| workorder["id"] == "background-discovery")
         .expect("background discovery");
-    assert_eq!(background["status"], "queued");
+    assert_eq!(background["status"], "ready_for_worker");
 }
 
 #[test]
@@ -4830,6 +4834,16 @@ fn cli_can_ingest_handoff_result_file() {
         pending["dispatch_summary"]["handoff"]["handoff"]["launch_message"],
         started["command"]["handoff"]["launch_message"]
     );
+    assert_eq!(pending["handoff_queue"]["status"], "pending");
+    assert_eq!(pending["handoff_queue"]["pending_count"], 1);
+    assert_eq!(
+        pending["handoff_queue"]["runners"][0]["runner_id"],
+        started["runner_id"]
+    );
+    assert_eq!(
+        pending["handoff_queue"]["runners"][0]["handoff"]["launch_message"],
+        started["command"]["handoff"]["launch_message"]
+    );
 
     run_json(
         &[
@@ -4870,6 +4884,137 @@ fn cli_can_ingest_handoff_result_file() {
         runner_status["command"]["worker_thread_session"]["current_runner_id"],
         Value::Null
     );
+}
+
+#[test]
+fn cli_heartbeat_keeps_pending_handoff_visible_while_dispatching_read_only_work() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo").expect("readme");
+    init_git_repo(&target);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("repo-maintainer worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "fix-active",
+            "--kind",
+            "maintenance_fix",
+            "--title",
+            "Fix isolated issue",
+            "--payload-json",
+            r#"{"mode":"worktree_fix","scope":"README.md"}"#,
+        ],
+        &app_home,
+    );
+    let fix = run_json(
+        &[
+            "runner",
+            "dispatch",
+            "demo",
+            "--workorder-id",
+            "fix-active",
+            "--worker",
+            "repo-maintainer",
+        ],
+        &app_home,
+    );
+    assert_eq!(fix["status"], "handoff_ready");
+    assert_eq!(fix["command"]["worktree"]["mode"], "per_runner");
+
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "scan-safe",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Inspect read-only scope",
+            "--payload-json",
+            r#"{"scope":"repository-map","read_only":true}"#,
+        ],
+        &app_home,
+    );
+
+    let heartbeat = run_json(
+        &["heartbeat", "run", "demo", "--max-dispatches", "1"],
+        &app_home,
+    );
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["dispatch_summary"]["status"], "dispatched");
+    assert_eq!(heartbeat["dispatch_summary"]["dispatched_count"], 1);
+    assert_eq!(heartbeat["dispatched"][0]["workorder_id"], "scan-safe");
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["worktree"]["mode"],
+        "shared_per_target"
+    );
+    assert_eq!(heartbeat["handoff_queue"]["status"], "pending");
+    assert_eq!(heartbeat["handoff_queue"]["pending_count"], 2);
+    assert_eq!(
+        heartbeat["handoff_queue"]["runners"][0]["runner_id"],
+        fix["runner_id"]
+    );
+    assert_eq!(
+        heartbeat["handoff_queue"]["runners"][1]["workorder_id"],
+        "scan-safe"
+    );
+
+    let workorders = run_json(&["workorder", "list", "demo"], &app_home);
+    let items = workorders["workorders"].as_array().expect("workorders");
+    let fix_workorder = items
+        .iter()
+        .find(|item| item["id"] == "fix-active")
+        .expect("fix workorder");
+    let scan_workorder = items
+        .iter()
+        .find(|item| item["id"] == "scan-safe")
+        .expect("scan workorder");
+    assert_eq!(fix_workorder["status"], "handoff_ready");
+    assert_eq!(scan_workorder["status"], "handoff_ready");
 }
 
 #[test]

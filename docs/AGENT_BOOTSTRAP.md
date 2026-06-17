@@ -99,7 +99,11 @@ to bring a target repository under automation.
    `codex-automation target status <id> --json`.
 18. Inspect runner packages with:
     `codex-automation runner list <id> --json`.
-19. From the control-plane thread, launch every worker package that is safe for
+19. After `codex-automation heartbeat run <id> --json`, inspect
+    `handoff_queue.runners` first. It lists existing unstarted
+    `handoff_ready` packages even when the heartbeat also dispatches new
+    packages.
+20. From the control-plane thread, launch every worker package that is safe for
     the heartbeat in the control workspace project. Read each package
     `command.json`. Read-only packages and packages with
     `command.worktree.mode = "per_runner"` may run in parallel up to the
@@ -114,13 +118,13 @@ to bring a target repository under automation.
     `codex-automation runner mark-started <id> <runner-id> --thread-id <worker-thread-id> --json`.
     If the worker already submitted a result and this returns
     `completed_from_result`, treat it as a successful late thread-id backfill.
-20. Record worker results through:
+21. Record worker results through:
    `codex-automation result submit <id> ... --json`.
    If the command is not on `PATH`, use the `binary_path` printed by `init` or
    the absolute command recorded in runner `handoff.md`.
-21. Create a Codex App handoff package:
+22. Create a Codex App handoff package:
     `codex-automation heartbeat run <id> --json`.
-22. `codex-automation result submit` closes the result, workorder, runner, and
+23. `codex-automation result submit` closes the result, workorder, runner, and
     reusable worker-thread session inline. Use
     `codex-automation runner import-results <id> --json` only when a worker
     could not run the CLI and a controller saved the final JSON to package

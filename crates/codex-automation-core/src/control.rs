@@ -3021,6 +3021,11 @@ fn active_workorder_blocks_candidate(
     {
         return false;
     }
+    if workorder_requires_worktree_edit(active_kind)
+        && parallel_read_only_workorder_kind(candidate_kind)
+    {
+        return false;
+    }
     let allow_parallel_read_only = policy
         .get("allow_parallel_read_only")
         .and_then(Value::as_bool)
@@ -3158,14 +3163,22 @@ fn handoff_pending_for_workorder(
 }
 
 fn first_handoff_pending_runner(conn: &Connection, target_id: &str) -> Result<Option<Value>> {
+    let mut runners = handoff_pending_runners(conn, target_id, Some(1))?;
+    Ok(runners.pop())
+}
+
+fn handoff_pending_runners(
+    conn: &Connection,
+    target_id: &str,
+    limit: Option<usize>,
+) -> Result<Vec<Value>> {
     let mut statement = conn.prepare(
         "SELECT id, workorder_id, status, command_json, created_at, updated_at
          FROM runner_runs
          WHERE target_id = ?1 AND status = 'handoff_ready'
-         ORDER BY id LIMIT 1",
+         ORDER BY id",
     )?;
-    statement
-        .query_row(params![target_id], |row| {
+    let rows = statement.query_map(params![target_id], |row| {
             let command_text: String = row.get(3)?;
             let command: Value =
                 serde_json::from_str(&command_text).unwrap_or_else(|_| json!({}));
@@ -3185,9 +3198,16 @@ fn first_handoff_pending_runner(conn: &Connection, target_id: &str) -> Result<Op
                 "created_at": row.get::<_, String>(4)?,
                 "updated_at": row.get::<_, String>(5)?,
             }))
-        })
-        .optional()
-        .context("failed to query first pending handoff runner")
+        })?;
+    let mut runners = Vec::new();
+    let limit = limit.unwrap_or(usize::MAX);
+    for row in rows {
+        if runners.len() >= limit {
+            break;
+        }
+        runners.push(row?);
+    }
+    Ok(runners)
 }
 
 fn open_repo_discovery_workorders(conn: &Connection, target_id: &str) -> Result<Vec<Value>> {
@@ -6144,11 +6164,6 @@ pub fn run_heartbeat(
         let package = dispatch_runner_plan(conn, target_id, workorder_id, Some(worker_id))?;
         dispatched.push(package);
     }
-    let last_loop_result = actions
-        .last()
-        .and_then(|action| action.get("result"))
-        .cloned()
-        .unwrap_or(Value::Null);
     let successful_dispatch_count = dispatched
         .iter()
         .filter(|item| {
@@ -6158,6 +6173,23 @@ pub fn run_heartbeat(
             )
         })
         .count();
+    let handoff_queue_limit = effective_max_dispatches
+        .saturating_add(successful_dispatch_count)
+        .max(1);
+    let handoff_queue_runners =
+        handoff_pending_runners(conn, target_id, Some(handoff_queue_limit))?;
+    let handoff_queue = json!({
+        "status": if handoff_queue_runners.is_empty() { "empty" } else { "pending" },
+        "target_id": target_id,
+        "pending_count": handoff_queue_runners.len(),
+        "limit": handoff_queue_limit,
+        "runners": handoff_queue_runners,
+    });
+    let last_loop_result = actions
+        .last()
+        .and_then(|action| action.get("result"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let dispatch_summary = if successful_dispatch_count == 0 {
         let loop_status = last_loop_result
             .get("status")
@@ -6196,6 +6228,10 @@ pub fn run_heartbeat(
         json!({
             "status": "dispatched",
             "dispatched_count": successful_dispatch_count,
+            "handoff_pending_count": handoff_queue
+                .get("pending_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         })
     };
     Ok(json!({
@@ -6215,6 +6251,7 @@ pub fn run_heartbeat(
         "threat_model": threat_model_for_output,
         "target_pack": pack,
         "actions": actions,
+        "handoff_queue": handoff_queue,
         "dispatch_summary": dispatch_summary,
         "dispatched": dispatched,
     }))

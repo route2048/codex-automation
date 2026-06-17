@@ -145,7 +145,10 @@ repository to `codex-automation`.
     `codex-automation result submit <id> --workorder-id <workorder> --status fixed --summary "..." --next-action no_action --json`.
 9. Hand the generated runner package to Codex App. Inspect:
     `codex-automation runner list <id> --json`.
-10. Read the package `command.json` before launching it. Send only
+10. After `codex-automation heartbeat run <id> --json`, inspect
+    `handoff_queue.runners` first. It lists existing unstarted `handoff_ready`
+    packages even when the heartbeat also dispatches new packages.
+11. Read the package `command.json` before launching it. Send only
     `command.handoff.launch_message`, not the contents of `prompt.md`. If
     `worker_thread_session.action` is `reuse_existing_thread`, send that launch
     message to `codex_app_thread.thread_id`; otherwise create a new Codex App
@@ -154,7 +157,7 @@ repository to `codex-automation`.
     `codex-automation runner mark-started <id> <runner-id> --thread-id <worker-thread-id> --json`.
     If the worker already submitted a result and this returns `completed_from_result`,
     treat it as a successful late thread-id backfill and do not relaunch the package.
-11. `codex-automation result submit` closes the result, workorder, runner, and
+12. `codex-automation result submit` closes the result, workorder, runner, and
     reusable worker-thread session inline. Use
     `codex-automation runner import-results <id> --json` only when a worker
     cannot run the CLI and a controller saved its final JSON object to package
