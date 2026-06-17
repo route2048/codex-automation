@@ -1963,6 +1963,136 @@ fn cli_heartbeat_requeues_stale_handoff_when_target_head_changes() {
 }
 
 #[test]
+fn cli_heartbeat_marks_stale_ready_workorders_when_target_head_changes() {
+    let temp = TempDir::new().expect("tempdir");
+    let app_home = temp.path().join("app-state");
+    let workspace = temp.path().join("codex-automation-control");
+    let target = temp.path().join("target-repo");
+    std::fs::create_dir(&target).expect("target repo dir");
+    std::fs::write(target.join("README.md"), "demo\n").expect("readme");
+    init_git_repo(&target);
+    let initial_head = git_output(&target, &["rev-parse", "HEAD"]);
+
+    run_json(
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("workspace path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "target",
+            "add",
+            "demo",
+            "--repo",
+            target.to_str().expect("target path"),
+            "--workspace",
+            workspace.to_str().expect("workspace path"),
+            "--profile",
+            "balanced",
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "worker",
+            "add",
+            "demo",
+            "--from-file",
+            workspace
+                .join("workers")
+                .join("repo-maintainer.toml")
+                .to_str()
+                .expect("worker path"),
+        ],
+        &app_home,
+    );
+    run_json(
+        &[
+            "workorder",
+            "create",
+            "demo",
+            "--id",
+            "scan-stale-ready",
+            "--kind",
+            "repo_discovery",
+            "--title",
+            "Inspect old head",
+            "--payload-json",
+            &format!(r#"{{"scope":"repository-map","target_head":"{initial_head}"}}"#),
+        ],
+        &app_home,
+    );
+    let ready = run_json(&["loop", "run", "demo"], &app_home);
+    assert_eq!(ready["status"], "ready_for_worker");
+    assert_eq!(ready["workorder_id"], "scan-stale-ready");
+
+    std::fs::write(target.join("README.md"), "demo\nadvanced\n").expect("advance target");
+    git(&target, &["add", "README.md"]);
+    git(&target, &["commit", "-m", "advance target"]);
+    let advanced_head = git_output(&target, &["rev-parse", "HEAD"]);
+    assert_ne!(advanced_head, initial_head);
+
+    let dry_run = run_json(
+        &[
+            "heartbeat",
+            "run",
+            "demo",
+            "--dry-run",
+            "--max-dispatches",
+            "1",
+        ],
+        &app_home,
+    );
+    assert_eq!(dry_run["stale_ready_workorders"]["recovered_count"], 1);
+    assert_eq!(dry_run["dispatched"][0]["status"], "skipped");
+    assert_eq!(dry_run["dispatched"][0]["reason"], "stale_ready_workorder");
+
+    let heartbeat = run_json(
+        &["heartbeat", "run", "demo", "--max-dispatches", "1"],
+        &app_home,
+    );
+    assert_eq!(heartbeat["status"], "ok");
+    assert_eq!(heartbeat["stale_ready_workorders"]["recovered_count"], 1);
+    assert_eq!(
+        heartbeat["stale_ready_workorders"]["recovered"][0]["workorder_id"],
+        "scan-stale-ready"
+    );
+    assert_eq!(
+        heartbeat["stale_ready_workorders"]["recovered"][0]["source_head"],
+        initial_head
+    );
+    assert_eq!(
+        heartbeat["stale_ready_workorders"]["recovered"][0]["current_head"],
+        advanced_head
+    );
+    assert_eq!(heartbeat["dispatched"][0]["status"], "handoff_ready");
+    assert_ne!(
+        heartbeat["dispatched"][0]["workorder_id"],
+        "scan-stale-ready"
+    );
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["workorder"]["payload"]["target_head"],
+        advanced_head
+    );
+    assert_eq!(
+        heartbeat["dispatched"][0]["command"]["worktree"]["git"]["head"],
+        advanced_head
+    );
+
+    let workorders = run_json(&["workorder", "list", "demo"], &app_home);
+    let stale = workorders["workorders"]
+        .as_array()
+        .expect("workorders")
+        .iter()
+        .find(|item| item["id"] == "scan-stale-ready")
+        .expect("stale workorder");
+    assert_eq!(stale["status"], "stale_or_invalid");
+}
+
+#[test]
 fn cli_dirty_balanced_target_auto_checkpoints_local_changes() {
     let temp = TempDir::new().expect("tempdir");
     let app_home = temp.path().join("app-state");

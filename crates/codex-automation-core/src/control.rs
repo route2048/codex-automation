@@ -3748,6 +3748,89 @@ fn recover_stale_handoff_ready_runners(
     }))
 }
 
+fn recover_stale_ready_workorders(
+    conn: &Connection,
+    target_id: &str,
+    dry_run: bool,
+) -> Result<Value> {
+    let target = target_payload(conn, target_id)?;
+    let repo_path = PathBuf::from(value_string(&target, "/repo_path", "target repo path")?);
+    let current_git = inspect_git_state(&repo_path);
+    let current_head = current_git
+        .get("head")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut statement = conn.prepare(
+        "SELECT id, kind, status, title, payload_json, created_at, updated_at
+         FROM workorders
+         WHERE target_id = ?1 AND status IN ('queued', 'ready_for_worker')
+         ORDER BY created_at, id",
+    )?;
+    let rows = statement.query_map(params![target_id], |row| {
+        let payload_text: String = row.get(4)?;
+        let payload: Value = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            payload,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut recovered = Vec::new();
+    for row in rows {
+        let (workorder_id, kind, status, title, payload, created_at, updated_at) = row?;
+        let source_head = source_head_from_workorder_payload(&payload);
+        let stale = match (source_head.as_deref(), current_head.as_deref()) {
+            (Some(source), Some(current)) => source != current,
+            _ => false,
+        };
+        if !stale {
+            continue;
+        }
+        let item = json!({
+            "workorder_id": workorder_id.clone(),
+            "kind": kind,
+            "title": title,
+            "previous_status": status,
+            "reason": "target_head_changed",
+            "source_head": source_head,
+            "current_head": current_head.clone(),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        });
+        if !dry_run {
+            let now = now_iso();
+            conn.execute(
+                "UPDATE workorders
+                 SET status = 'stale_or_invalid', updated_at = ?1
+                 WHERE target_id = ?2 AND id = ?3 AND status IN ('queued', 'ready_for_worker')",
+                params![now, target_id, workorder_id],
+            )?;
+            write_event(
+                conn,
+                "workorder_recovered_as_stale",
+                Some(target_id),
+                Some(&workorder_id),
+                &item,
+            )?;
+        }
+        recovered.push(item);
+    }
+    Ok(json!({
+        "status": if recovered.is_empty() { "noop" } else if dry_run { "planned" } else { "ok" },
+        "target_id": target_id,
+        "dry_run": dry_run,
+        "current_git": current_git,
+        "recovered_count": recovered.len(),
+        "recovered": recovered,
+    }))
+}
+
 fn mark_worker_thread_session_assigned(
     conn: &Connection,
     target_id: &str,
@@ -6051,6 +6134,7 @@ pub fn run_heartbeat(
         .and_then(Value::as_i64)
         .unwrap_or(1)
         .max(1) as usize;
+    let stale_ready_workorders = recover_stale_ready_workorders(conn, target_id, dry_run)?;
     let stale_handoffs = recover_stale_handoff_ready_runners(conn, target_id, dry_run)?;
     let followups = create_pending_followup_workorders(conn, target_id, dry_run)?;
     let followups_for_output = followups.clone();
@@ -6152,6 +6236,25 @@ pub fn run_heartbeat(
             .and_then(Value::as_str)
             .context("selected worker id is missing")?;
         if dry_run {
+            let source_head = workorder
+                .get("payload")
+                .and_then(|payload| source_head_from_workorder_payload(payload));
+            let current_head = current_target_head(conn, target_id).ok();
+            if matches!(
+                (source_head.as_deref(), current_head.as_deref()),
+                (Some(source), Some(current)) if source != current
+            ) {
+                dispatched.push(json!({
+                    "status": "skipped",
+                    "reason": "stale_ready_workorder",
+                    "workorder_id": workorder_id,
+                    "kind": kind,
+                    "worker_id": worker_id,
+                    "source_head": source_head,
+                    "current_head": current_head,
+                }));
+                break;
+            }
             dispatched.push(json!({
                 "status": "planned",
                 "workorder_id": workorder_id,
@@ -6245,6 +6348,7 @@ pub fn run_heartbeat(
             "primary_command": "codex-automation result submit",
             "fallback_command": "codex-automation runner import-results",
         },
+        "stale_ready_workorders": stale_ready_workorders,
         "stale_handoffs": stale_handoffs,
         "followups": followups_for_output,
         "integration": integration,
